@@ -1,0 +1,489 @@
+//! [`ShardGraph`]: the [`SEC_GRAPH`] of a shard ([`super::graph_write`] lays it out), every part, id, index and
+//! record checked once on open, then read in place through a [`GraphView`] with no copy of what it holds.
+//!
+//! Records decode to the call graph's own compact types; their ids name strings in the shard's symbol pool
+//! ([`GraphView::sym_str`]), not a live [`super::super::graph::SymPool`], and a [`GlobalRefSite::file_id`] is a
+//! base doc id.
+
+use super::super::ast::last_segment;
+use super::super::graph::{CompactImport, CompactRef, CompactSymbol, GlobalRefSite, SymId};
+use super::read::StringTable;
+use super::*;
+
+/// [`SEC_GRAPH`]'s parts, each `(offset, len)` absolute, and the symbol pool.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShardGraph {
+    pool: StringTable,
+    doc_count: usize,
+    parts: [(usize, usize); GRAPH_PARTS],
+}
+
+/// A [`ShardGraph`] over its shard's bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GraphView<'a> {
+    graph: &'a ShardGraph,
+    data: &'a [u8],
+}
+
+/// A bounded decoder: no varint may borrow bytes from the next doc or name.
+#[derive(Default)]
+struct Decoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Decoder<'_> {
+    fn word(&mut self) -> Option<u32> {
+        read_varint(self.bytes, &mut self.pos)
+    }
+
+    fn tag(&mut self) -> Option<u64> {
+        read_varint_u64(self.bytes, &mut self.pos)
+    }
+
+    fn optional_id(&mut self, present: bool) -> Option<Option<SymId>> {
+        if present { Some(Some(SymId::new(self.word()?)?)) } else { Some(None) }
+    }
+}
+
+/// A checkpoint is the state immediately before the next record, relative to the payload.
+#[derive(Clone, Copy, PartialEq)]
+struct Checkpoint {
+    pos: usize,
+    line: u32,
+    enclosing: u32,
+}
+
+struct Records<'a> {
+    count: u32,
+    skips: &'a [u8],
+    width: usize,
+    payload: Decoder<'a>,
+    line: u32,
+    enclosing: u32,
+}
+
+impl<'a> Records<'a> {
+    fn open(bytes: &'a [u8], offsets: usize) -> Option<Self> {
+        let mut pos = 0;
+        let count = if bytes.is_empty() { 0 } else {
+            let count = read_varint(bytes, &mut pos)?;
+            if count == 0 {
+                return None;
+            }
+            count
+        };
+        let width = if offsets == GP_REF_OFFSETS { 12 } else { 4 };
+        let n = count.saturating_sub(1) as usize / GRAPH_SKIP_STRIDE;
+        let (skips, payload) = bytes[pos..].split_at_checked(n.checked_mul(width)?)?;
+        Some(Self { count, skips, width, payload: Decoder { bytes: payload, pos: 0 }, line: 0, enclosing: NO_ENCLOSING })
+    }
+
+    fn checkpoint(&self, block: usize) -> Option<Checkpoint> {
+        let at = (block - 1).checked_mul(self.width)?;
+        let pos = u32_at(self.skips, at)? as usize;
+        let (line, enclosing) = if self.width == 12 {
+            (u32_at(self.skips, at + 4)?, u32_at(self.skips, at + 8)?)
+        } else {
+            (0, NO_ENCLOSING)
+        };
+        Some(Checkpoint { pos, line, enclosing })
+    }
+
+    fn get<T>(mut self, idx: u32, decode: fn(&mut Self) -> Option<T>) -> Option<T> {
+        if idx >= self.count {
+            return None;
+        }
+        let block = idx as usize / GRAPH_SKIP_STRIDE;
+        if block > 0 {
+            let state = self.checkpoint(block)?;
+            self.payload.pos = state.pos;
+            self.line = state.line;
+            self.enclosing = state.enclosing;
+        }
+        for _ in 0..idx as usize % GRAPH_SKIP_STRIDE {
+            decode(&mut self)?;
+        }
+        decode(&mut self)
+    }
+
+    fn symbol(&mut self) -> Option<CompactSymbol> {
+        let r = &mut self.payload;
+        let tag = r.tag()?;
+        let name = SymId::new(u32::try_from(tag >> 1).ok()?)?;
+        let meta = *r.bytes.get(r.pos)?;
+        r.pos += 1;
+        let start_line = r.word()?;
+        let end = i64::from(start_line).checked_add(zigzag_decode(r.tag()?))?;
+        Some(CompactSymbol {
+            name,
+            kind: kind_from_code(meta & 0x7f)?,
+            is_test: meta >> 7 != 0,
+            start_line,
+            end_line: u32::try_from(end).ok()?,
+            container: r.optional_id(tag & 1 != 0)?,
+        })
+    }
+
+    fn import(&mut self) -> Option<CompactImport> {
+        let r = &mut self.payload;
+        let tag = r.tag()?;
+        let local_name = SymId::new(u32::try_from(tag >> 2).ok()?)?;
+        Some(CompactImport {
+            local_name,
+            imported_name: if tag & 2 != 0 { local_name } else { SymId::new(r.word()?)? },
+            module_path: SymId::new(r.word()?)?,
+            line: r.word()?,
+            is_reexport: tag & 1 != 0,
+        })
+    }
+
+    fn reference(&mut self) -> Option<CompactRef> {
+        let r = &mut self.payload;
+        let tag = r.tag()?;
+        let target_name = SymId::new(u32::try_from(tag >> 2).ok()?)?;
+        let receiver = r.optional_id(tag & 2 != 0)?;
+        if tag & 1 == 0 {
+            let enclosing = r.word()?.checked_sub(1).unwrap_or(NO_ENCLOSING);
+            if enclosing == self.enclosing {
+                return None;
+            }
+            self.enclosing = enclosing;
+        }
+        let line_tag = r.tag()?;
+        let line = i64::from(self.line).checked_add(zigzag_decode(line_tag >> 2))?;
+        self.line = u32::try_from(line).ok()?;
+        if self.line > GRAPH_LINE_MASK {
+            return None;
+        }
+        Some(CompactRef {
+            target_name,
+            receiver,
+            enclosing_idx: self.enclosing,
+            line_and_flags: self.line | ((line_tag as u32 & 3) << 30),
+        })
+    }
+}
+
+impl ShardGraph {
+    /// The graph filling `section_len` bytes at `section_off` of `data` for `doc_count` docs, or `None` where any
+    /// part, offset, id, index, flag or padding is out of place.
+    pub(crate) fn open(data: &[u8], section_off: usize, section_len: usize, doc_count: usize) -> Option<Self> {
+        let end = section_off.checked_add(section_len)?;
+        if section_len < GRAPH_HEADER_LEN || end > data.len() {
+            return None;
+        }
+        let mut parts = [(0usize, 0usize); GRAPH_PARTS];
+        let mut next = section_off + GRAPH_HEADER_LEN;
+        for (at, part) in parts.iter_mut().enumerate() {
+            let off = section_off.checked_add(usize_at(data, section_off + at * 16)?)?;
+            let len = usize_at(data, section_off + at * 16 + 8)?;
+            if off != next || off.checked_add(len)? > end {
+                return None;
+            }
+            next = off + len;
+            *part = (off, len);
+        }
+        if next != end {
+            return None;
+        }
+        let pool = StringTable::open(data, parts[GP_POOL].0, parts[GP_POOL].1)?;
+        let graph = Self { pool, doc_count, parts };
+        graph.view(data).check().then_some(graph)
+    }
+
+    /// The graph read over `data`, the bytes it was opened on.
+    pub(crate) fn view<'a>(&'a self, data: &'a [u8]) -> GraphView<'a> {
+        GraphView { graph: self, data }
+    }
+}
+
+/// Sites include their own resolved ids. Neither decoding nor validation visits a ref record.
+#[derive(Default)]
+struct Rows<'a> {
+    cursor: Decoder<'a>,
+    prev: Option<(u32, u32)>,
+    index: usize,
+}
+
+impl Iterator for Rows<'_> {
+    type Item = GlobalRefSite;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let delta = self.cursor.word()?;
+        let (value, receiver, import_module_path) = if self.index == GP_REFS_INDEX {
+            let tag = self.cursor.tag()?;
+            (u32::try_from(tag >> 2).ok()?, self.cursor.optional_id(tag & 2 != 0)?, self.cursor.optional_id(tag & 1 != 0)?)
+        } else {
+            (self.cursor.word()?, None, None)
+        };
+        let (file_id, ref_idx) = match self.prev {
+            Some((doc, idx)) if delta == 0 => (doc, idx.checked_add(1)?.checked_add(value)?),
+            Some((doc, _)) => (doc.checked_add(delta)?, value),
+            None => (delta, value),
+        };
+        self.prev = Some((file_id, ref_idx));
+        Some(GlobalRefSite { file_id, ref_idx, receiver, import_module_path })
+    }
+}
+
+impl<'a> GraphView<'a> {
+    /// Every part's length, record and row against its doc, the pool and the rest; see [`ShardGraph::open`].
+    fn check(&self) -> bool {
+        self.check_files().is_some()
+            && [GP_DEFS_INDEX, GP_REFS_INDEX, GP_REEXPORTS_INDEX].into_iter().all(|index| self.check_by_name(index).is_some())
+    }
+
+    fn part(&self, at: usize) -> (usize, usize) {
+        self.graph.parts[at]
+    }
+
+    /// An id in the pool.
+    fn is_sym(&self, raw: u32) -> bool {
+        (1..=self.graph.pool.count()).contains(&(raw as usize))
+    }
+
+    fn check_files(&self) -> Option<()> {
+        let docs = self.graph.doc_count;
+        let (bits, bits_len) = self.part(GP_HAS_GRAPH);
+        if bits_len != docs.div_ceil(8) || (!docs.is_multiple_of(8) && self.data[bits + bits_len - 1] >> (docs % 8) != 0) {
+            return None;
+        }
+        for offsets in [GP_SYM_OFFSETS, GP_IMP_OFFSETS, GP_REF_OFFSETS] {
+            let (start, len) = self.part(offsets);
+            if len != docs.checked_add(1)?.checked_mul(4)? || u32_at(self.data, start)? != 0
+                || u32_at(self.data, start + docs * 4)? as usize != self.part(offsets + 1).1 {
+                return None;
+            }
+            for doc in 0..docs as u32 {
+                let mut records = self.records(offsets, doc)?;
+                if records.count > 0 && !self.has_file_graph(doc) {
+                    return None;
+                }
+                let symbols = if offsets == GP_REF_OFFSETS { self.file_sym_count(doc) } else { 0 };
+                self.check_records(&mut records, offsets, symbols)?;
+            }
+        }
+        Some(())
+    }
+
+    fn check_records(&self, r: &mut Records<'_>, offsets: usize, symbols: u32) -> Option<()> {
+        let valid = |id: SymId| self.is_sym(id.get());
+        for idx in 0..r.count as usize {
+            if idx != 0 && idx.is_multiple_of(GRAPH_SKIP_STRIDE) {
+                let state = Checkpoint { pos: r.payload.pos, line: r.line, enclosing: r.enclosing };
+                if r.checkpoint(idx / GRAPH_SKIP_STRIDE)? != state {
+                    return None;
+                }
+            }
+            let ok = match offsets {
+                GP_SYM_OFFSETS => {
+                    let s = r.symbol()?;
+                    valid(s.name) && s.container.is_none_or(valid)
+                }
+                GP_IMP_OFFSETS => {
+                    let i = r.import()?;
+                    valid(i.local_name) && valid(i.imported_name) && valid(i.module_path)
+                }
+                _ => {
+                    let site = r.reference()?;
+                    valid(site.target_name) && site.receiver.is_none_or(valid)
+                        && (site.enclosing_idx == NO_ENCLOSING || site.enclosing_idx < symbols)
+                }
+            };
+            ok.then_some(())?;
+        }
+        (r.payload.pos == r.payload.bytes.len()).then_some(())
+    }
+
+    /// A by-name index strictly ascending by id, its groups non-empty and covering the rows back to back, and
+    /// every row naming a doc with a graph, an index inside that doc's records and ids in the pool, ordered
+    /// strictly by `(doc, idx)` within its group. Definitions name their symbol exactly; a reference site may
+    /// be indexed under the resolved name of an aliased import, which differs from its `target_name`; a
+    /// re-export is indexed under `last_segment(imported_name)` (or its local/imported name) and must be one.
+    fn check_by_name(&self, index: usize) -> Option<()> {
+        let (start, len) = self.part(index);
+        let rows_len = self.part(index + 1).1;
+        if !len.is_multiple_of(GRAPH_INDEX_LEN) || (len == 0 && rows_len != 0) {
+            return None;
+        }
+        let mut prev = 0;
+        for at in 0..len / GRAPH_INDEX_LEN {
+            let entry = start + at * GRAPH_INDEX_LEN;
+            let sym = u32_at(self.data, entry)?;
+            if sym <= prev || !self.is_sym(sym) || (at == 0 && u32_at(self.data, entry + 4)? != 0) {
+                return None;
+            }
+            prev = sym;
+            let mut rows = self.group(index, at)?;
+            while rows.cursor.pos < rows.cursor.bytes.len() {
+                let row = rows.next()?;
+                let (doc, idx) = (row.file_id, row.ref_idx);
+                let records = match index {
+                    GP_DEFS_INDEX => self.file_sym_count(doc),
+                    GP_REFS_INDEX => self.file_ref_count(doc),
+                    _ => self.file_imp_count(doc),
+                };
+                if !self.has_file_graph(doc) || idx >= records
+                    || [row.receiver, row.import_module_path].into_iter().flatten().any(|id| !self.is_sym(id.get())) {
+                    return None;
+                }
+                match index {
+                    GP_DEFS_INDEX => {
+                        if self.file_sym(doc, idx)?.name.get() != sym {
+                            return None;
+                        }
+                    }
+                    GP_REEXPORTS_INDEX => {
+                        let imp = self.file_imp(doc, idx)?;
+                        if !imp.is_reexport {
+                            return None;
+                        }
+                        let sym_name = self.sym_str(sym)?;
+                        let imported = self.sym_str(imp.imported_name.get())?;
+                        if sym_name != last_segment(imported)
+                            && imp.local_name.get() != sym
+                            && imp.imported_name.get() != sym
+                        {
+                            return None;
+                        }
+                    }
+                    // GP_REFS_INDEX: no name check; an aliased import's site is indexed under the resolved
+                    // imported name, not the `target_name` as written. Bounds, pool ids and the strictly
+                    // ascending `(doc, idx)` order above are the sound invariant.
+                    _ => {}
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// `doc`'s `[lo, hi)` in the records an offsets part indexes.
+    fn range(&self, offsets: usize, doc: u32) -> Option<(u32, u32)> {
+        if doc as usize >= self.graph.doc_count {
+            return None;
+        }
+        let at = self.part(offsets).0 + doc as usize * 4;
+        Some((u32_at(self.data, at)?, u32_at(self.data, at + 4)?))
+    }
+
+    fn records(&self, offsets: usize, doc: u32) -> Option<Records<'a>> {
+        let (lo, hi) = self.range(offsets, doc)?;
+        let (start, len) = self.part(offsets + 1);
+        let bytes = self.data[start..start + len].get(lo as usize..hi as usize)?;
+        Records::open(bytes, offsets)
+    }
+
+    fn count(&self, offsets: usize, doc: u32) -> u32 {
+        self.records(offsets, doc).map_or(0, |r| r.count)
+    }
+
+    /// How many strings the pool holds; their ids are `1..=sym_count`.
+    pub(crate) fn sym_count(&self) -> u32 {
+        self.graph.pool.count() as u32
+    }
+
+    /// The string `id` names; `None` for `0` or an id past the pool.
+    pub(crate) fn sym_str(&self, id: u32) -> Option<&'a str> {
+        self.graph.pool.get(self.data, id.checked_sub(1)?)
+    }
+
+    /// The id of `text`, by one FNV-1a probe of the pool's table.
+    pub(crate) fn lookup_sym(&self, text: &str) -> Option<u32> {
+        self.graph.pool.lookup(self.data, text).map(|id| id + 1)
+    }
+
+    /// Whether base doc `doc` has a graph entry, an empty one too.
+    pub(crate) fn has_file_graph(&self, doc: u32) -> bool {
+        let doc = doc as usize;
+        doc < self.graph.doc_count
+            && self.data.get(self.part(GP_HAS_GRAPH).0 + doc / 8).is_some_and(|byte| byte >> (doc % 8) & 1 == 1)
+    }
+
+    pub(crate) fn file_sym_count(&self, doc: u32) -> u32 {
+        self.count(GP_SYM_OFFSETS, doc)
+    }
+
+    pub(crate) fn file_imp_count(&self, doc: u32) -> u32 {
+        self.count(GP_IMP_OFFSETS, doc)
+    }
+
+    pub(crate) fn file_ref_count(&self, doc: u32) -> u32 {
+        self.count(GP_REF_OFFSETS, doc)
+    }
+
+    pub(crate) fn file_sym(&self, doc: u32, idx: u32) -> Option<CompactSymbol> {
+        self.records(GP_SYM_OFFSETS, doc)?.get(idx, Records::symbol)
+    }
+
+    pub(crate) fn file_imp(&self, doc: u32, idx: u32) -> Option<CompactImport> {
+        self.records(GP_IMP_OFFSETS, doc)?.get(idx, Records::import)
+    }
+
+    pub(crate) fn file_ref(&self, doc: u32, idx: u32) -> Option<CompactRef> {
+        self.records(GP_REF_OFFSETS, doc)?.get(idx, Records::reference)
+    }
+
+    pub(crate) fn file_syms(&self, doc: u32) -> impl Iterator<Item = CompactSymbol> + 'a {
+        let mut records = self.records(GP_SYM_OFFSETS, doc);
+        std::iter::from_fn(move || records.as_mut()?.symbol())
+    }
+
+    pub(crate) fn file_imps(&self, doc: u32) -> impl Iterator<Item = CompactImport> + 'a {
+        let mut records = self.records(GP_IMP_OFFSETS, doc);
+        std::iter::from_fn(move || records.as_mut()?.import())
+    }
+
+    pub(crate) fn file_refs(&self, doc: u32) -> impl Iterator<Item = CompactRef> + 'a {
+        let mut records = self.records(GP_REF_OFFSETS, doc);
+        std::iter::from_fn(move || records.as_mut()?.reference())
+    }
+
+    fn group(&self, index: usize, at: usize) -> Option<Rows<'a>> {
+        let (start, len) = self.part(index);
+        let (rows, rows_len) = self.part(index + 1);
+        let entry = start + at * GRAPH_INDEX_LEN;
+        let from = u32_at(self.data, entry + 4)? as usize;
+        let end = if entry + GRAPH_INDEX_LEN == start + len {
+            rows_len
+        } else {
+            u32_at(self.data, entry + GRAPH_INDEX_LEN + 4)? as usize
+        };
+        if from >= end {
+            return None;
+        }
+        let bytes = self.data[rows..rows + rows_len].get(from..end)?;
+        Some(Rows { index, cursor: Decoder { bytes, pos: 0 }, prev: None })
+    }
+
+    /// The rows indexed under `sym` in a by-name part, by binary search over its index.
+    fn rows(&self, index: usize, sym: u32) -> Rows<'a> {
+        let (start, len) = self.part(index);
+        let (mut lo, mut hi) = (0usize, len / GRAPH_INDEX_LEN);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match u32_at(self.data, start + mid * GRAPH_INDEX_LEN).map(|id| id.cmp(&sym)) {
+                Some(std::cmp::Ordering::Less) => lo = mid + 1,
+                Some(std::cmp::Ordering::Greater) => hi = mid,
+                Some(std::cmp::Ordering::Equal) => return self.group(index, mid).unwrap_or_default(),
+                None => break,
+            }
+        }
+        Rows::default()
+    }
+
+    /// The definitions named by pool id `sym`: `(base doc, index into its symbols)`, ascending.
+    pub(crate) fn defs_by_name(&self, sym: u32) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.rows(GP_DEFS_INDEX, sym).map(|row| (row.file_id, row.ref_idx))
+    }
+
+    /// The reference sites indexed under pool id `sym`, each naming its base doc and index into its refs.
+    pub(crate) fn refs_by_name(&self, sym: u32) -> impl Iterator<Item = GlobalRefSite> + 'a {
+        self.rows(GP_REFS_INDEX, sym)
+    }
+
+    /// The re-exports of pool id `sym`: `(base doc, index into its imports)`, ascending.
+    pub(crate) fn reexports_by_name(&self, sym: u32) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.rows(GP_REEXPORTS_INDEX, sym).map(|row| (row.file_id, row.ref_idx))
+    }
+}

@@ -1,0 +1,371 @@
+//! [`graph_section`]: a call graph's per-file records and by-name indexes laid out as one [`SEC_GRAPH`] body.
+//!
+//! Every name, container, receiver and module path is interned once into the section's own symbol pool, laid out
+//! as [`SEC_TERMS`] is and named by a 1-based id (`0` is none), so the writer takes strings and can be fed a base
+//! shard's graph and a live [`super::super::graph::CallGraph`] alike. Each part, every integer little-endian:
+//!
+//! - The pool: `count: u32, table_len: u32, buf_len: u32`, `offsets: [u32; count + 1]`, the FNV-1a probe table of
+//!   ids, the UTF-8 strings.
+//! - `has_graph: [u8; ceil(doc_count / 8)]`: bit `doc % 8` of byte `doc / 8` set where the doc has a graph entry,
+//!   an AST file with nothing in it too; a doc without one holds no records.
+//! - Per symbols, imports and refs: byte offsets by doc, then non-empty lists with a count, skip table and
+//!   varint records. Ref checkpoints include the previous line and enclosing symbol to restart delta decoding.
+//! - Per definitions, reference sites and re-exports: an index of (symbol id, byte start) strictly ascending
+//!   by id, then groups of delta-coded (doc, index) pairs. Sites carry their own optional receiver and module.
+
+use std::collections::HashMap;
+
+use super::super::symbols::SymbolKind;
+use super::write::{terms_section, to_u32};
+use super::*;
+
+/// A definition with its strings, before interning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphSymbolInput<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) kind: SymbolKind,
+    pub(crate) is_test: bool,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) container: Option<&'a str>,
+}
+
+/// An import with its strings, before interning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphImportInput<'a> {
+    pub(crate) local_name: &'a str,
+    pub(crate) imported_name: &'a str,
+    pub(crate) module_path: &'a str,
+    pub(crate) line: u32,
+    pub(crate) is_reexport: bool,
+}
+
+/// A reference site with its strings, before interning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphRefInput<'a> {
+    pub(crate) target_name: &'a str,
+    pub(crate) receiver: Option<&'a str>,
+    /// The innermost enclosing symbol, an index into the same file's symbols.
+    pub(crate) enclosing_idx: Option<u32>,
+    /// Bit 31 `is_call`, bit 30 `is_in_test`, bits `0..30` the line, as the call graph packs them.
+    pub(crate) line_and_flags: u32,
+}
+
+/// What one doc, named by its live doc id, contributes to the graph; present even where every list is empty.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShardGraphFileInput<'a> {
+    pub(crate) doc_id: u32,
+    pub(crate) symbols: Vec<GraphSymbolInput<'a>>,
+    pub(crate) imports: Vec<GraphImportInput<'a>>,
+    pub(crate) refs: Vec<GraphRefInput<'a>>,
+}
+
+/// A definition indexed under `name`: the doc's live id and the index into its symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphDefInput<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) doc_id: u32,
+    pub(crate) sym_idx: u32,
+}
+
+/// A reference site indexed under `name`, with the receiver and module the call graph resolved for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphRefSiteInput<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) doc_id: u32,
+    pub(crate) ref_idx: u32,
+    pub(crate) receiver: Option<&'a str>,
+    pub(crate) import_module_path: Option<&'a str>,
+}
+
+/// A re-export indexed under the `name` it re-exports: the doc's live id and the index into its imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphReexportInput<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) doc_id: u32,
+    pub(crate) imp_idx: u32,
+}
+
+/// The whole graph a shard holds: the files that have one, in any order, and the three by-name indexes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShardGraphInput<'a> {
+    pub(crate) files: Vec<ShardGraphFileInput<'a>>,
+    pub(crate) defs: Vec<GraphDefInput<'a>>,
+    pub(crate) refs: Vec<GraphRefSiteInput<'a>>,
+    pub(crate) reexports: Vec<GraphReexportInput<'a>>,
+}
+
+/// The section's strings by 1-based id, each stored once.
+struct Pool<'a> {
+    ids: HashMap<&'a str, u32>,
+    strings: Vec<&'a str>,
+}
+
+impl<'a> Pool<'a> {
+    /// Collect every distinct string before assigning ids, including aliases found only in the indexes.
+    fn collect(graph: &ShardGraphInput<'a>) -> Result<Self, &'static str> {
+        let mut ids = HashMap::new();
+        let mut add = |name| { ids.insert(name, 0); };
+        for file in &graph.files {
+            for s in &file.symbols {
+                add(s.name);
+                s.container.into_iter().for_each(&mut add);
+            }
+            for i in &file.imports {
+                add(i.local_name);
+                add(i.imported_name);
+                add(i.module_path);
+            }
+            for r in &file.refs {
+                add(r.target_name);
+                r.receiver.into_iter().for_each(&mut add);
+            }
+        }
+        for d in &graph.defs {
+            add(d.name);
+        }
+        for site in &graph.refs {
+            add(site.name);
+            site.receiver.into_iter().chain(site.import_module_path).for_each(&mut add);
+        }
+        for export in &graph.reexports {
+            add(export.name);
+        }
+        let mut strings: Vec<_> = ids.keys().copied().collect();
+        strings.sort_unstable();
+        for (idx, &text) in strings.iter().enumerate() {
+            ids.insert(text, to_u32(idx + 1, "too many graph strings")?);
+        }
+        Ok(Self { ids, strings })
+    }
+
+    fn id(&self, text: &str) -> Result<u32, &'static str> {
+        self.ids.get(text).copied().ok_or("missing graph string")
+    }
+
+    fn opt(&self, text: Option<&str>) -> Result<u32, &'static str> {
+        text.map_or(Ok(0), |text| self.id(text))
+    }
+}
+
+fn put(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// One by-name row before sorting: the name's id, the base doc, the index, and up to two more ids.
+type Row = (u32, u32, u32, [u32; 2]);
+
+/// Reserve space after the count and backfill the checkpoints as records are written.
+struct Skips {
+    next: usize,
+    payload: usize,
+}
+
+impl Skips {
+    fn begin(out: &mut Vec<u8>, count: usize, width: usize) -> Result<Self, &'static str> {
+        if count > 0 {
+            push_varint(out, to_u32(count, "too many graph records")?);
+        }
+        let next = out.len();
+        let size = (count.saturating_sub(1) / GRAPH_SKIP_STRIDE) * width;
+        out.resize(next + size, 0);
+        Ok(Self { next, payload: out.len() })
+    }
+
+    fn record(&mut self, out: &mut [u8], idx: usize, state: &[u32]) -> Result<(), &'static str> {
+        if idx != 0 && idx.is_multiple_of(GRAPH_SKIP_STRIDE) {
+            let offset = to_u32(out.len() - self.payload, "graph records past u32")?;
+            for word in std::iter::once(offset).chain(state.iter().copied()) {
+                out[self.next..self.next + 4].copy_from_slice(&word.to_le_bytes());
+                self.next += 4;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_symbols<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, symbols: &[GraphSymbolInput<'a>]) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, symbols.len(), 4)?;
+    for (idx, s) in symbols.iter().enumerate() {
+        skips.record(out, idx, &[])?;
+        let name = pool.id(s.name)?;
+        let container = pool.opt(s.container)?;
+        push_varint_u64(out, (u64::from(name) << 1) | u64::from(container != 0));
+        out.push((kind_code(s.kind) & 0x7f) | (u8::from(s.is_test) << 7));
+        push_varint(out, s.start_line);
+        push_varint_u64(out, zigzag_encode(i64::from(s.end_line) - i64::from(s.start_line)));
+        if container != 0 {
+            push_varint(out, container);
+        }
+    }
+    Ok(())
+}
+
+fn write_imports<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, imports: &[GraphImportInput<'a>]) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, imports.len(), 4)?;
+    for (idx, i) in imports.iter().enumerate() {
+        skips.record(out, idx, &[])?;
+        let local = pool.id(i.local_name)?;
+        let imported = pool.id(i.imported_name)?;
+        let same = local == imported;
+        push_varint_u64(out, (u64::from(local) << 2) | (u64::from(same) << 1) | u64::from(i.is_reexport));
+        if !same {
+            push_varint(out, imported);
+        }
+        push_varint(out, pool.id(i.module_path)?);
+        push_varint(out, i.line);
+    }
+    Ok(())
+}
+
+fn write_refs<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, file: &ShardGraphFileInput<'a>) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, file.refs.len(), 12)?;
+    let (mut prev_line, mut prev_enc) = (0, NO_ENCLOSING);
+    for (idx, r) in file.refs.iter().enumerate() {
+        skips.record(out, idx, &[prev_line, prev_enc])?;
+        if r.enclosing_idx.is_some_and(|idx| idx as usize >= file.symbols.len()) {
+            return Err("enclosing symbol past its file");
+        }
+        let target = pool.id(r.target_name)?;
+        let receiver = pool.opt(r.receiver)?;
+        let enclosing = r.enclosing_idx.unwrap_or(NO_ENCLOSING);
+        let tag = (u64::from(target) << 2) | (u64::from(receiver != 0) << 1) | u64::from(enclosing == prev_enc);
+        push_varint_u64(out, tag);
+        if receiver != 0 {
+            push_varint(out, receiver);
+        }
+        if enclosing != prev_enc {
+            push_varint(out, r.enclosing_idx.map_or(0, |idx| idx + 1));
+        }
+        let line = r.line_and_flags & GRAPH_LINE_MASK;
+        let delta = zigzag_encode(i64::from(line) - i64::from(prev_line));
+        push_varint_u64(out, (delta << 2) | u64::from(r.line_and_flags >> 30));
+        (prev_line, prev_enc) = (line, enclosing);
+    }
+    Ok(())
+}
+
+/// [`SEC_GRAPH`] over `doc_count` docs, each live doc id ranked by `base_of`, or why `graph` can't be one (a doc
+/// the shard lacks or given twice, an index past its file, an entry naming a doc with no graph).
+pub(super) fn graph_section(
+    graph: &ShardGraphInput<'_>,
+    base_of: &HashMap<u32, u32>,
+    doc_count: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut by_base: Vec<Option<&ShardGraphFileInput<'_>>> = vec![None; doc_count];
+    for file in &graph.files {
+        let base = *base_of.get(&file.doc_id).ok_or("graph names no doc")? as usize;
+        if by_base.get_mut(base).ok_or("graph names no doc")?.replace(file).is_some() {
+            return Err("duplicate graph file");
+        }
+    }
+    let pool = Pool::collect(graph)?;
+    let mut has_graph = vec![0u8; doc_count.div_ceil(8)];
+    let [mut sym_offsets, mut imp_offsets, mut ref_offsets] = [0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()];
+    let (mut syms, mut imps, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+    for (base, file) in by_base.iter().enumerate() {
+        if let Some(file) = file {
+            has_graph[base / 8] |= 1 << (base % 8);
+            write_symbols(&mut syms, &pool, &file.symbols)?;
+            write_imports(&mut imps, &pool, &file.imports)?;
+            write_refs(&mut refs, &pool, file)?;
+        }
+        put(&mut sym_offsets, to_u32(syms.len(), "too many graph symbols")?);
+        put(&mut imp_offsets, to_u32(imps.len(), "too many graph imports")?);
+        put(&mut ref_offsets, to_u32(refs.len(), "too many graph refs")?);
+    }
+
+    let file_of = |doc_id: u32| -> Result<(u32, &ShardGraphFileInput<'_>), &'static str> {
+        let base = *base_of.get(&doc_id).ok_or("graph names no doc")?;
+        let file = by_base[base as usize].ok_or("by-name entry names a doc with no graph")?;
+        Ok((base, file))
+    };
+    let mut defs = Vec::with_capacity(graph.defs.len());
+    for d in &graph.defs {
+        let (base, file) = file_of(d.doc_id)?;
+        if d.sym_idx as usize >= file.symbols.len() {
+            return Err("definition past its file");
+        }
+        defs.push((pool.id(d.name)?, base, d.sym_idx, [0; 2]));
+    }
+    let mut sites = Vec::with_capacity(graph.refs.len());
+    for r in &graph.refs {
+        let (base, file) = file_of(r.doc_id)?;
+        if r.ref_idx as usize >= file.refs.len() {
+            return Err("reference site past its file");
+        }
+        sites.push((pool.id(r.name)?, base, r.ref_idx, [pool.opt(r.receiver)?, pool.opt(r.import_module_path)?]));
+    }
+    let mut reexports = Vec::with_capacity(graph.reexports.len());
+    for r in &graph.reexports {
+        let (base, file) = file_of(r.doc_id)?;
+        if r.imp_idx as usize >= file.imports.len() {
+            return Err("re-export past its file");
+        }
+        reexports.push((pool.id(r.name)?, base, r.imp_idx, [0; 2]));
+    }
+    let pair = |out: &mut Vec<u8>, idx, _| push_varint(out, idx);
+    let (defs_index, defs) = by_name(defs, pair)?;
+    let (sites_index, sites) = by_name(sites, write_site)?;
+    let (reexports_index, reexports) = by_name(reexports, pair)?;
+
+    let parts: [Vec<u8>; GRAPH_PARTS] = [
+        terms_section(&pool.strings)?,
+        has_graph,
+        sym_offsets,
+        syms,
+        imp_offsets,
+        imps,
+        ref_offsets,
+        refs,
+        defs_index,
+        defs,
+        sites_index,
+        sites,
+        reexports_index,
+        reexports,
+    ];
+    let mut out = vec![0u8; GRAPH_HEADER_LEN];
+    out.reserve(parts.iter().map(Vec::len).sum());
+    for (at, part) in parts.iter().enumerate() {
+        let offset = out.len() as u64;
+        out[at * 16..at * 16 + 8].copy_from_slice(&offset.to_le_bytes());
+        out[at * 16 + 8..at * 16 + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    Ok(out)
+}
+
+fn write_site(out: &mut Vec<u8>, idx: u32, [receiver, module]: [u32; 2]) {
+    let tag = (u64::from(idx) << 2) | (u64::from(receiver != 0) << 1) | u64::from(module != 0);
+    push_varint_u64(out, tag);
+    for id in [receiver, module] {
+        if id != 0 {
+            push_varint(out, id);
+        }
+    }
+}
+
+/// Each name starts a fresh delta stream. In a single doc, encode the gap after the previous index.
+fn by_name(mut rows: Vec<Row>, write_idx: fn(&mut Vec<u8>, u32, [u32; 2])) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    rows.sort_unstable(); // Break ties on the optional ids before deduplicating.
+    rows.dedup_by_key(|row| (row.0, row.1, row.2));
+    let mut index = Vec::new();
+    let mut data = Vec::with_capacity(rows.len() * 2);
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        put(&mut index, group[0].0);
+        put(&mut index, to_u32(data.len(), "too many by-name rows")?);
+        let mut prev = None;
+        for &(_, doc, idx, ids) in group {
+            let (delta, value) = match prev {
+                Some((d, i)) if d == doc => (0, idx - i - 1),
+                Some((d, _)) => (doc - d, idx),
+                None => (doc, idx),
+            };
+            push_varint(&mut data, delta);
+            write_idx(&mut data, value, ids);
+            prev = Some((doc, idx));
+        }
+    }
+    Ok((index, data))
+}

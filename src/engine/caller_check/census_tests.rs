@@ -1,0 +1,123 @@
+//! Candidate selection compared with a full caller census over a sealed shard.
+
+use std::collections::BTreeMap;
+
+use super::super::CodeSearchIndex;
+use crate::shard_store::InMemoryShardStore;
+use crate::sha256::sha256_hex as content_hash_hex;
+
+#[test]
+fn caller_check_matches_full_census_across_shard_aliases_and_overlay() {
+    let mut files = BTreeMap::from([
+        ("lib.rs", "pub fn audit_record() {}\npub fn id() {}\npub fn café() {}"),
+        ("first.rs", "pub use crate::lib::audit_record as relay;"),
+        // Reverse declaration order forces the fixed point to revisit this path.
+        ("chain.rs", "pub use crate::next::second as forwarded;\npub use crate::first::relay as second;"),
+        ("alias.rs", "use crate::chain::forwarded as active;\nfn run() { active(); }"),
+        ("call.rs", "fn call() { audit_record(); id(); café(); }"),
+        ("removed.rs", "fn removed() { audit_record(); }"),
+        ("edited.rs", "fn old() { audit_record(); }"),
+        ("Cargo.lock", "audit_record id café"),
+        // Unindexed for Unicode folding, even though no searched name occurs here.
+        ("kelvin.txt", "K"),
+        ("decoy.rs", "// audit record\nfn other() {}"),
+        ("denied.rs", "fn hidden() { audit_record(); id(); café(); }"),
+    ]);
+    let mut base = CodeSearchIndex::new();
+    let mut hashes = BTreeMap::new();
+    for (&path, &text) in &files {
+        assert!(base.upsert_file(path, text));
+        hashes.insert(path.to_owned(), content_hash_hex(text.as_bytes()));
+    }
+    let store = InMemoryShardStore::default();
+    let key = content_hash_hex(b"caller-check-aliases");
+    assert!(base.seal_to_shard(&store, &key));
+    let mut index = CodeSearchIndex::new();
+    assert!(index.reopen_shard(&store, &key, &hashes));
+    assert!(index.find("Cargo.lock").expect("sealed lock file").body_truncated());
+    check_full_census(&index, &files);
+
+    assert!(index.remove_file("removed.rs"));
+    files.remove("removed.rs");
+    for (path, text) in [
+        ("edited.rs", "fn replacement() { id(); }"),
+        ("added.rs", "fn extra() { audit_record(); id(); café(); }"),
+        ("delta.rs", "use crate::chain::forwarded as dispatch;\nfn more() { dispatch(); }"),
+        ("go.sum", "audit_record id café"),
+    ] {
+        assert!(index.upsert_file(path, text));
+        files.insert(path, text);
+    }
+    assert!(index.find("go.sum").expect("delta lock file").body_truncated());
+    check_full_census(&index, &files);
+}
+
+fn check_full_census(index: &CodeSearchIndex, files: &BTreeMap<&str, &str>) {
+    let allowed: std::collections::HashSet<_> = files.keys().copied().filter(|&p| p != "denied.rs").collect();
+    // No reported edges: a missing candidate cannot be rescued by pinning a known caller.
+    let reported = super::SymbolGraph::default();
+    let symbols = index.symbols_in("lib.rs");
+    for name in ["audit_record", "id", "café"] {
+        let symbol = symbols.iter().find(|s| s.name == name).expect("definition");
+        let full = super::census(
+            index.graph_view(), "lib.rs", symbol, &reported, &allowed,
+            allowed.iter().map(|&path| (path, files[path])),
+        );
+        let actual = index.caller_check("lib.rs", symbol, &reported, |p| allowed.contains(p));
+        assert_eq!(actual, full, "full scan for {name}");
+        let sites = actual.frontier.iter().chain(&actual.frontier_candidates);
+        let paths: Vec<_> = sites.map(|site| site.path.as_str()).collect();
+        assert!(paths.contains(&"call.rs"), "{name}: {paths:?}");
+        if name == "audit_record" {
+            assert!(paths.contains(&"alias.rs"), "{paths:?}");
+            if files.contains_key("delta.rs") {
+                assert!(paths.contains(&"delta.rs"), "{paths:?}");
+            }
+            // Index selection must still admit unindexed files and reject the trigram decoy.
+            let candidates = index.census_candidate_refs("lib.rs", symbol, &reported, &allowed);
+            let selected: Vec<_> = candidates.refs.iter().map(|(_, doc)| doc.path()).collect();
+            assert!(selected.contains(&"kelvin.txt"), "unindexed shard doc: {selected:?}");
+            assert!(!selected.contains(&"decoy.rs"), "tokens alone would select the decoy: {selected:?}");
+            assert!(!selected.contains(&"denied.rs"));
+            // Only the subsequent exact text check may discard the unindexed false positive.
+            let inflated = index.census_candidates("lib.rs", symbol, &reported, &allowed);
+            assert!(!inflated.iter().any(|doc| doc.path.as_str() == "kelvin.txt"));
+        }
+    }
+}
+
+#[test]
+fn caller_check_follows_a_default_reexport_to_a_function_value_on_a_sealed_shard() {
+    let files = [
+        ("src/source.js", "export function target() { return 1; }"),
+        ("src/barrel.js", "export { target as default } from './source.js';"),
+        ("src/consumer.js", "import run from './barrel.js'; export function getHandler() { return run; }"),
+    ];
+    let mut base = CodeSearchIndex::new();
+    let mut hashes = BTreeMap::new();
+    for (path, text) in files {
+        assert!(base.upsert_file(path, text));
+        hashes.insert(path.to_owned(), content_hash_hex(text.as_bytes()));
+    }
+    let store = InMemoryShardStore::default();
+    let key = content_hash_hex(b"caller-check-default-reexport");
+    assert!(base.seal_to_shard(&store, &key));
+    let mut index = CodeSearchIndex::new();
+    assert!(index.reopen_shard(&store, &key, &hashes));
+
+    let path = "src/source.js";
+    let symbols = index.symbols_in(path);
+    let symbol = symbols.iter().find(|s| s.name == "target").expect("definition");
+    let reported = super::SymbolGraph::default();
+    let allowed = files.iter().map(|&(p, _)| p).collect();
+    let full = super::census(index.graph_view(), path, symbol, &reported, &allowed, files);
+    let report = index.caller_check(path, symbol, &reported, |_| true);
+    assert_eq!(report, full);
+    assert!(!report.complete, "{report:?}");
+    assert!(
+        report.frontier.iter().any(|site| {
+            site.path == "src/consumer.js" && site.reason == super::FrontierReason::FunctionValue
+        }),
+        "{report:?}"
+    );
+}

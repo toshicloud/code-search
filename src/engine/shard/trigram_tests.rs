@@ -1,0 +1,470 @@
+//! TSHCS001 v4, Stage 1: wire layout, conservative candidates and extraction.
+
+use std::sync::Arc;
+
+use crate::sha256::sha256_bytes;
+
+use super::trigram::TrigramQuery::{All, And, Any};
+use super::trigram::{MAX_TRIGRAMS_PER_DOC, TrigramQuery, extract_trigram_query, pack_trigram};
+use super::*;
+
+fn bytes(texts: &[&str], customize: impl FnOnce(&mut [ShardDocInput<'_>])) -> Vec<u8> {
+    let paths: Vec<_> = (0..texts.len()).map(|i| format!("{i:05}.rs")).collect();
+    let mut docs: Vec<_> = texts
+        .iter()
+        .zip(&paths)
+        .enumerate()
+        .map(|(i, (text, path))| ShardDocInput {
+            doc_id: 3 * i as u32 + 11,
+            path,
+            content: text.as_bytes(),
+            raw_len: text.len(),
+            content_deflated: false,
+            precomputed_trigrams: None,
+            sha256: None,
+            sha256_ascii: None,
+            total_lines: 1,
+            field_lens: [0; FIELD_COUNT],
+            is_test_file: false,
+            body_truncated: false,
+            fallback_symbols: &[],
+            fallback_symbol_is_test: &[],
+        })
+        .collect();
+    customize(&mut docs);
+    docs.reverse();
+    write_shard(&ShardInput {
+        docs,
+        terms: vec![],
+        fields: std::array::from_fn(|_| ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] }),
+        graph: ShardGraphInput::default(),
+    })
+    .unwrap()
+}
+
+fn shard(texts: &[&str]) -> ImmutableShard {
+    ImmutableShard::open(Arc::new(bytes(texts, |_| {}))).unwrap()
+}
+
+fn section(raw: &[u8]) -> (usize, usize) {
+    let dir = HEADER_FIXED_LEN + 7 * DIR_ENTRY_LEN;
+    assert_eq!(u32_at(raw, dir), Some(8));
+    (usize_at(raw, dir + 4).unwrap(), usize_at(raw, dir + 12).unwrap())
+}
+
+fn edited(raw: &[u8], at: usize, value: &[u8]) -> Option<ImmutableShard> {
+    let mut data = raw.to_vec();
+    data[at..at + value.len()].copy_from_slice(value);
+    let len = data.len() - DIGEST_LEN;
+    let digest = sha256_bytes(&data[..len]);
+    data[len..].copy_from_slice(&digest);
+    ImmutableShard::open(Arc::new(data))
+}
+
+fn tg(s: &str) -> u32 {
+    let b = s.as_bytes();
+    pack_trigram(b[0], b[1], b[2])
+}
+
+fn query(s: &str) -> Option<TrigramQuery> {
+    extract_trigram_query(s, false, true)
+}
+
+#[test]
+fn prepared_and_fallback_trigrams_write_identical_sections() {
+    let texts = ["ABCabcabc", "aa", "Kilo", "ſame", "truncated"];
+    let fallback = bytes(&texts, |docs| docs[4].body_truncated = true);
+    let prepared = bytes(&texts, |docs| {
+        docs[4].body_truncated = true;
+        for doc in docs.iter() {
+            let keys = trigram::extract_doc_trigrams(doc.content, doc.body_truncated);
+            assert_eq!(keys, write::doc_trigrams(doc));
+        }
+        docs[0].precomputed_trigrams = Some(Some(&[0x616263, 0x626361, 0x636162]));
+        docs[1].precomputed_trigrams = Some(Some(&[]));
+        for doc in &mut docs[2..] {
+            doc.precomputed_trigrams = Some(None);
+        }
+    });
+    assert_eq!(fallback, prepared);
+    // An unusable deflate stream would force fallback to mark this document unindexed.
+    let precomputed = bytes(&["abc"], |docs| {
+        docs[0].content_deflated = true;
+        docs[0].precomputed_trigrams = Some(Some(&[0x616263]));
+    });
+    let index = ImmutableShard::open(Arc::new(precomputed)).unwrap();
+    assert_eq!(index.trigram_df(tg("abc")), 1);
+    assert_eq!(index.trigram_unindexed_count(), 0);
+}
+
+#[test]
+fn fresh_and_strict_open_return_identical_records_and_candidates() {
+    let raw = bytes(&["ABC", "abc", "def", "K", "ſame"], |_| {});
+    let strict = ImmutableShard::open(Arc::new(raw.clone())).unwrap();
+    let fresh = ImmutableShard::open_fresh(Arc::new(raw.clone())).unwrap();
+    assert_eq!(fresh.doc_count(), strict.doc_count());
+    for id in 0..strict.doc_count() {
+        assert_eq!(fresh.doc(id), strict.doc(id));
+        assert_eq!(fresh.content(id), strict.content(id));
+    }
+    assert_eq!(fresh.trigram_unindexed_count(), strict.trigram_unindexed_count());
+    for key in ["abc", "def", "xyz"] {
+        let query = All(vec![tg(key)]);
+        assert_eq!(fresh.trigram_candidates(&query), strict.trigram_candidates(&query));
+    }
+    let (off, _) = section(&raw);
+    let mut bad = raw;
+    bad[off + 8] ^= 1;
+    assert!(ImmutableShard::open_fresh(Arc::new(bad)).is_none());
+}
+
+#[test]
+fn tight_layout_inline_deltas_and_v3_rejection() {
+    let raw = bytes(&["ABC", "abc", "def", "a"], |_| {});
+    assert_eq!(u32_at(&raw, 8), Some(VERSION));
+    assert_eq!(u32_at(&raw, 16), Some(9));
+    assert!(edited(&raw, 8, &3u32.to_le_bytes()).is_none());
+    assert!(edited(&raw, 8, &4u32.to_le_bytes()).is_none());
+    assert!(edited(&raw, 8, &5u32.to_le_bytes()).is_none());
+    let (off, len) = section(&raw);
+    assert_eq!(len, 40 + 24 + 2 + 8);
+    let s = &raw[off..off + len];
+    assert_eq!(u32_at(s, 0), Some(2));
+    assert_eq!(u32_at(s, 4), Some(1));
+    for (at, value) in [(8, 40), (16, 64), (24, 2), (32, 66), (44, 2), (56, META_INLINE | (2 << 32) | 1), (66, 0)] {
+        assert_eq!(u64_at(s, at), Some(value));
+    }
+    assert_eq!(u32_at(s, 40), Some(0x616263));
+    assert_eq!(u32_at(s, 52), Some(tg("def")));
+    assert_eq!(&s[64..66], &[0, 1]);
+    let index = ImmutableShard::open(Arc::new(raw)).unwrap().clone();
+    assert_eq!(index.trigram_section_len(), len);
+    assert_eq!(index.trigram_entry_count(), 2);
+    assert_eq!(index.trigram_df(tg("AbC")), 2);
+    assert_eq!(index.trigram_df(tg("def")), 1);
+    assert_eq!(index.trigram_df(tg("zzz")), 0);
+    assert_eq!(index.trigram_candidates(&All(vec![tg("def")])), Some(vec![2]));
+    let empty = shard(&[]);
+    assert_eq!(empty.trigram_section_len(), 40);
+    assert_eq!(empty.trigram_candidates(&All(vec![tg("abc")])), Some(vec![]));
+}
+
+#[test]
+fn stream_intersections_and_unions_across_words_and_multibyte_deltas() {
+    let mut texts = vec!["abc"; 301];
+    texts[1] = "abc def";
+    texts[131] = "def ghi";
+    texts[199] = "ghi abc";
+    texts[300] = "abc ghi def";
+    let raw = bytes(&texts, |docs| {
+        for i in [0, 63, 64, 299] {
+            docs[i].body_truncated = true;
+        }
+    });
+    let index = ImmutableShard::open(Arc::new(raw)).unwrap();
+    let (a, b, c) = (tg("abc"), tg("def"), tg("ghi"));
+    assert_eq!(index.trigram_unindexed_count(), 4);
+    assert_eq!(index.trigram_df(a), 296);
+    assert_eq!(index.trigram_candidates(&All(vec![a, b, c])), Some(vec![0, 63, 64, 299, 300]));
+    let union = Any(vec![All(vec![a, c]), All(vec![b, c])]);
+    assert_eq!(index.trigram_candidates(&union), Some(vec![0, 63, 64, 131, 199, 299, 300]));
+    let both = And(vec![union, All(vec![b]), All(vec![])]);
+    assert_eq!(index.trigram_candidates(&both), Some(vec![0, 63, 64, 131, 299, 300]));
+    assert_eq!(index.trigram_candidates(&All(vec![a, tg("xxx")])), Some(vec![0, 63, 64, 299]));
+    assert_eq!(index.trigram_candidates(&And(vec![All(vec![])])), None);
+    assert_eq!(index.trigram_candidates(&Any(vec![All(vec![a]), All(vec![])])), None);
+}
+
+#[test]
+fn incomplete_or_unicode_fold_sensitive_docs_are_never_filtered() {
+    static COMPRESSED: std::sync::LazyLock<Vec<u8>> =
+        std::sync::LazyLock::new(|| miniz_oxide::deflate::compress_to_vec(b"foo", 1));
+    let raw = bytes(&["foo", "foo", "foo", "Key", "ſun", "bar"], |docs| {
+        docs[0].body_truncated = true;
+        for doc in &mut docs[1..3] {
+            doc.content_deflated = true;
+            doc.content = &COMPRESSED;
+        }
+        docs[2].raw_len = 2;
+    });
+    let index = ImmutableShard::open(Arc::new(raw)).unwrap();
+    assert_eq!(index.trigram_unindexed_count(), 4);
+    assert_eq!(index.trigram_df(tg("foo")), 1);
+    assert_eq!(index.trigram_candidates(&All(vec![tg("foo")])), Some(vec![0, 1, 2, 3, 4]));
+    assert_eq!(index.trigram_candidates(&All(vec![tg("zzz")])), Some(vec![0, 2, 3, 4]));
+}
+
+#[test]
+fn unique_trigram_limit_is_inclusive() {
+    // A de Bruijn sequence: concatenate the length-one and length-three Lyndon words over
+    // 41 symbols distinct under ASCII folding. Each successive window adds one new trigram.
+    let mut text = String::new();
+    for a in b'!'..=b'I' {
+        text.push(char::from(a));
+        for b in a..=b'I' {
+            for c in a + 1..=b'I' {
+                text.extend([a, b, c].map(char::from));
+            }
+        }
+    }
+    let end = MAX_TRIGRAMS_PER_DOC + 2;
+    let repeated = "y".repeat(end + 1);
+    let index = shard(&[&text[..end], &text[..=end], &repeated]);
+    assert_eq!(index.trigram_unindexed_count(), 1);
+    assert_eq!(index.trigram_candidates(&All(vec![tg("zzz")])), Some(vec![1]));
+    assert_eq!(index.trigram_df(tg("yyy")), 1);
+}
+
+#[test]
+fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
+    let raw = bytes(&["abc", "ABC", "def"], |_| {});
+    let (off, len) = section(&raw);
+    let dir_len = HEADER_FIXED_LEN + 7 * DIR_ENTRY_LEN + 12;
+    for n in [39, len - 1] {
+        assert!(edited(&raw, dir_len, &(n as u64).to_le_bytes()).is_none());
+    }
+    for (at, n) in [(0, u32::MAX), (4, 0), (40, tg("def")), (52, 1 << 24)] {
+        assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}");
+    }
+    for (at, n) in [
+        (8, 41),
+        (16, 65),
+        (24, u64::MAX),
+        (32, 65),
+        (44, 1),
+        (44, 4),
+        (44, (2 << 32) | 2),
+        (56, META_INLINE | 2),
+        (56, META_INLINE | (3 << 32) | 1),
+        (66, 1 << 3),
+    ] {
+        assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n}");
+    }
+}
+
+#[test]
+fn malformed_postings_are_rejected_at_open() {
+    let raw = bytes(&["abc", "ABC", "def"], |_| {});
+    let (off, _) = section(&raw);
+    for bad in [[0, 0], [1, 2], [3, 1], [0, 0x80], [0x80, 0x80]] {
+        assert!(edited(&raw, off + 64, &bad).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn rejects_redirecting_abc_to_the_valid_def_postings() {
+    let raw = bytes(&["abc", "abc", "def", "def"], |_| {});
+    let (off, _) = section(&raw);
+    let abc_meta = off + trigram::TRIGRAM_HEADER_LEN + 4;
+    let def_meta = u64_at(&raw, abc_meta + ENTRY_LEN).unwrap();
+    assert!(edited(&raw, abc_meta, &def_meta.to_le_bytes()).is_none());
+}
+
+#[test]
+fn extracts_only_required_runs_with_bounded_expansion() {
+    let foo = Some(All(vec![tg("foo")]));
+    for pattern in [
+        r"^foo$",
+        r"\bfoo\B",
+        "[Ff]oo",
+        "(?i:foo)",
+        "foo|FOO",
+        "foo.*",
+        "foo(a|b)?",
+        "foo(bar){0,2}",
+        "foo(bar)*",
+        "(foo)+?",
+        r"\x66oo",
+    ] {
+        assert_eq!(query(pattern), foo, "{pattern}");
+    }
+    assert_eq!(query("foo|bar"), Some(Any(vec![All(vec![tg("foo")]), All(vec![tg("bar")])])));
+    assert_eq!(query("a{3}"), Some(All(vec![tg("aaa")])));
+    assert_eq!(query("a{2}b"), Some(All(vec![tg("aab")])));
+    assert_eq!(query("(ab){2,}"), query("abab"));
+    assert_eq!(query("ab[c-e]"), query("abc|abd|abe"));
+    assert_eq!(query("(f|b)oo"), query("foo|boo"));
+    assert_eq!(query(r"foo\.bar"), extract_trigram_query("foo.bar", true, true));
+    assert_eq!(extract_trigram_query("Key", true, false), None);
+    assert_eq!(extract_trigram_query("FOO", true, false), foo);
+    assert_eq!(extract_trigram_query("ab", true, true), None);
+    for pattern in [
+        "foo|a",
+        "foo|",
+        "a?bc",
+        "fo+",
+        "a*b?",
+        "ab{0,2}c",
+        "a[^z]b",
+        "^[^a]oo",
+        "a.b",
+        r"a\bb",
+        r"a\wz",
+        "a[0-9]b",
+        "(?i)ééé",
+        "(?x)foo",
+        "(?-u:foo)",
+        "(?=foo)",
+        "(?R)foo",
+        r"foo\1",
+        r"foo\u{41}",
+        r"foo\xFF",
+        "foo[[:alpha:]]",
+        "foo[a-z&&[^c]]",
+        "foo[",
+        "foo{2",
+        "foo{3,2}",
+        "foo(",
+        "foo)",
+    ] {
+        assert_eq!(query(pattern), None, "{pattern}");
+    }
+    assert_eq!(query(&["foo"; 17].join("|")), None);
+    assert_eq!(query(&format!("{}foo{}", "(".repeat(33), ")".repeat(33))), None);
+    let long: String = (0..200).map(|i| format!("{i:03}")).collect();
+    for literal in [true, false] {
+        let Some(All(keys)) = extract_trigram_query(&long, literal, true) else { panic!("literal run") };
+        assert_eq!(keys.len(), 64);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    }
+}
+
+#[test]
+fn regex_matches_are_a_subset_of_candidates() {
+    let corpus = [
+        "",
+        "a",
+        "ab",
+        "foo",
+        "FOO",
+        "fOo",
+        "food",
+        "foo.foo",
+        "foo.bar",
+        "foo+bar",
+        "foo|bar",
+        "foo[bar]",
+        "bar",
+        "boo",
+        "xoo",
+        "afoo",
+        "foo\nbar",
+        "a\nfoo\nb",
+        "foo bar",
+        "foo123bar",
+        "fooXXbar",
+        "fooXX",
+        "fo",
+        "fooo",
+        "abc",
+        "acc",
+        "azc",
+        "aaa",
+        "aaab",
+        "abab",
+        "abababc",
+        "barfoo",
+        "bar123foo",
+        "Key",
+        "KEY",
+        "ſun",
+        "Sun",
+        "kKs",
+        "ſſſ",
+        "ééé",
+        "ÉÉÉ",
+        "Éfoo",
+        "éfoo",
+        "élève",
+        "ÉLÈVE",
+        "ééfoo",
+        "☃☃☃",
+        "foo]abc",
+        "foo\\abc",
+        "foo-abc",
+        "fooabc",
+        "fooaabc",
+        "foo★abc",
+        "éé",
+        "fooβabc",
+    ];
+    let index = shard(&corpus);
+    let patterns = [
+        "foo",
+        "(?i)foo",
+        "(?x) f o o",
+        "(?m)^foo$",
+        r"\Afoo\z",
+        r"\bfoo\b",
+        r"foo\B",
+        "(?s)foo.bar",
+        "foo?",
+        "fo*",
+        "fo{0,2}",
+        "foo+",
+        "(ab){2,}",
+        "a{3}",
+        "(foo)?bar",
+        "(foo)*bar",
+        "foo(X){0,2}?bar",
+        "foo|bar",
+        "foo|a",
+        "(?:foo|bar).*foo",
+        "(?:f|b)oo",
+        "a[b-d]c",
+        "[Ff]oo",
+        "[^a]oo",
+        "[[:alpha:]]oo",
+        "foo[]a]abc",
+        r"foo[\]\\]abc",
+        "foo[-a]abc",
+        "foo[^z]abc",
+        "foo[a-z&&[^c]]abc",
+        r"foo\p{Greek}abc",
+        "ééé",
+        "(?i)élève",
+        "(?i:é)foo",
+        "(?i)é(?-i:foo)",
+        "(?-i:éé)foo",
+        "é{2}foo",
+        "☃{3}",
+        "(?i)key",
+        "(?i)sun",
+        "(?i)kks",
+        "(?i)sss",
+        "(?i)Key",
+        "(?i)ſun",
+        r"foo\.bar",
+        r"foo\+bar",
+        r"foo\|bar",
+        r"foo\[bar\]",
+        r"foo\x2Ebar",
+        r"foo\nbar",
+        r"foo\sbar",
+        r"foo\d+bar",
+        "(foo|bar)[0-9]+(bar|foo)",
+    ];
+    for (literal, patterns) in
+        [(false, patterns.as_slice()), (true, &["foo", "FOO", "foo.bar", "ééé", "KEY", "Sun", "Key", "ſun"][..])]
+    {
+        for &pattern in patterns {
+            let source = if literal { regex::escape(pattern) } else { pattern.to_owned() };
+            for sensitive in [false, true] {
+                let re = regex::RegexBuilder::new(&source).case_insensitive(!sensitive).build().unwrap();
+                let query = extract_trigram_query(pattern, literal, sensitive);
+                let ids = query.as_ref().map(|q| index.trigram_candidates(q).unwrap());
+                let mut witnessed = false;
+                for (id, text) in corpus.iter().enumerate() {
+                    if re.is_match(text) {
+                        witnessed = true;
+                        assert!(
+                            ids.as_ref().is_none_or(|v| v.binary_search(&(id as u32)).is_ok()),
+                            "missed {text:?} for {pattern:?}, sensitive={sensitive}, {query:?}"
+                        );
+                    }
+                }
+                assert!(witnessed, "missing witness for {pattern:?}");
+            }
+        }
+    }
+}

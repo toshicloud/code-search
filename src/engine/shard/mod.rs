@@ -1,0 +1,285 @@
+//! `TSHCS001`, the immutable base shard of a code search index: one sectioned, little-endian binary a store keeps
+//! by key ([`crate::shard_store::IndexShardStore`]). [`ImmutableShard`] reads raw sections in place and shares
+//! inflated sections across clones.
+//!
+//! The layout, every integer little-endian:
+//!
+//! - Header: the magic `TSHCS001`, the version `9` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
+//!   The high id bit marks a raw length (`u64`) followed by the deflated section.
+//! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
+//!   UTF-8 bytes.
+//! - [`SEC_DOCS`]: one fixed record of [`DOC_RECORD_LEN`] bytes per base id: the raw digest, the content's
+//!   offset and length in [`SEC_CONTENT`], raw length, line count, five field lengths, fallback symbols' start
+//!   and count, and `FLAG_*` bits. For a custom hash the digest slot holds a zero-padded (offset, length)
+//!   pair of u32s relative to the hash text tail immediately following the records.
+//! - [`SEC_FALLBACK_SYMS`]: `count: u32`, `buf_len: u32`, one record per symbol of a file no AST parse covers
+//!   (`name_off: u32, name_len: u32, kind: u8, is_test: u8, 0u16, start_line: u64, end_line: u64`), then the names.
+//! - [`SEC_CONTENT`]: raw UTF-8 or deflated text, omitted for [`FLAG_CONTENT_EXTERNAL`] docs (zero offset and length).
+//! - [`SEC_TERMS`]: `term_count: u32`, `table_len: u32` (a power of two above the count), `buf_len: u32`,
+//!   `offsets: [u32; T + 1]`, an FNV-1a linear-probe table of `id + 1` (`0` empty), then the UTF-8 terms.
+//! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
+//!   postings_off: u64, postings_len: u64`, offsets from the section's start), then per field its entries
+//!   `(term_id: u32, meta: u64)` ascending by term, and its postings. A `meta` with bit 63 set is one doc inline
+//!   (`doc << 32 | tf`); otherwise it is `byte_off << 32 | df`, `df` LEB128 pairs `(doc delta, tf)` at `byte_off`.
+//! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
+//!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
+//!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
+//!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
+//! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded trigram, meta) entries, doc delta postings
+//!   without term frequencies, then one bit per doc that must be searched even on a miss.
+//! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
+//! - Trailer: the SHA-256 of every byte before it.
+
+#![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
+
+pub(super) mod content_cache;
+pub(crate) mod graph_read;
+pub(crate) mod graph_write;
+mod read;
+pub(crate) mod trigram;
+mod write;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_v9;
+#[cfg(test)]
+mod trigram_tests;
+
+#[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
+pub use read::{ImmutableShard, ShardDoc};
+#[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
+pub(crate) use write::{
+    ShardDocInput, ShardFieldInput, ShardInput, write_shard, write_shard_file_sliced, write_shard_with_compiler_edges,
+};
+#[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
+pub(crate) use graph_read::GraphView;
+#[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
+pub(crate) use graph_write::{
+    GraphDefInput, GraphImportInput, GraphRefInput, GraphRefSiteInput, GraphReexportInput, GraphSymbolInput,
+    ShardGraphFileInput, ShardGraphInput,
+};
+
+use super::symbols::SymbolKind;
+
+/// The first eight bytes of every shard.
+pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
+/// v9 permits digest-verified workspace files in place of embedded document text.
+pub(crate) const VERSION: u32 = 9;
+const SEC_FLAG_DEFLATED: u32 = 1 << 31;
+const MAX_SECTION_RAW_BYTES: usize = 256 * 1024 * 1024;
+
+fn can_deflate(id: u32) -> bool {
+    matches!(id, SEC_TERMS | SEC_FIELDS | SEC_GRAPH | SEC_TRIGRAMS)
+}
+
+pub(crate) const SEC_PATHS: u32 = 1;
+pub(crate) const SEC_DOCS: u32 = 2;
+pub(crate) const SEC_FALLBACK_SYMS: u32 = 3;
+pub(crate) const SEC_CONTENT: u32 = 4;
+pub(crate) const SEC_TERMS: u32 = 5;
+pub(crate) const SEC_FIELDS: u32 = 6;
+pub(crate) const SEC_GRAPH: u32 = 7;
+pub(crate) const SEC_TRIGRAMS: u32 = 8;
+pub(crate) const SEC_COMPILER_EDGES: u32 = 9;
+/// Every section, in the order the writer lays them out; a shard holds each exactly once.
+const SECTIONS: [u32; 9] = [
+    SEC_PATHS, SEC_DOCS, SEC_FALLBACK_SYMS, SEC_CONTENT, SEC_TERMS, SEC_FIELDS, SEC_GRAPH, SEC_TRIGRAMS,
+    SEC_COMPILER_EDGES,
+];
+
+/// Magic, version, doc count and section count.
+const HEADER_FIXED_LEN: usize = 8 + 4 + 4 + 4;
+/// One directory entry: section id, offset, length.
+const DIR_ENTRY_LEN: usize = 4 + 8 + 8;
+/// The header with its full directory.
+const HEADER_LEN: usize = HEADER_FIXED_LEN + DIR_ENTRY_LEN * SECTIONS.len();
+/// The trailing SHA-256.
+const DIGEST_LEN: usize = 32;
+/// Every section starts at a multiple of this.
+const SECTION_ALIGN: usize = 8;
+
+/// The five fields, in their order in [`SEC_FIELDS`] and in a doc's field lengths.
+pub(crate) const FIELD_COUNT: usize = 5;
+pub(crate) const FIELD_PROD_SYMBOL: usize = 0;
+pub(crate) const FIELD_TEST_SYMBOL: usize = 1;
+pub(crate) const FIELD_PATH: usize = 2;
+pub(crate) const FIELD_DOC_HEADER: usize = 3;
+pub(crate) const FIELD_BODY: usize = 4;
+
+/// Bound on caller-supplied non-hex hash text in the optional tail.
+const MAX_CUSTOM_HASH_LEN: usize = 71;
+/// One [`SEC_DOCS`] record.
+const DOC_RECORD_LEN: usize = 32 + 8 + 4 + 4 + 4 + 4 * FIELD_COUNT + 4 + 4 + 4;
+
+pub(crate) const FLAG_IS_TEST_FILE: u32 = 1;
+pub(crate) const FLAG_BODY_TRUNCATED: u32 = 1 << 1;
+pub(crate) const FLAG_CONTENT_DEFLATED: u32 = 1 << 2;
+pub(crate) const FLAG_HAS_SHA256: u32 = 1 << 3;
+pub(crate) const FLAG_HAS_SHA256_ASCII: u32 = 1 << 4;
+const FLAG_CONTENT_EXTERNAL: u32 = 1 << 5;
+const KNOWN_FLAGS: u32 = FLAG_IS_TEST_FILE | FLAG_BODY_TRUNCATED | FLAG_CONTENT_DEFLATED
+    | FLAG_HAS_SHA256 | FLAG_HAS_SHA256_ASCII | FLAG_CONTENT_EXTERNAL;
+
+/// One [`SEC_FALLBACK_SYMS`] record.
+const SYM_RECORD_LEN: usize = 4 + 4 + 1 + 1 + 2 + 8 + 8;
+/// One [`SEC_FIELDS`] field header.
+const FIELD_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8;
+/// One `(term_id, meta)` entry.
+const ENTRY_LEN: usize = 4 + 8;
+/// A `meta` holding its one doc inline.
+const META_INLINE: u64 = 1 << 63;
+/// The 31 bits of a `meta`'s high half that hold a doc or a byte offset.
+const META_HIGH_MASK: u64 = 0x7FFF_FFFF;
+/// The most docs, and the most posting bytes per field, a shard holds: what 31 bits name.
+const MAX_ADDRESS: usize = 0x7FFF_FFFF;
+
+/// The parts of [`SEC_GRAPH`], in their order: the symbol pool, the docs-with-a-graph bits, the symbol offsets and
+/// records, the import offsets and records, the ref offsets and records, then the index and rows of definitions,
+/// reference sites and re-exports by name.
+const GRAPH_PARTS: usize = 14;
+const GP_POOL: usize = 0;
+const GP_HAS_GRAPH: usize = 1;
+const GP_SYM_OFFSETS: usize = 2;
+const GP_IMP_OFFSETS: usize = 4;
+const GP_REF_OFFSETS: usize = 6;
+const GP_DEFS_INDEX: usize = 8;
+const GP_REFS_INDEX: usize = 10;
+const GP_REEXPORTS_INDEX: usize = 12;
+/// The `(offset, len)` pairs that open [`SEC_GRAPH`].
+const GRAPH_HEADER_LEN: usize = 16 * GRAPH_PARTS;
+/// A by-name index entry: `(sym_id, byte_start)` over its rows.
+const GRAPH_INDEX_LEN: usize = 8;
+const GRAPH_SKIP_STRIDE: usize = 16;
+const GRAPH_LINE_MASK: u32 = 0x3fff_ffff;
+/// A ref's `enclosing_idx` naming no symbol.
+const NO_ENCLOSING: u32 = u32::MAX;
+
+/// A [`SymbolKind`]'s code in [`SEC_FALLBACK_SYMS`] and [`SEC_GRAPH`]; a new kind fails to compile here until it has one.
+fn kind_code(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Function => 0,
+        SymbolKind::Struct => 1,
+        SymbolKind::Enum => 2,
+        SymbolKind::Trait => 3,
+        SymbolKind::Impl => 4,
+        SymbolKind::Type => 5,
+        SymbolKind::Const => 6,
+        SymbolKind::Module => 7,
+        SymbolKind::Class => 8,
+        SymbolKind::Interface => 9,
+        SymbolKind::Message => 10,
+        SymbolKind::Service => 11,
+        SymbolKind::Rpc => 12,
+        SymbolKind::Variant => 13,
+    }
+}
+
+/// The [`SymbolKind`] `code` names, where it names one.
+fn kind_from_code(code: u8) -> Option<SymbolKind> {
+    const KINDS: [SymbolKind; 14] = [
+        SymbolKind::Function,
+        SymbolKind::Struct,
+        SymbolKind::Enum,
+        SymbolKind::Trait,
+        SymbolKind::Impl,
+        SymbolKind::Type,
+        SymbolKind::Const,
+        SymbolKind::Module,
+        SymbolKind::Class,
+        SymbolKind::Interface,
+        SymbolKind::Message,
+        SymbolKind::Service,
+        SymbolKind::Rpc,
+        SymbolKind::Variant,
+    ];
+    KINDS.get(usize::from(code)).copied()
+}
+
+/// The slot `hash` starts probing at in a table of `table_len` (a power of two) slots, alike on every platform.
+fn home_slot(hash: u64, table_len: usize) -> usize {
+    (hash & (table_len as u64 - 1)) as usize
+}
+
+/// The smallest power-of-two table above `count` terms that keeps the load at or under 0.7.
+fn term_table_len(count: usize) -> usize {
+    let mut len = 1usize;
+    while len <= count || count.saturating_mul(10) > len.saturating_mul(7) {
+        len = len.saturating_mul(2);
+    }
+    len
+}
+
+/// `len` bytes of `bytes` at `off`, where they are all there.
+fn slice_at(bytes: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    bytes.get(off..off.checked_add(len)?)
+}
+
+fn u32_at(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(slice_at(bytes, off, 4)?.try_into().ok()?))
+}
+
+fn u64_at(bytes: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(slice_at(bytes, off, 8)?.try_into().ok()?))
+}
+
+/// A `u64` offset or length as a `usize`, where it fits.
+fn usize_at(bytes: &[u8], off: usize) -> Option<usize> {
+    usize::try_from(u64_at(bytes, off)?).ok()
+}
+
+/// Appends `value` as an unsigned LEB128 varint.
+fn push_varint(out: &mut Vec<u8>, value: u32) {
+    push_varint_u64(out, u64::from(value));
+}
+
+fn push_varint_u64(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn zigzag_encode(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn zigzag_decode(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// The unsigned LEB128 `u32` at `*pos`, advancing past it; `None` past the end or for more than 32 bits.
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in [0u32, 7, 14, 21, 28] {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        let low = u32::from(byte & 0x7F);
+        if shift == 28 && low > 0x0F {
+            return None;
+        }
+        value |= low << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
