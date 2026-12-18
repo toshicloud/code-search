@@ -369,6 +369,8 @@ struct SandboxCheckedFs<'a> {
     policy: Option<&'a ReadPolicy>,
     requested_root: String,
     real_root: String,
+    // The canonical prefix leased for this walk, not necessarily the pinned workspace.
+    search_root: &'a Path,
     // A cold subtree or a concurrent invalidation can leave the answer's files
     // outside the retained index by the time the response is built.
     reads: RefCell<Vec<String>>,
@@ -398,6 +400,35 @@ impl SandboxCheckedFs<'_> {
         Ok(())
     }
 
+    fn check_subtree(&self, path: &str) -> Result<(), FsError> {
+        if Path::new(path)
+            .strip_prefix(self.search_root)
+            .is_ok_and(|tail| {
+                tail.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+        {
+            return Ok(());
+        }
+        Err(FsError::new(
+            FsErrorKind::PolicyDenied,
+            format!("{path}: outside the search prefix"),
+        ))
+    }
+
+    fn file_path<'a>(&self, path: &'a str) -> Result<std::borrow::Cow<'a, str>, FsError> {
+        self.check_both(path)?;
+        let real = self.disk_path(path);
+        // F7: index_subtree stats and reads the workspace .gitignore before walking
+        // the prefix. Nested ignore files are only read in directories it visits.
+        if Path::new(real.as_ref()).strip_prefix(&self.real_root).ok()
+            != Some(Path::new(".gitignore"))
+        {
+            self.check_subtree(&real)?;
+        }
+        Ok(real)
+    }
+
     fn disk_path<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
         if self.requested_root != self.real_root
             && let Some(real) = rebase(path, &self.requested_root, &self.real_root)
@@ -410,8 +441,7 @@ impl SandboxCheckedFs<'_> {
 
 impl Fs for SandboxCheckedFs<'_> {
     fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
-        self.check_both(path)?;
-        let real = self.disk_path(path);
+        let real = self.file_path(path)?;
         let mut stat = self.disk.stat(&real)?;
         if let Some(entry) = &mut stat
             && entry.path == real
@@ -423,8 +453,7 @@ impl Fs for SandboxCheckedFs<'_> {
     }
 
     fn read(&self, path: &str) -> Result<Contents, FsError> {
-        self.check_both(path)?;
-        let contents = self.disk.read(&self.disk_path(path))?;
+        let contents = self.disk.read(&self.file_path(path)?)?;
         self.reads.borrow_mut().push(path.to_owned());
         Ok(contents)
     }
@@ -432,6 +461,7 @@ impl Fs for SandboxCheckedFs<'_> {
     fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
         self.check_both(path)?;
         let real = self.disk_path(path);
+        self.check_subtree(&real)?;
         let mut entries = self.disk.list(&real)?;
         if real != path {
             for entry in &mut entries {
@@ -514,7 +544,10 @@ fn search(
     if let Err(error) = sandbox_fs::check_read(policy, real_root_str) {
         return Response::error(id, "permission_denied", error.message);
     }
-    let disk = match disk::DiskFs::open(real_root_str) {
+    let Some(base_str) = base.to_str() else {
+        return Response::error(id, "permission_denied", "non-UTF-8 workspace root");
+    };
+    let disk = match disk::DiskFs::open(base_str) {
         Ok(disk) => disk,
         Err(error) => return io_error(error),
     };
@@ -534,8 +567,9 @@ fn search(
     let checked = SandboxCheckedFs {
         disk,
         policy,
-        requested_root: root,
-        real_root: real_root_str.to_owned(),
+        requested_root: workspace.to_owned(),
+        real_root: base_str.to_owned(),
+        search_root: &real_root,
         reads: RefCell::default(),
     };
     let fs = CancellableFs::new(&checked, &is_cancelled);
@@ -642,6 +676,9 @@ fn seeds(search: &RwLock<WorkspaceCodeSearch>, query: &str, answer: &str) -> Vec
         .take(3)
         .collect()
 }
+
+#[cfg(test)]
+mod path_prefix_tests;
 
 #[cfg(test)]
 mod tests {
