@@ -4,8 +4,7 @@
 //! code search engine.
 
 pub mod engine;
-#[allow(dead_code)]
-pub(crate) mod sha256;
+pub mod sha256;
 pub mod shard_store;
 mod trigram_grep;
 

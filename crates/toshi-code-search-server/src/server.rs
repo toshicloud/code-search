@@ -1,0 +1,615 @@
+//! Four threads handle queued searches and outlines without blocking the dispatcher.
+//! Cancellation is registered before enqueueing, including for work not yet started.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io::{self, Stdout};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::disk;
+use crate::workspace::FsError;
+use crate::workspace::FsErrorKind;
+use crate::workspace::{ReadPolicy, ToolCall};
+use crate::workspace::{
+    code_search::{CodeSearchCache, WorkspaceCodeSearch},
+    pack::{
+        CODE_SEARCH, CodeSearchServices, Failure,
+        code_search::{
+            CancellableFs, code_search_args, resolve_search_folder, run_code_search_with_cancel,
+        },
+        fs::{Contents, Fs, Stat},
+        sandbox_fs,
+    },
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::protocol::{
+    CancelParams, FrameRead, HitSeed, InvalidateParams, MAX_FRAME_BYTES, OutlineParams,
+    OutlineResult, PrewarmParams, Request, Response, SearchParams, SearchResult, read_line_capped,
+    write_response,
+};
+
+const MAX_SEARCHES: usize = 4;
+const MAX_PENDING_SEARCHES: usize = 16;
+const MAX_OUTLINE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+const TICK: Duration = Duration::from_millis(200);
+
+enum Incoming {
+    Frame(Vec<u8>),
+    TooLarge,
+    Eof,
+    IoError,
+}
+
+fn input() -> mpsc::Receiver<Incoming> {
+    let (tx, rx) = mpsc::sync_channel(16);
+    thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let incoming = match read_line_capped(&mut reader, MAX_FRAME_BYTES) {
+                Ok(FrameRead::Line(bytes)) => Incoming::Frame(bytes),
+                Ok(FrameRead::TooLarge) => Incoming::TooLarge,
+                Ok(FrameRead::Eof) => Incoming::Eof,
+                Err(_) => Incoming::IoError,
+            };
+            let done = matches!(incoming, Incoming::Eof | Incoming::IoError);
+            if tx.send(incoming).is_err() || done {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+enum Work {
+    Search(SearchParams),
+    Outline(OutlineParams),
+}
+
+struct QueuedRequest {
+    id: u64,
+    work: Work,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: VecDeque<QueuedRequest>,
+    cancels: HashMap<u64, Arc<AtomicBool>>,
+    stopping: bool,
+}
+
+struct Server {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    in_flight: AtomicUsize,
+    last_activity: Mutex<Instant>,
+    writer: Mutex<Stdout>,
+    cache: CodeSearchCache,
+}
+
+impl Server {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    fn send(&self, resp: Response) -> io::Result<()> {
+        let mut writer = self.writer.lock().unwrap();
+        match write_response(&mut *writer, &resp) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
+                &mut *writer,
+                &Response::error(resp.id, "frame_too_large", "response exceeds frame limit"),
+            ),
+            result => result,
+        }
+    }
+
+    fn process_queue(&self) {
+        loop {
+            let mut queue = self.queue.lock().unwrap();
+            while queue.pending.is_empty() && !queue.stopping {
+                queue = self.ready.wait(queue).unwrap();
+            }
+            if queue.stopping {
+                return;
+            }
+            let QueuedRequest {
+                id,
+                work,
+                cancelled,
+            } = queue.pending.pop_front().unwrap();
+            drop(queue);
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Response::error(id, "cancelled", "search cancelled");
+                }
+                match work {
+                    Work::Search(params) => search(&self.cache, id, params, &cancelled),
+                    Work::Outline(params) => {
+                        let outline = crate::outline::render_ast_outline(
+                            &params.path,
+                            &params.content,
+                            params.max_bytes,
+                        );
+                        Response::success(id, json!(OutlineResult { outline }))
+                    }
+                }
+            }))
+            .unwrap_or_else(|_| Response::error(id, "internal", "search failed"));
+            let mut queue = self.queue.lock().unwrap();
+            let cancelled = queue.cancels.remove(&id).unwrap().load(Ordering::Relaxed);
+            drop(queue);
+            let _ = self.send(if cancelled {
+                Response::error(id, "cancelled", "search cancelled")
+            } else {
+                response
+            });
+            self.touch();
+            self.in_flight.fetch_sub(1, Ordering::Release);
+            self.ready.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.stopping = true;
+        for flag in queue.cancels.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.in_flight
+            .fetch_sub(queue.pending.len(), Ordering::Release);
+        queue.pending.clear();
+        self.ready.notify_all();
+    }
+
+    fn dispatch(&self, request: Request) -> Result<Option<Response>, Response> {
+        let Request { id, method, params } = request;
+        if !params.is_object() {
+            return Err(Response::error(
+                id,
+                "invalid_argument",
+                "expected params object",
+            ));
+        }
+        let result = match method.as_str() {
+            "ping" => json!({"ok": true}),
+            "prewarm" => {
+                let params: PrewarmParams = decode(id, params)?;
+                disk::session_cwd_prewarm_hook(|| true)(&params.cwd);
+                json!({"ok": true})
+            }
+            "invalidate" => {
+                let params = decode(id, params)?;
+                invalidate(&self.cache, params);
+                json!({"ok": true})
+            }
+            "cancel" => {
+                let params: CancelParams = decode(id, params)?;
+                let queue = self.queue.lock().unwrap();
+                let flag = queue.cancels.get(&params.request_id);
+                if let Some(flag) = flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                json!({"cancelled": flag.is_some()})
+            }
+            "search" | "outline" => {
+                let work = if method == "outline" {
+                    let params: OutlineParams = decode(id, params)?;
+                    if params.content.len() > MAX_OUTLINE_CONTENT_BYTES {
+                        return Ok(Some(Response::success(
+                            id,
+                            json!(OutlineResult { outline: None }),
+                        )));
+                    }
+                    Work::Outline(params)
+                } else {
+                    Work::Search(decode(id, params)?)
+                };
+                let mut queue = self.queue.lock().unwrap();
+                if queue.cancels.contains_key(&id) {
+                    return Err(Response::error(
+                        id,
+                        "invalid_argument",
+                        "duplicate search id",
+                    ));
+                }
+                if queue.pending.len() >= MAX_PENDING_SEARCHES {
+                    return Err(Response::error(id, "unavailable", "search queue full"));
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                queue.cancels.insert(id, cancelled.clone());
+                self.in_flight.fetch_add(1, Ordering::Release);
+                queue.pending.push_back(QueuedRequest {
+                    id,
+                    work,
+                    cancelled,
+                });
+                self.ready.notify_one();
+                return Ok(None);
+            }
+            _ => return Err(Response::error(id, "invalid_argument", "unknown method")),
+        };
+        Ok(Some(Response::success(id, result)))
+    }
+}
+
+fn decode<T: DeserializeOwned>(id: u64, params: Value) -> Result<T, Response> {
+    serde_json::from_value(params)
+        .map_err(|error| Response::error(id, "invalid_argument", error.to_string()))
+}
+
+pub fn serve(idle_secs: u64) -> i32 {
+    let server = Arc::new(Server {
+        queue: Mutex::default(),
+        ready: Condvar::new(),
+        in_flight: AtomicUsize::new(0),
+        last_activity: Mutex::new(Instant::now()),
+        writer: Mutex::new(io::stdout()),
+        cache: CodeSearchCache::default()
+            .with_prewarm_coordinator(disk::shared_prewarm_coordinator()),
+    });
+    for _ in 0..MAX_SEARCHES {
+        let server = server.clone();
+        thread::spawn(move || server.process_queue());
+    }
+    let rx = input();
+    loop {
+        let incoming = match rx.recv_timeout(TICK) {
+            Ok(frame) => frame,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if idle_secs > 0
+                    && server.in_flight.load(Ordering::Acquire) == 0
+                    && server.last_activity.lock().unwrap().elapsed()
+                        >= Duration::from_secs(idle_secs)
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        server.touch();
+        let reply = match incoming {
+            Incoming::Eof | Incoming::IoError => break,
+            Incoming::TooLarge => {
+                Response::error(0, "frame_too_large", "request exceeds frame limit")
+            }
+            Incoming::Frame(frame) => match serde_json::from_slice::<Request>(&frame) {
+                Err(error) => Response::error(0, "invalid_argument", error.to_string()),
+                Ok(req) if req.method == "shutdown" && req.params.is_object() => {
+                    server.stop();
+                    let _ = server.send(Response::success(req.id, json!({"ok": true})));
+                    disk::shutdown_if_started();
+                    return 0;
+                }
+                Ok(req) => match server.dispatch(req) {
+                    Ok(None) => continue,
+                    Ok(Some(resp)) | Err(resp) => resp,
+                },
+            },
+        };
+        if server.send(reply).is_err() {
+            break;
+        }
+    }
+    server.stop();
+    let _ = server
+        .ready
+        .wait_timeout_while(server.queue.lock().unwrap(), TICK, |_| {
+            server.in_flight.load(Ordering::Acquire) != 0
+        });
+    disk::shutdown_if_started();
+    0
+}
+
+fn invalidate(cache: &CodeSearchCache, params: InvalidateParams) {
+    let root = Path::new(&params.root);
+    let real = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let paths: Vec<_> = params
+        .paths
+        .iter()
+        .map(|path| {
+            real.join(
+                Path::new(path)
+                    .strip_prefix(root)
+                    .unwrap_or(Path::new(path)),
+            )
+        })
+        .collect();
+    if let Some(search) = disk::existing_shared_code_search(&real)
+        && let Ok(mut index) = search.try_write()
+    {
+        for path in &paths {
+            index.remove_path(&path.to_string_lossy());
+        }
+    }
+    // This notification has no originating session. Two distinct exclusions also
+    // evict unnamed sessions. The coordinator drops overlapping pools and walks.
+    for except in ["", "invalidate"] {
+        cache.evict_other_sessions(except, paths.iter().filter_map(|path| path.to_str()));
+    }
+}
+
+struct SandboxCheckedFs<'a> {
+    disk: disk::DiskFs,
+    policy: Option<&'a ReadPolicy>,
+    requested_root: String,
+    real_root: String,
+    // A cold subtree or a concurrent invalidation can leave the answer's files
+    // outside the retained index by the time the response is built.
+    reads: RefCell<Vec<String>>,
+}
+
+fn rebase(path: &str, from: &str, to: &str) -> Option<String> {
+    let tail = Path::new(path).strip_prefix(from).ok()?;
+    if tail.as_os_str().is_empty() {
+        return Some(to.to_owned());
+    }
+    Some(Path::new(to).join(tail).to_string_lossy().into_owned())
+}
+
+impl SandboxCheckedFs<'_> {
+    fn check_both(&self, path: &str) -> Result<(), FsError> {
+        sandbox_fs::check_read(self.policy, path)?;
+        if self.policy.is_some() && self.requested_root != self.real_root {
+            for (from, to) in [
+                (&self.requested_root, &self.real_root),
+                (&self.real_root, &self.requested_root),
+            ] {
+                if let Some(other) = rebase(path, from, to) {
+                    sandbox_fs::check_read(self.policy, &other)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn disk_path<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.requested_root != self.real_root
+            && let Some(real) = rebase(path, &self.requested_root, &self.real_root)
+        {
+            return real.into();
+        }
+        path.into()
+    }
+}
+
+impl Fs for SandboxCheckedFs<'_> {
+    fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+        self.check_both(path)?;
+        let real = self.disk_path(path);
+        let mut stat = self.disk.stat(&real)?;
+        if let Some(entry) = &mut stat
+            && entry.path == real
+            && real != path
+        {
+            entry.path = path.to_owned();
+        }
+        Ok(stat)
+    }
+
+    fn read(&self, path: &str) -> Result<Contents, FsError> {
+        self.check_both(path)?;
+        let contents = self.disk.read(&self.disk_path(path))?;
+        self.reads.borrow_mut().push(path.to_owned());
+        Ok(contents)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+        self.check_both(path)?;
+        let real = self.disk_path(path);
+        let mut entries = self.disk.list(&real)?;
+        if real != path {
+            for entry in &mut entries {
+                if let Some(name) = rebase(&entry.path, &real, path) {
+                    entry.path = name;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn write(&self, path: &str, bytes: &[u8], digest: &str) -> Result<String, FsError> {
+        self.disk.write(path, bytes, digest)
+    }
+
+    fn delete(&self, path: &str, digest: &str) -> Result<(), FsError> {
+        self.disk.delete(path, digest)
+    }
+}
+
+fn search(
+    cache: &CodeSearchCache,
+    id: u64,
+    params: SearchParams,
+    cancelled: &AtomicBool,
+) -> Response {
+    let is_cancelled = || cancelled.load(Ordering::Relaxed);
+    let call = ToolCall {
+        name: CODE_SEARCH.into(),
+        arguments: params.args.to_string(),
+    };
+    let args = match code_search_args(Some(&call)) {
+        Ok((_, args)) => args,
+        Err(error) => return Response::error(id, "invalid_argument", error.message),
+    };
+    let sandbox = params.sandbox.map(|policy| ReadPolicy {
+        read_denies: policy.read_denies,
+        read_exceptions: policy.read_exceptions,
+    });
+    let policy = sandbox.as_ref();
+    let cwd = params.cwd.as_deref();
+    let root = match resolve_search_folder(args.path_prefix.as_deref(), cwd) {
+        Ok(root) => root,
+        Err(error) => match cwd {
+            Some(cwd) => cwd.to_owned(),
+            None => return Response::error(id, "invalid_argument", error.message),
+        },
+    };
+    let path = Path::new(&root);
+    let Some(workspace) = cwd.filter(|cwd| !cwd.is_empty() && path.starts_with(cwd)) else {
+        return Response::error(id, "invalid_argument", "expected a folder in the workspace");
+    };
+    if let Err(error) = sandbox_fs::check_read(policy, &root) {
+        return Response::error(id, "permission_denied", error.message);
+    }
+    // Pinning a prefix as a root must not turn a link below the workspace
+    // into an independent walk of another directory.
+    let io_error = |error: io::Error| {
+        let code = if error.kind() == io::ErrorKind::PermissionDenied {
+            "permission_denied"
+        } else {
+            "unavailable"
+        };
+        Response::error(id, code, error.to_string())
+    };
+    let base = match Path::new(workspace).canonicalize() {
+        Ok(base) => base,
+        Err(error) => return io_error(error),
+    };
+    let real_root = match path.canonicalize() {
+        Ok(target) => target,
+        Err(error) => return io_error(error),
+    };
+    if real_root != base.join(path.strip_prefix(workspace).unwrap()) {
+        return Response::error(id, "permission_denied", "search prefix crosses a link");
+    }
+    let Some(real_root_str) = real_root.to_str() else {
+        return Response::error(id, "permission_denied", "non-UTF-8 search root");
+    };
+    if let Err(error) = sandbox_fs::check_read(policy, real_root_str) {
+        return Response::error(id, "permission_denied", error.message);
+    }
+    let disk = match disk::DiskFs::open(real_root_str) {
+        Ok(disk) => disk,
+        Err(error) => return io_error(error),
+    };
+    // A sandboxed request must never start an unrestricted background walk.
+    // Keep references workspace-relative even when only a subtree is walked.
+    let search = if policy.is_some() || root != workspace || root != real_root_str {
+        cache.workspace(&params.session_id, policy, workspace)
+    } else if let Some(index) = disk::shared_code_search(path, || true) {
+        Ok(index)
+    } else {
+        disk::new_code_search(&root).map(|index| Arc::new(RwLock::new(index)))
+    };
+    let search = match search {
+        Ok(index) => index,
+        Err(error) => return Response::error(id, "unavailable", error),
+    };
+    let checked = SandboxCheckedFs {
+        disk,
+        policy,
+        requested_root: root,
+        real_root: real_root_str.to_owned(),
+        reads: RefCell::default(),
+    };
+    let fs = CancellableFs::new(&checked, &is_cancelled);
+    let outcome = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, cache),
+        &args,
+        &fs,
+        &params.session_id,
+        policy,
+        cwd,
+        &is_cancelled,
+    );
+    let result = match outcome {
+        Ok(done) => {
+            let hits = if policy.is_none() && !is_cancelled() {
+                seeds(&search, &args.query, &done.text)
+            } else {
+                Vec::new()
+            };
+            let mut paths: BTreeSet<_> = hits.iter().map(|hit| hit.path.clone()).collect();
+            let index = search
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paths.extend(index.indexed_paths(|rel| done.text.contains(rel)));
+            drop(index);
+            for path in checked.reads.into_inner() {
+                if let Some(rel) = path
+                    .strip_prefix(workspace.trim_end_matches('/'))
+                    .and_then(|tail| tail.strip_prefix('/'))
+                    && done.text.contains(rel)
+                {
+                    paths.insert(rel.to_owned());
+                }
+            }
+            // Never send text whose full set of references cannot be authorized.
+            if paths.len() > 64 {
+                return Response::error(id, "unavailable", "too many referenced files");
+            }
+            SearchResult {
+                text: done.text,
+                truncated: done.truncated,
+                is_error: false,
+                error_code: None,
+                referenced_paths: paths.into_iter().collect(),
+                hits,
+            }
+        }
+        Err(Failure::Host(error)) if error.kind == FsErrorKind::Cancelled => {
+            return Response::error(id, "cancelled", error.message);
+        }
+        Err(failure) => {
+            let (code, text) = match failure {
+                Failure::Refused(text) => ("invalid_argument", text),
+                Failure::OutcomeUnknown(text) => ("internal", text),
+                Failure::Host(error) => {
+                    let code = match error.kind {
+                        FsErrorKind::PolicyDenied | FsErrorKind::NotGranted => "permission_denied",
+                        FsErrorKind::InvalidArgument => "invalid_argument",
+                        FsErrorKind::Unreachable => "unavailable",
+                        _ => "internal",
+                    };
+                    (code, error.message)
+                }
+            };
+            SearchResult {
+                text,
+                truncated: false,
+                is_error: true,
+                error_code: Some(code.into()),
+                referenced_paths: vec![],
+                hits: vec![],
+            }
+        }
+    };
+    Response::success(id, json!(result))
+}
+
+fn seeds(search: &RwLock<WorkspaceCodeSearch>, query: &str, answer: &str) -> Vec<HitSeed> {
+    let index = search
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    index
+        .search(query, 25)
+        .into_iter()
+        .filter_map(|hit| {
+            let symbol = hit.matched_symbols.first()?;
+            if !answer.contains(&hit.path) {
+                return None;
+            }
+            let line = symbol.start_line.saturating_sub(1);
+            let text = index.file_content_arc(&hit.path)?;
+            let column = text
+                .lines()
+                .nth(line)?
+                .split_once(&symbol.name)
+                .map_or(0, |(prefix, _)| prefix.encode_utf16().count());
+            Some(HitSeed {
+                path: hit.path,
+                symbol: Some(symbol.name.clone()),
+                line,
+                column,
+            })
+        })
+        .take(3)
+        .collect()
+}
