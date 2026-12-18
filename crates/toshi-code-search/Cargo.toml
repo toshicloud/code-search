@@ -1,0 +1,44 @@
+[package]
+name = "toshi-code-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust, #![forbid(unsafe_code)] zero-FS incremental AST, call-graph, trigram, SCIP, and immutable-shard code search engine"
+readme = "README.md"
+keywords = ["code-search", "tree-sitter", "ast", "call-graph", "scip"]
+categories = ["parsing", "development-tools", "text-processing"]
+autotests = false
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[features]
+# Expose deterministic test helpers (for example, forced parse-timeout hooks).
+test-support = []
+
+[dependencies]
+miniz_oxide = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-c = { workspace = true }
+tree-sitter-c-sharp = { workspace = true }
+tree-sitter-cpp = { workspace = true }
+tree-sitter-go = { workspace = true }
+tree-sitter-java = { workspace = true }
+tree-sitter-javascript = { workspace = true }
+tree-sitter-kotlin-ng = { workspace = true }
+tree-sitter-php = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-ruby = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-swift = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+
+[dev-dependencies]
+regex = { workspace = true }
+
+[lints]
+workspace = true

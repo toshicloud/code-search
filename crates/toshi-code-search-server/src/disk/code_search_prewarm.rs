@@ -1,0 +1,751 @@
+//! Bounded background code-search walks for daemon startup and CreateSession.
+
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::OwnedFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::workspace::code_search::WorkspaceCodeSearch;
+use crate::workspace::parse_cache::content_hash_hex;
+
+#[path = "code_search_prewarm_guard.rs"]
+mod guard;
+#[path = "code_search_pool.rs"]
+mod pool;
+#[path = "code_search_prewarm_reaper.rs"]
+mod reaper;
+
+pub(crate) use guard::*;
+use pool::SharedWorkspacePool;
+pub(crate) use pool::shared_prewarm_coordinator;
+pub(crate) use reaper::*;
+
+/// The most files a pre-warm walk indexes; past it the walk is dropped, not installed.
+pub(crate) const PREWARM_MAX_FILES: usize = 25_000;
+/// The most bytes of text a pre-warm walk indexes; past it the walk is dropped, not installed.
+pub(crate) const PREWARM_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Minimum interval between repeated pre-warm walks of the same canonical root.
+pub(crate) const SESSION_PREWARM_DEBOUNCE: Duration = Duration::from_secs(60);
+/// Maximum number of concurrent pre-warm walks across startup and session roots combined.
+pub(crate) const SESSION_PREWARM_MAX_CONCURRENT: usize = 2;
+/// Maximum number of queued `cwd` paths awaiting off-thread canonicalization and walking.
+const SESSION_PREWARM_MAX_PENDING: usize = 16;
+/// Maximum number of recent canonical roots retained in the debounce map.
+const SESSION_PREWARM_MAX_RECENT: usize = 64;
+
+/// Outcome of a non-blocking pre-warm enqueue request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnqueueOutcome {
+    Queued,
+    SkippedDisabled,
+    SkippedInvalid,
+    SkippedDuplicate,
+    SkippedFull,
+    SpawnFailed,
+}
+
+type EligibleFn = Arc<dyn Fn(&Path, &OwnedFd) -> bool + Send + Sync>;
+type FactoryFn = Arc<dyn Fn(&str) -> Result<WorkspaceCodeSearch, String> + Send + Sync>;
+
+#[derive(Default)]
+struct Flight {
+    cancel: Arc<AtomicBool>,
+    waiters: usize,
+}
+
+struct Pending {
+    cwd: PathBuf,
+    resolving: bool,
+    flight: Flight,
+}
+
+#[derive(Default)]
+struct SessionPrewarmState {
+    pending: VecDeque<Pending>,
+    in_flight: HashMap<PathBuf, Flight>,
+    recent: HashMap<PathBuf, Instant>,
+    runners: usize,
+}
+
+impl SessionPrewarmState {
+    fn flight_mut(&mut self, cancel: &Arc<AtomicBool>) -> Option<&mut Flight> {
+        self.in_flight
+            .values_mut()
+            .chain(self.pending.iter_mut().map(|p| &mut p.flight))
+            .find(|f| Arc::ptr_eq(&f.cancel, cancel))
+    }
+}
+
+/// Ownership of join handles stays outside the runner so its last owner can always stop and join it.
+pub(crate) struct SessionPrewarmer {
+    runner: Arc<WalkRunner>,
+    idle_advised: AtomicBool,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    max_concurrent: usize,
+    max_pending: usize,
+}
+
+impl SessionPrewarmer {
+    pub(crate) fn new(
+        debounce: Duration,
+        max_concurrent: usize,
+        max_pending: usize,
+        max_recent: usize,
+        eligible: EligibleFn,
+        pool: Arc<SharedWorkspacePool>,
+        factory: FactoryFn,
+    ) -> Self {
+        Self {
+            idle_advised: AtomicBool::new(false),
+            runner: Arc::new(WalkRunner {
+                state: Mutex::default(),
+                idle_cv: Condvar::new(),
+                dirty: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+                debounce,
+                max_recent: max_recent.max(1),
+                max_files: PREWARM_MAX_FILES,
+                eligible,
+                pool,
+                factory,
+            }),
+            handles: Mutex::default(),
+            max_concurrent: max_concurrent.max(1),
+            max_pending: max_pending.max(1),
+        }
+    }
+
+    fn clear_recent(&self) {
+        self.runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recent
+            .clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self) {
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while state.runners > 0 || !state.pending.is_empty() {
+            state = self
+                .runner
+                .idle_cv
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Enqueue performs no filesystem I/O. The state lock serializes spawning and handle registration
+    /// with shutdown, so even the last runner started is guaranteed to be joined.
+    pub(crate) fn enqueue(&self, cwd: &str, enabled: bool) -> EnqueueOutcome {
+        if !enabled {
+            return EnqueueOutcome::SkippedDisabled;
+        }
+        let cwd = Path::new(cwd.trim());
+        if !cwd.is_absolute() {
+            return EnqueueOutcome::SkippedInvalid;
+        }
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.runner.shutdown.load(Ordering::Acquire) {
+            return EnqueueOutcome::SkippedDisabled;
+        }
+        if state.pending.iter().any(|p| p.cwd == cwd) || state.in_flight.contains_key(cwd) {
+            return EnqueueOutcome::SkippedDuplicate;
+        }
+        if state.pending.iter().filter(|p| !p.resolving).count() >= self.max_pending {
+            return EnqueueOutcome::SkippedFull;
+        }
+        state.pending.push_back(Pending {
+            cwd: cwd.to_owned(),
+            resolving: false,
+            flight: Flight::default(),
+        });
+        if state.runners < self.max_concurrent {
+            let runner = Arc::clone(&self.runner);
+            let Ok(handle) = std::thread::Builder::new()
+                .name("code-search-prewarm".into())
+                .spawn(move || runner.run())
+            else {
+                if state.runners == 0 {
+                    state.pending.clear();
+                    self.runner.idle_cv.notify_all();
+                }
+                return EnqueueOutcome::SpawnFailed;
+            };
+            state.runners += 1;
+            let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            for done in handles.extract_if(.., |h| h.is_finished()) {
+                let _ = done.join();
+            }
+            handles.push(handle);
+        }
+        EnqueueOutcome::Queued
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut state = self
+                .runner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.runner.shutdown.store(true, Ordering::Release);
+            state.pending.clear();
+            for flight in state.in_flight.values() {
+                flight.cancel.store(true, Ordering::Release);
+            }
+            self.runner.idle_cv.notify_all();
+        }
+        for handle in self
+            .handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SessionPrewarmer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct WalkRunner {
+    state: Mutex<SessionPrewarmState>,
+    idle_cv: Condvar,
+    dirty: AtomicBool,
+    shutdown: AtomicBool,
+    debounce: Duration,
+    max_recent: usize,
+    max_files: usize,
+    eligible: EligibleFn,
+    pool: Arc<SharedWorkspacePool>,
+    factory: FactoryFn,
+}
+
+/// A token follows a walk from its queue entry through canonicalization to completion.
+/// A cancellation can never affect a later walk of the same workspace.
+struct Waiter<'a> {
+    runner: &'a WalkRunner,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = state.flight_mut(&self.token) {
+            flight.waiters -= 1;
+            if flight.waiters == 0 {
+                flight.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+struct WalkGuard<'a> {
+    runner: &'a WalkRunner,
+    cwd: PathBuf,
+    token: Arc<AtomicBool>,
+    real: Option<PathBuf>,
+    completed: bool,
+    published: bool,
+}
+
+impl Drop for WalkGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(real) = self.real.take() {
+            state.in_flight.remove(&real);
+            if self.completed && !self.token.load(Ordering::Acquire) {
+                if state.recent.len() >= self.runner.max_recent
+                    && let Some(oldest) = state
+                        .recent
+                        .iter()
+                        .min_by_key(|(_, when)| **when)
+                        .map(|(p, _)| p.clone())
+                {
+                    state.recent.remove(&oldest);
+                }
+                state.recent.insert(real, Instant::now());
+            }
+        } else {
+            state
+                .pending
+                .retain(|p| !Arc::ptr_eq(&p.flight.cancel, &self.token));
+        }
+        self.runner.idle_cv.notify_all();
+    }
+}
+
+impl WalkRunner {
+    fn cancel_covering(&self, covers: &dyn Fn(&Path) -> bool) {
+        // Resolve queued aliases outside the mutex. Walks promoted meanwhile
+        // are checked below by their canonical in-flight root.
+        let mut queued: Vec<_> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending.iter().map(|p| p.cwd.clone()).collect()
+        };
+        queued.retain(|cwd| pool::resolve_existing_prefix(cwd).is_some_and(|real| covers(&real)));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending.retain(|walk| {
+            if covers(&walk.cwd) || queued.contains(&walk.cwd) {
+                walk.flight.cancel.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
+        for (root, flight) in &state.in_flight {
+            if covers(root) {
+                flight.cancel.store(true, Ordering::Release);
+            }
+        }
+        state.recent.retain(|root, _| !covers(root));
+        self.idle_cv.notify_all();
+    }
+
+    fn wait_for_walk(&self, root: &str, real: &Path, cancel: &dyn Fn() -> bool) -> bool {
+        // Enqueue never resolves paths. Only when a direct match fails, resolve the
+        // bounded snapshot outside the mutex (including symlinked session cwds).
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let direct = |p: &Pending| p.cwd == real || p.cwd == Path::new(root);
+        let mut alias = None;
+        if !state.in_flight.contains_key(real)
+            && !state.pending.iter().any(direct)
+            && !state.pending.is_empty()
+        {
+            let paths: Vec<_> = state.pending.iter().map(|p| p.cwd.clone()).collect();
+            drop(state);
+            alias = paths
+                .into_iter()
+                .find(|p| std::fs::canonicalize(p).is_ok_and(|path| path == real));
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+        let flight = if let Some(flight) = state.in_flight.get_mut(real) {
+            flight
+        } else if let Some(walk) = state
+            .pending
+            .iter_mut()
+            .find(|p| direct(p) || Some(&p.cwd) == alias.as_ref())
+        {
+            &mut walk.flight
+        } else {
+            return !self.shutdown.load(Ordering::Acquire);
+        };
+        flight.waiters += 1;
+        let waiter = Waiter {
+            runner: self,
+            token: Arc::clone(&flight.cancel),
+        };
+        drop(state);
+        loop {
+            // Call back without the mutex: cancellation may involve the caller's own locks.
+            if cancel() || self.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.flight_mut(&waiter.token).is_none() {
+                return true;
+            }
+            drop(
+                self.idle_cv
+                    .wait_timeout(state, Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let mut walk = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(item) = state.pending.iter_mut().find(|p| !p.resolving) else {
+                    state.runners -= 1;
+                    self.idle_cv.notify_all();
+                    return;
+                };
+                item.resolving = true;
+                WalkGuard {
+                    runner: self,
+                    cwd: item.cwd.clone(),
+                    token: Arc::clone(&item.flight.cancel),
+                    real: None,
+                    completed: false,
+                    published: false,
+                }
+            };
+            let _ = catch_unwind(AssertUnwindSafe(|| self.process_one(&mut walk)));
+            let cochange_root = (walk.published
+                && !walk.token.load(Ordering::Acquire)
+                && !self.shutdown.load(Ordering::Acquire))
+            .then(|| walk.real.clone())
+            .flatten();
+            drop(walk); // Release walk waiters before git log, but keep the runner busy until it finishes.
+            if let Some(real) = cochange_root {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.prewarm_cochange(&real)));
+            }
+        }
+    }
+
+    fn prewarm_cochange(&self, real: &Path) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(search) = self.pool.lookup(real) else {
+            return;
+        };
+        let shell = {
+            let Ok(guard) = search.try_read() else { return };
+            guard.cochange_prewarm_shell()
+        };
+        let Some(shell) = shell else { return };
+        // Never hold the published index lock across git I/O.
+        shell.prewarm_cochange();
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = search.try_write() {
+            guard.adopt_cochange(shell);
+        }
+    }
+
+    fn process_one(&self, walk: &mut WalkGuard<'_>) {
+        let Ok(real) = std::fs::canonicalize(&walk.cwd) else {
+            return;
+        };
+        let Some(root) = real.to_str() else { return };
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.shutdown.load(Ordering::Acquire) || state.in_flight.contains_key(&real) {
+                return;
+            }
+            state.recent.retain(|_, t| t.elapsed() < self.debounce);
+            if state.recent.contains_key(&real) {
+                return;
+            }
+            let Some(pos) = state
+                .pending
+                .iter()
+                .position(|p| Arc::ptr_eq(&p.flight.cancel, &walk.token))
+            else {
+                return; // Invalidated while resolving; a new request may already use the same cwd.
+            };
+            let flight = state.pending.remove(pos).expect("pending walk").flight;
+            state.in_flight.insert(real.clone(), flight);
+            walk.real = Some(real.clone());
+        }
+        let cancelled =
+            || walk.token.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire);
+        if cancelled() {
+            return;
+        }
+        let Ok(dir) = open_dir_nofollow(&real) else {
+            return;
+        };
+        if !(self.eligible)(&real, &dir) || cancelled() {
+            return;
+        }
+        let _guard = begin_prewarm_guard();
+        if self.pool.lookup_ready(&real).is_some() {
+            walk.completed = true;
+            return;
+        }
+        let Ok(built) = (self.factory)(root) else {
+            return;
+        };
+        if cancelled() {
+            return;
+        }
+        let reopen = built.parse_cache().is_some_and(|cache| {
+            cache
+                .load_manifest(&content_hash_hex(root.as_bytes()))
+                .is_some()
+        }) || crate::disk::shard_store::shared_shard_store().is_some_and(|store| {
+            store
+                .repo_lineage_id(root)
+                .is_some_and(|id| !store.repo_shards(&id).is_empty())
+        });
+        let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir);
+        let disk = disk.with_skip_cold_stat_digest(!reopen);
+        let mut built = built.with_index_limits(self.max_files, PREWARM_MAX_BYTES);
+        self.dirty.store(true, Ordering::Release);
+        let result = built.index_workspace_with_cancel(&disk, None, &cancelled);
+        drop(disk);
+        // A capped walk is still expensive and earns the same cooldown, but is never published.
+        if let Ok(stats) = result
+            && !cancelled()
+        {
+            if stats.capped {
+                drop(built);
+            } else {
+                self.pool.publish_prewarmed(&real, root, built, &cancelled);
+                walk.published = true;
+            }
+            walk.completed = !cancelled();
+        } else {
+            drop(built);
+        }
+        release_allocator_memory();
+    }
+}
+
+pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
+    static POOL: OnceLock<Arc<SharedWorkspacePool>> = OnceLock::new();
+    POOL.get_or_init(Arc::default)
+}
+
+static PREWARMER: OnceLock<Arc<SessionPrewarmer>> = OnceLock::new();
+
+fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
+    PREWARMER.get_or_init(|| {
+        Arc::new(SessionPrewarmer::new(
+            SESSION_PREWARM_DEBOUNCE,
+            SESSION_PREWARM_MAX_CONCURRENT,
+            SESSION_PREWARM_MAX_PENDING,
+            SESSION_PREWARM_MAX_RECENT,
+            Arc::new(is_prewarm_eligible_dir),
+            Arc::clone(shared_pool()),
+            Arc::new(crate::disk::new_code_search),
+        ))
+    })
+}
+
+pub(crate) fn shutdown_if_started() {
+    if let Some(prewarmer) = PREWARMER.get() {
+        prewarmer.shutdown();
+    }
+    reaper::shutdown_if_started();
+}
+
+/// Unified non-blocking entry point used by both startup [`crate::disk::shared_code_search`] and `CreateSession(cwd)`.
+pub(crate) fn enqueue_prewarm_when_enabled(cwd: &str, code_search_enabled: impl Fn() -> bool) {
+    if !prewarm_enabled() || !code_search_enabled() || !is_serve_process() {
+        return;
+    }
+    ensure_idle_reaper(crate::disk::new_code_search);
+    let _ = session_prewarmer().enqueue(cwd, true);
+}
+
+/// Non-blocking `CreateSession(cwd)` observer that enqueues background `code_search` cache pre-warming for
+/// eligible project roots when running as `toshi-agent serve` (zero filesystem I/O on the RPC thread).
+pub fn session_cwd_prewarm_hook_with(
+    code_search_enabled: fn() -> bool,
+) -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(move |cwd| enqueue_prewarm_when_enabled(cwd, code_search_enabled))
+}
+
+#[cfg(test)]
+#[path = "code_search_prewarm_tests.rs"]
+mod session_tests;
+
+#[cfg(test)]
+mod cochange_prewarm_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    use crate::workspace::git_history::{CommitRecord, GitHistoryProvider};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct SpyGitHistoryProvider {
+        heads: AtomicUsize,
+        logs: AtomicUsize,
+        pause_first_log: OnceLock<mpsc::Sender<mpsc::Sender<()>>>,
+    }
+
+    impl GitHistoryProvider for SpyGitHistoryProvider {
+        fn head_fingerprint(&self, _: &str) -> Option<String> {
+            self.heads.fetch_add(1, Ordering::Relaxed);
+            Some("head".into())
+        }
+
+        fn recent_commits(&self, _: &str, max_commits: usize) -> Option<Vec<CommitRecord>> {
+            if self.logs.fetch_add(1, Ordering::Relaxed) == 0
+                && let Some(entered) = self.pause_first_log.get()
+            {
+                let (resume, paused) = mpsc::channel();
+                entered.send(resume).unwrap();
+                paused.recv().unwrap();
+            }
+            Some(
+                (0..3.min(max_commits))
+                    .map(|i| CommitRecord {
+                        oid: format!("commit-{i}"),
+                        subject: String::new(),
+                        body: String::new(),
+                        files: vec!["a.rs".into(), "b.rs".into()],
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "toshi-cochange-prewarm-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let repo = Self(path.canonicalize().unwrap());
+            std::fs::create_dir(repo.0.join(".git")).unwrap();
+            std::fs::write(repo.0.join("a.rs"), "fn a() {}").unwrap();
+            std::fs::write(repo.0.join("b.rs"), "fn b() {}").unwrap();
+            repo
+        }
+
+        fn prewarmer(
+            &self,
+            eligible: EligibleFn,
+        ) -> (SessionPrewarmer, Arc<SpyGitHistoryProvider>) {
+            let history = Arc::new(SpyGitHistoryProvider::default());
+            let provider = history.clone();
+            let factory: FactoryFn = Arc::new(move |root| {
+                Ok(WorkspaceCodeSearch::new(root)?.with_git_history(provider.clone()))
+            });
+            let pool = Arc::new(SharedWorkspacePool::default());
+            let root = self.0.to_str().unwrap();
+            // Force publication into an existing slot so warming only the temporary walk would miss.
+            pool.startup(&self.0, root, factory(root).unwrap());
+            (
+                SessionPrewarmer::new(Duration::ZERO, 1, 1, 1, eligible, pool, factory),
+                history,
+            )
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prewarm_populates_cochange_cache_once_after_publish() {
+        let repo = Project::new();
+        let (prewarmer, history) = repo.prewarmer(Arc::new(|_, _| true));
+        assert_eq!(
+            prewarmer.enqueue(repo.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        prewarmer.wait_idle();
+        assert_eq!(history.logs.load(Ordering::Relaxed), 1);
+        let search = prewarmer.runner.pool.lookup_ready(&repo.0).unwrap();
+        let peers = search
+            .read()
+            .unwrap()
+            .also_changed_with("a.rs", 5, |_| true);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].path, "b.rs");
+        assert_eq!(history.logs.load(Ordering::Relaxed), 1);
+
+        // A ready slot completes another request without publishing a fresh walk.
+        assert_eq!(
+            prewarmer.enqueue(repo.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        prewarmer.wait_idle();
+        assert_eq!(history.logs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cochange_prewarm_does_not_hold_index_lock_during_git_history() {
+        let repo = Project::new();
+        let (prewarmer, history) = repo.prewarmer(Arc::new(|_, _| true));
+        let search = prewarmer.runner.pool.lookup(&repo.0).unwrap();
+        let (entered, wait) = mpsc::channel();
+        history.pause_first_log.set(entered).unwrap();
+        assert_eq!(
+            prewarmer.enqueue(repo.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        let resume = wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let writable = search.try_write().is_ok();
+        resume.send(()).unwrap();
+        prewarmer.wait_idle();
+        assert!(writable, "git history blocked an index writer");
+        assert_eq!(history.logs.load(Ordering::Relaxed), 1);
+        let peers = search
+            .read()
+            .unwrap()
+            .also_changed_with("a.rs", 5, |_| true);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].path, "b.rs");
+        assert_eq!(
+            history.logs.load(Ordering::Relaxed),
+            1,
+            "published slot must adopt the warm cache"
+        );
+    }
+
+    #[test]
+    fn cancelled_or_shutdown_prewarm_skips_cochange() {
+        let repo = Project::new();
+        let (entered, wait) = mpsc::channel();
+        let (prewarmer, history) = repo.prewarmer(Arc::new(move |_, _| {
+            let (resume, paused) = mpsc::channel();
+            entered.send(resume).unwrap();
+            paused.recv().is_ok()
+        }));
+        assert_eq!(
+            prewarmer.enqueue(repo.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        let resume = wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        prewarmer.runner.cancel_covering(&|root| root == repo.0);
+        resume.send(()).unwrap();
+        prewarmer.wait_idle();
+        prewarmer.shutdown();
+        prewarmer.runner.prewarm_cochange(&repo.0);
+        assert_eq!(history.heads.load(Ordering::Relaxed), 0);
+        assert_eq!(history.logs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn prewarm_cochange_skips_when_write_lock_is_held() {
+        let repo = Project::new();
+        let (prewarmer, history) = repo.prewarmer(Arc::new(|_, _| true));
+        let search = prewarmer.runner.pool.lookup(&repo.0).unwrap();
+        std::thread::scope(|scope| {
+            let writer = search.write().unwrap();
+            let (done, wait) = mpsc::channel();
+            scope.spawn(move || {
+                prewarmer.runner.prewarm_cochange(&repo.0);
+                let _ = done.send(());
+            });
+            let result = wait.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+            result.expect("co-change prewarm must not wait for a writer");
+        });
+        assert_eq!(history.heads.load(Ordering::Relaxed), 0);
+        assert_eq!(history.logs.load(Ordering::Relaxed), 0);
+    }
+}

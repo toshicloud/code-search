@@ -1,0 +1,501 @@
+//! File co-change and commit-message search over one bounded snapshot of workspace history.
+
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use super::WorkspaceCodeSearch;
+use crate::git_history::{CommitRecord, GitHistoryProvider};
+pub use crate::git_history::{MAX_COMMIT_BODY_BYTES, MAX_COMMITS, MAX_FILES_PER_COMMIT};
+
+pub const MIN_JACCARD: f64 = 0.35;
+pub const MIN_CONFIDENCE: f64 = 0.60;
+pub const MIN_CO_COUNT: usize = 2;
+pub const MAX_ALSO_CHANGED: usize = 5;
+const MAX_MATCHING_COMMITS: usize = 20;
+const RECENCY_HALF_LIFE_DAYS: f64 = 60.0;
+const COMMIT_TIME_MARKER: &str = "\x1fct:";
+
+/// A file frequently changed in the same commits as a seed file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CochangePeer {
+    pub path: String,
+    pub jaccard: f64,
+    pub confidence: f64,
+    pub co_count: usize,
+}
+
+impl CochangePeer {
+    fn rank(&self, other: &Self) -> Ordering {
+        let score = |peer: &Self| peer.jaccard.max(peer.confidence * 0.5);
+        score(other)
+            .total_cmp(&score(self))
+            .then_with(|| other.jaccard.total_cmp(&self.jaccard))
+            .then_with(|| other.co_count.cmp(&self.co_count))
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
+/// A file touched by commits matching the query, with their combined score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitIntentHit {
+    pub path: String,
+    pub score: f64,
+    pub matching_commits: usize,
+    pub top_subject: String,
+}
+
+fn normalize_rel_path(path: &str) -> Option<String> {
+    let slashes = path.replace('\\', "/");
+    let rel = slashes.trim_start_matches("./");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\0')
+        || rel.split('/').any(|s| s == "..")
+    {
+        return None;
+    }
+    Some(rel.to_owned())
+}
+
+fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|s| s.len() >= 2)
+}
+
+fn split_commit_timestamp(body: &str) -> (&str, Option<i64>) {
+    if let Some((text, epoch)) = body.rsplit_once(COMMIT_TIME_MARKER)
+        && let Ok(timestamp) = epoch.parse()
+    {
+        return (text, Some(timestamp));
+    }
+    (body, None)
+}
+
+struct Document {
+    subject: String,
+    files: Vec<String>,
+    len: usize,
+    timestamp: Option<i64>,
+}
+
+impl Document {
+    fn weight(&self, max_ts: Option<i64>) -> f64 {
+        let recency = match (self.timestamp, max_ts) {
+            (Some(ts), Some(latest)) => {
+                let age_days = latest.saturating_sub(ts).max(0) as f64 / 86_400.0;
+                0.5_f64.powf(age_days / RECENCY_HALF_LIFE_DAYS)
+            }
+            _ => 1.0,
+        };
+        let k = self.files.len();
+        let inv_size = if k <= 1 { 1.0 } else { 1.0 / (k - 1) as f64 };
+        recency * inv_size
+    }
+}
+
+/// The graph and message postings share the same non-bulk commit population.
+pub struct CochangeIndex {
+    neighbors: HashMap<String, Vec<CochangePeer>>,
+    docs: Vec<Document>,
+    postings: HashMap<String, Vec<(usize, usize)>>,
+    avg_len: f64,
+}
+
+impl CochangeIndex {
+    /// Build from newest-first history. A bulk change is not evidence for either kind of search.
+    pub fn from_commits(commits: &[CommitRecord]) -> Self {
+        let mut docs = Vec::new();
+        let mut postings: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut total_len = 0;
+        for commit in commits.iter().take(MAX_COMMITS) {
+            if commit.files.len() > MAX_FILES_PER_COMMIT {
+                continue;
+            }
+            let mut files: Vec<_> = commit
+                .files
+                .iter()
+                .filter_map(|p| normalize_rel_path(p))
+                .collect();
+            files.sort_unstable();
+            files.dedup();
+            if files.len() > MAX_FILES_PER_COMMIT {
+                continue;
+            }
+
+            let (body, timestamp) = split_commit_timestamp(&commit.body);
+            let body = &body[..body.floor_char_boundary(MAX_COMMIT_BODY_BYTES)];
+            let mut counts = HashMap::new();
+            for (text, weight) in [(commit.subject.as_str(), 2_usize), (body, 1)] {
+                for term in tokens(text) {
+                    *counts.entry(term).or_insert(0) += weight;
+                }
+            }
+            let len = counts.values().sum::<usize>();
+            total_len += len;
+            for (term, tf) in counts {
+                postings.entry(term).or_default().push((docs.len(), tf));
+            }
+            docs.push(Document {
+                subject: commit.subject.clone(),
+                files,
+                len,
+                timestamp,
+            });
+        }
+        let avg_len = total_len as f64 / docs.len().max(1) as f64;
+        Self {
+            neighbors: Self::build_graph(&docs),
+            docs,
+            postings,
+            avg_len,
+        }
+    }
+
+    fn build_graph(docs: &[Document]) -> HashMap<String, Vec<CochangePeer>> {
+        let max_ts = docs.iter().filter_map(|doc| doc.timestamp).max();
+        let weights: Vec<_> = docs.iter().map(|doc| doc.weight(max_ts)).collect();
+        let mut file_commits: HashMap<&str, (f64, Vec<usize>)> = HashMap::new();
+        for (idx, doc) in docs.iter().enumerate() {
+            for file in &doc.files {
+                let (weight, commits) = file_commits.entry(file).or_default();
+                *weight += weights[idx];
+                commits.push(idx);
+            }
+        }
+
+        // Count one row of canonical pairs at a time, so even disjoint commits never
+        // require keeping the whole quadratic set of one-off pairs in memory.
+        let mut neighbors: HashMap<String, Vec<CochangePeer>> = HashMap::new();
+        for (&a, &(w_a, ref commits)) in &file_commits {
+            let mut pairs: HashMap<&str, (usize, f64)> = HashMap::new();
+            for &idx in commits {
+                for b in docs[idx].files.iter().rev() {
+                    if b.as_str() <= a {
+                        break;
+                    }
+                    let (count, weight) = pairs.entry(b).or_default();
+                    *count += 1;
+                    *weight += weights[idx];
+                }
+            }
+            for (b, (co_count, co_w)) in pairs {
+                if co_count < MIN_CO_COUNT || co_w == 0.0 {
+                    continue;
+                }
+                let w_b = file_commits[b].0;
+                let jaccard = (co_w / (w_a + w_b - co_w)).clamp(0.0, 1.0);
+                for (seed, peer, weight) in [(a, b, w_a), (b, a, w_b)] {
+                    let confidence = (co_w / weight).clamp(0.0, 1.0);
+                    if jaccard >= MIN_JACCARD || confidence >= MIN_CONFIDENCE {
+                        neighbors
+                            .entry(seed.to_owned())
+                            .or_default()
+                            .push(CochangePeer {
+                                path: peer.to_owned(),
+                                jaccard,
+                                confidence,
+                                co_count,
+                            });
+                    }
+                }
+            }
+        }
+        for peers in neighbors.values_mut() {
+            peers.sort_unstable_by(CochangePeer::rank);
+        }
+        neighbors
+    }
+
+    /// The strongest allowed peers of a single file, filtering before limiting.
+    pub fn also_changed(
+        &self,
+        rel_path: &str,
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(rel) = normalize_rel_path(rel_path) else {
+            return Vec::new();
+        };
+        self.neighbors
+            .get(&rel)
+            .into_iter()
+            .flatten()
+            .filter(|peer| peer.path != rel && allow_path(&peer.path))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Exclude all seeds and keep only the strongest edge to each remaining file.
+    pub fn also_changed_for_files(
+        &self,
+        paths: &[&str],
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let seeds: HashSet<_> = paths.iter().filter_map(|p| normalize_rel_path(p)).collect();
+        let mut best: HashMap<&str, &CochangePeer> = HashMap::new();
+        for seed in &seeds {
+            for peer in self.neighbors.get(seed).into_iter().flatten() {
+                if seeds.contains(&peer.path) || !allow_path(&peer.path) {
+                    continue;
+                }
+                let current = best.entry(&peer.path).or_insert(peer);
+                if peer.rank(current).is_lt() {
+                    *current = peer;
+                }
+            }
+        }
+        let mut peers: Vec<_> = best.into_values().collect();
+        peers.sort_unstable_by(|a, b| a.rank(b));
+        peers.into_iter().take(limit).cloned().collect()
+    }
+
+    fn matching_commits(&self, query: &str) -> Vec<(usize, f64)> {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let n = self.docs.len() as f64;
+        let mut scores = vec![0.0; self.docs.len()];
+        // A fixed term order also makes the floating-point sums reproducible.
+        for term in tokens(query).collect::<BTreeSet<_>>() {
+            let Some(postings) = self.postings.get(&term) else {
+                continue;
+            };
+            let df = postings.len() as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for &(idx, tf) in postings {
+                let tf = tf as f64;
+                // A posting implies at least one token, hence a positive average length.
+                let norm = 1.0 - B + B * self.docs[idx].len as f64 / self.avg_len;
+                scores[idx] += idf * tf * (K1 + 1.0) / (tf + K1 * norm);
+            }
+        }
+        let mut ranked: Vec<_> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, score)| score > 0.0)
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(MAX_MATCHING_COMMITS);
+        ranked
+    }
+
+    /// Sum BM25 scores per allowed file over the highest-ranking matching commits.
+    pub fn commit_intent_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CommitIntentHit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut hits = HashMap::new();
+        for (idx, score) in self.matching_commits(query) {
+            let doc = &self.docs[idx];
+            for file in &doc.files {
+                if !allow_path(file) {
+                    continue;
+                }
+                let hit = hits.entry(file).or_insert_with(|| CommitIntentHit {
+                    path: file.clone(),
+                    score: 0.0,
+                    matching_commits: 0,
+                    top_subject: doc.subject.clone(),
+                });
+                hit.score += score;
+                hit.matching_commits += 1;
+            }
+        }
+        let mut hits: Vec<_> = hits.into_values().collect();
+        hits.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.matching_commits.cmp(&a.matching_commits))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits.truncate(limit);
+        hits
+    }
+}
+
+#[cfg(test)]
+mod rose_tests {
+    use super::*;
+
+    fn commit(files: &[&str], body: &str) -> CommitRecord {
+        CommitRecord {
+            oid: "a".repeat(40),
+            subject: String::new(),
+            body: body.to_owned(),
+            files: files.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn sixty_days_halves_the_weight_relative_to_the_latest_commit() {
+        let pair = commit(&["a", "b"], "\x1fct:0");
+        let index =
+            CochangeIndex::from_commits(&[commit(&["a"], "\x1fct:5184000"), pair.clone(), pair]);
+        let peers = index.also_changed("a", 1, |_| true);
+        assert!((peers[0].jaccard - 0.5).abs() < f64::EPSILON);
+        assert_eq!(peers[0].co_count, 2);
+    }
+
+    #[test]
+    fn each_other_file_gets_an_equal_share_of_a_commit() {
+        let group = commit(&["a", "b", "c", "d"], "");
+        let index = CochangeIndex::from_commits(&[group.clone(), group, commit(&["a"], "")]);
+        let peers = index.also_changed("a", 3, |_| true);
+        assert_eq!(peers.len(), 3);
+        assert!(peers.iter().all(|p| (p.jaccard - 0.4).abs() < f64::EPSILON));
+    }
+
+    #[test]
+    fn confident_leaf_to_hub_does_not_imply_the_reverse() {
+        let pair = commit(&["hub", "leaf"], "");
+        let mut commits = vec![pair.clone(), pair];
+        commits.extend(vec![commit(&["hub"], ""); 8]);
+        let index = CochangeIndex::from_commits(&commits);
+        let peers = index.also_changed("leaf", 1, |_| true);
+        assert_eq!(peers[0].path, "hub");
+        assert!((peers[0].confidence - 1.0).abs() < f64::EPSILON);
+        assert!(index.also_changed("hub", 1, |_| true).is_empty());
+    }
+
+    #[test]
+    fn only_a_valid_terminal_timestamp_is_excluded_from_bm25() {
+        let index = CochangeIndex::from_commits(&[commit(&["a"], "details\x1fct:123456")]);
+        assert!(index.matching_commits("ct 123456").is_empty());
+        assert_eq!(index.matching_commits("details").len(), 1);
+        let invalid = "details\x1fct:123456 extra";
+        assert_eq!(split_commit_timestamp(invalid), (invalid, None));
+    }
+}
+
+#[derive(Default)]
+struct CochangeState {
+    head: Option<String>,
+    index: Option<Arc<CochangeIndex>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CochangeCache {
+    state: RwLock<CochangeState>,
+    build_lock: Mutex<()>,
+}
+
+impl WorkspaceCodeSearch {
+    /// Attach a host history provider without reading the repository.
+    #[must_use]
+    pub fn with_git_history(mut self, provider: Arc<dyn GitHistoryProvider>) -> Self {
+        self.git_history = Some(provider);
+        self.cochange = CochangeCache::default();
+        self
+    }
+
+    pub fn git_history(&self) -> Option<Arc<dyn GitHistoryProvider>> {
+        self.git_history.clone()
+    }
+
+    fn cached_cochange(&self, head: &str) -> Option<Option<Arc<CochangeIndex>>> {
+        let state = self
+            .cochange
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (state.head.as_deref() == Some(head)).then(|| state.index.clone())
+    }
+
+    fn cochange_index(&self) -> Option<Arc<CochangeIndex>> {
+        let provider = self.git_history.as_ref()?;
+        let mut head = provider.head_fingerprint(&self.workspace_root)?;
+        if let Some(cached) = self.cached_cochange(&head) {
+            return cached;
+        }
+        // Serialize cold/stale history loads per workspace without holding the state
+        // lock across git/index work, so concurrent callers coalesce onto one load.
+        let _build = self
+            .cochange
+            .build_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = self.cached_cochange(&head) {
+            return cached;
+        }
+        // Re-read HEAD under build_lock so a waiter with a stale fingerprint never
+        // overwrites a newer snapshot built while it waited.
+        let latest = provider.head_fingerprint(&self.workspace_root)?;
+        if latest != head {
+            head = latest;
+            if let Some(cached) = self.cached_cochange(&head) {
+                return cached;
+            }
+        }
+        // Cache a miss for this HEAD too, so unavailable history isn't fetched on every query.
+        let built = provider
+            .recent_commits(&self.workspace_root, MAX_COMMITS)
+            .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
+        let mut state = self
+            .cochange
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.head = Some(head);
+        state.index = built.clone();
+        built
+    }
+
+    /// Co-change peers still indexed and readable in this workspace.
+    pub fn also_changed_with(
+        &self,
+        rel_path: &str,
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        let Some(index) = self.cochange_index() else {
+            return Vec::new();
+        };
+        index.also_changed(rel_path, limit, |p| self.has_file(p) && allow_path(p))
+    }
+
+    /// Co-change peers of any seed, restricted to live, readable files.
+    pub fn also_changed_for_files(
+        &self,
+        paths: &[&str],
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        let Some(index) = self.cochange_index() else {
+            return Vec::new();
+        };
+        index.also_changed_for_files(paths, limit, |p| self.has_file(p) && allow_path(p))
+    }
+
+    /// Commit-message matches restricted to live, readable files.
+    pub fn commit_intent_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CommitIntentHit> {
+        let Some(index) = self.cochange_index() else {
+            return Vec::new();
+        };
+        index.commit_intent_matches(query, limit, |p| self.has_file(p) && allow_path(p))
+    }
+}
+
+#[cfg(test)]
+#[path = "cochange_tests.rs"]
+mod tests;
