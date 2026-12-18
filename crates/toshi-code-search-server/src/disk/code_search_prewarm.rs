@@ -397,6 +397,8 @@ impl WalkRunner {
                     published: false,
                 }
             };
+            // Count the whole worker job, including early returns and panics, as active prewarm work.
+            let _active = begin_prewarm_guard();
             let _ = catch_unwind(AssertUnwindSafe(|| self.process_one(&mut walk)));
             let cochange_root = (walk.published
                 && !walk.token.load(Ordering::Acquire)
@@ -468,7 +470,6 @@ impl WalkRunner {
         if !(self.eligible)(&real, &dir) || cancelled() {
             return;
         }
-        let _guard = begin_prewarm_guard();
         if self.pool.lookup_ready(&real).is_some() {
             walk.completed = true;
             return;

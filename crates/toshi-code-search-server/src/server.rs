@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     CancelParams, FrameRead, HitSeed, InvalidateParams, MAX_FRAME_BYTES, OutlineParams,
-    OutlineResult, PrewarmParams, Request, Response, SearchParams, SearchResult, read_line_capped,
-    write_response,
+    OutlineResult, PROTOCOL_VERSION, PrewarmParams, Request, Response, SearchParams, SearchResult,
+    read_line_capped, write_response,
 };
 
 const MAX_SEARCHES: usize = 4;
@@ -177,7 +177,11 @@ impl Server {
             ));
         }
         let result = match method.as_str() {
-            "ping" => json!({"ok": true}),
+            "ping" => json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL_VERSION,
+            }),
             "prewarm" => {
                 let params: PrewarmParams = decode(id, params)?;
                 disk::session_cwd_prewarm_hook(|| true)(&params.cwd);
@@ -238,6 +242,18 @@ impl Server {
     }
 }
 
+fn idle_exit_due(
+    idle_secs: u64,
+    in_flight: usize,
+    prewarm_in_flight: usize,
+    elapsed: Duration,
+) -> bool {
+    idle_secs > 0
+        && in_flight == 0
+        && prewarm_in_flight == 0
+        && elapsed >= Duration::from_secs(idle_secs)
+}
+
 fn decode<T: DeserializeOwned>(id: u64, params: Value) -> Result<T, Response> {
     serde_json::from_value(params)
         .map_err(|error| Response::error(id, "invalid_argument", error.to_string()))
@@ -258,16 +274,29 @@ pub fn serve(idle_secs: u64) -> i32 {
         thread::spawn(move || server.process_queue());
     }
     let rx = input();
+    let mut work_was_active = false;
     loop {
         let incoming = match rx.recv_timeout(TICK) {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                work_was_active = false;
+                frame
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if idle_secs > 0
-                    && server.in_flight.load(Ordering::Acquire) == 0
-                    && server.last_activity.lock().unwrap().elapsed()
-                        >= Duration::from_secs(idle_secs)
-                {
+                let in_flight = server.in_flight.load(Ordering::Acquire);
+                let prewarm_in_flight = disk::prewarm_in_flight();
+                if in_flight > 0 || prewarm_in_flight > 0 {
+                    // The idle window starts once queued work and prewarms finish.
+                    server.touch();
+                    work_was_active = true;
+                    continue;
+                }
+                if work_was_active {
+                    server.touch();
+                    work_was_active = false;
+                }
+                let elapsed = server.last_activity.lock().unwrap().elapsed();
+                if idle_exit_due(idle_secs, in_flight, prewarm_in_flight, elapsed) {
                     break;
                 }
                 continue;
@@ -612,4 +641,29 @@ fn seeds(search: &RwLock<WorkspaceCodeSearch>, query: &str, answer: &str) -> Vec
         })
         .take(3)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_prewarm_blocks_idle_exit_until_it_finishes() {
+        let elapsed = Duration::from_secs(60);
+        let guard = crate::disk::code_search_prewarm::begin_prewarm_guard();
+        let active = disk::prewarm_in_flight();
+        assert!(active >= 1, "the guard counts its prewarm job as active");
+        assert!(
+            !idle_exit_due(1, 0, active, elapsed),
+            "an active prewarm prevents premature idle exit"
+        );
+        drop(guard);
+        assert!(
+            idle_exit_due(1, 0, 0, elapsed),
+            "once no prewarm is active the idle window may expire"
+        );
+        assert!(!idle_exit_due(0, 0, 0, elapsed), "idle exit disabled");
+        assert!(!idle_exit_due(1, 1, 0, elapsed), "search in flight");
+        assert!(!idle_exit_due(1, 0, 1, elapsed), "prewarm in flight");
+    }
 }
