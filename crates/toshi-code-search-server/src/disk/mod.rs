@@ -101,6 +101,11 @@ pub fn session_cwd_prewarm_hook(
     code_search_prewarm::session_cwd_prewarm_hook_with(code_search_enabled)
 }
 
+/// Number of background pre-warm jobs currently active in this process.
+pub fn prewarm_in_flight() -> usize {
+    code_search_prewarm::prewarm_in_flight()
+}
+
 /// Stop background pre-warming and idle reapers without starting unused services.
 pub fn shutdown_if_started() {
     code_search_prewarm::shutdown_if_started();

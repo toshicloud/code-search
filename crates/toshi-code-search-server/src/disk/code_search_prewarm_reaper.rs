@@ -27,6 +27,11 @@ pub(crate) fn begin_prewarm_guard() -> PrewarmGuard {
     PrewarmGuard(())
 }
 
+/// How many pre-warm jobs are active right now.
+pub(crate) fn prewarm_in_flight() -> usize {
+    PREWARM_IN_FLIGHT.load(Ordering::Acquire)
+}
+
 impl Drop for PrewarmGuard {
     fn drop(&mut self) {
         CodeSearchCache::record_activity();
