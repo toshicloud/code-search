@@ -53,6 +53,7 @@ fn cold_search(cwd: &Path, prefix: &str, deny: Option<PathBuf>) -> Response {
     };
     search(
         &CodeSearchCache::default(),
+        &disk::freshness::DiskFreshnessStore::default(),
         1,
         params,
         &AtomicBool::new(false),

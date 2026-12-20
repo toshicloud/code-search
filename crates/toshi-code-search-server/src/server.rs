@@ -91,6 +91,7 @@ struct Server {
     last_activity: Mutex<Instant>,
     writer: Mutex<Stdout>,
     cache: CodeSearchCache,
+    freshness: disk::freshness::DiskFreshnessStore,
 }
 
 impl Server {
@@ -129,7 +130,9 @@ impl Server {
                     return Response::error(id, "cancelled", "search cancelled");
                 }
                 match work {
-                    Work::Search(params) => search(&self.cache, id, params, &cancelled),
+                    Work::Search(params) => {
+                        search(&self.cache, &self.freshness, id, params, &cancelled)
+                    }
                     Work::Outline(params) => {
                         let outline = crate::outline::render_ast_outline(
                             &params.path,
@@ -189,7 +192,7 @@ impl Server {
             }
             "invalidate" => {
                 let params = decode(id, params)?;
-                invalidate(&self.cache, params);
+                invalidate(&self.cache, &self.freshness, params);
                 json!({"ok": true})
             }
             "cancel" => {
@@ -259,6 +262,12 @@ fn decode<T: DeserializeOwned>(id: u64, params: Value) -> Result<T, Response> {
         .map_err(|error| Response::error(id, "invalid_argument", error.to_string()))
 }
 
+fn new_server_cache() -> CodeSearchCache {
+    CodeSearchCache::default()
+        .with_git_history(disk::shared_git_history())
+        .with_prewarm_coordinator(disk::shared_prewarm_coordinator())
+}
+
 pub fn serve(idle_secs: u64) -> i32 {
     let server = Arc::new(Server {
         queue: Mutex::default(),
@@ -266,8 +275,8 @@ pub fn serve(idle_secs: u64) -> i32 {
         in_flight: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
         writer: Mutex::new(io::stdout()),
-        cache: CodeSearchCache::default()
-            .with_prewarm_coordinator(disk::shared_prewarm_coordinator()),
+        cache: new_server_cache(),
+        freshness: disk::freshness::DiskFreshnessStore::default(),
     });
     for _ in 0..MAX_SEARCHES {
         let server = server.clone();
@@ -336,26 +345,48 @@ pub fn serve(idle_secs: u64) -> i32 {
     0
 }
 
-fn invalidate(cache: &CodeSearchCache, params: InvalidateParams) {
+fn invalidate(
+    cache: &CodeSearchCache,
+    freshness: &disk::freshness::DiskFreshnessStore,
+    params: InvalidateParams,
+) {
     let root = Path::new(&params.root);
     let real = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-    let paths: Vec<_> = params
-        .paths
-        .iter()
-        .map(|path| {
-            real.join(
-                Path::new(path)
-                    .strip_prefix(root)
-                    .unwrap_or(Path::new(path)),
-            )
-        })
-        .collect();
-    if let Some(search) = disk::existing_shared_code_search(&real)
-        && let Ok(mut index) = search.try_write()
-    {
-        for path in &paths {
-            index.remove_path(&path.to_string_lossy());
+    let whole_workspace = params.paths.is_empty();
+    let paths: Vec<_> = if whole_workspace {
+        vec![real.clone()]
+    } else {
+        params
+            .paths
+            .iter()
+            .map(|path| {
+                real.join(
+                    Path::new(path)
+                        .strip_prefix(root)
+                        .unwrap_or(Path::new(path)),
+                )
+            })
+            .collect()
+    };
+    let mut reset_done = whole_workspace;
+    if let Some(search) = disk::existing_shared_code_search(&real) {
+        let mut index = search
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if whole_workspace || paths.iter().any(|p| p.ends_with(".gitignore")) {
+            index.reset();
+            reset_done = true;
+        } else {
+            for path in &paths {
+                index.remove_path(&path.to_string_lossy());
+            }
+            let new_gen = index.generation();
+            drop(index);
+            freshness.mark_invalidated(&search, &real, &paths, new_gen);
         }
+    }
+    if reset_done {
+        freshness.clear_root(&real);
     }
     // This notification has no originating session. Two distinct exclusions also
     // evict unnamed sessions. The coordinator drops overlapping pools and walks.
@@ -484,6 +515,7 @@ impl Fs for SandboxCheckedFs<'_> {
 
 fn search(
     cache: &CodeSearchCache,
+    freshness: &disk::freshness::DiskFreshnessStore,
     id: u64,
     params: SearchParams,
     cancelled: &AtomicBool,
@@ -572,6 +604,7 @@ fn search(
         search_root: &real_root,
         reads: RefCell::default(),
     };
+    freshness.sync_if_indexed(&search, &base, &checked.disk, policy);
     let fs = CancellableFs::new(&checked, &is_cancelled);
     let outcome = run_code_search_with_cancel(
         CodeSearchServices::indexes(&search, cache),
@@ -582,6 +615,7 @@ fn search(
         cwd,
         &is_cancelled,
     );
+    freshness.capture_if_stale(&search, &base, policy);
     let result = match outcome {
         Ok(done) => {
             let hits = if policy.is_none() && !is_cancelled() {
@@ -677,6 +711,8 @@ fn seeds(search: &RwLock<WorkspaceCodeSearch>, query: &str, answer: &str) -> Vec
         .collect()
 }
 
+#[cfg(test)]
+mod correctness_tests;
 #[cfg(test)]
 mod path_prefix_tests;
 

@@ -59,7 +59,9 @@ mod trace;
 #[cfg(test)]
 pub(crate) use format::bounded;
 pub(crate) use format::{bounded_to, clip, format_ranked, shown_path};
-use format::{format_code_search, format_hits, no_hits};
+#[cfg(test)]
+use format::format_hits;
+use format::{format_code_search_outcome, format_hits_outcome, no_hits};
 
 /// Optional hook to enrich `code_search` call edges with compiler/LSP edges.
 pub type CallEdgeEnricher<'a> = &'a dyn Fn(&RwLock<WorkspaceCodeSearch>, &str, &[SearchHit]);
@@ -244,8 +246,10 @@ pub fn run_code_search_with_cancel(
     };
     // A folder outside the workspace holds none of its files: nothing there is read, by any index.
     if !within(&workspace, &folder) {
+        let (text, truncated) = format::cap_answer(args, no_hits(&args.query), false);
         return Ok(Done {
-            text: format::cap_answer(args, no_hits(&args.query), false),
+            text,
+            truncated,
             ..Done::default()
         });
     }
@@ -428,8 +432,10 @@ fn walked_alone(
     } else {
         path::below(base, workspace).unwrap_or(workspace)
     };
+    let (text, truncated) = format_hits_outcome(&scoped, args, &hits, under, &scope);
     Ok(Done {
-        text: format_hits(&scoped, args, &hits, under, &scope),
+        text,
+        truncated,
         ..Done::default()
     })
 }
@@ -447,13 +453,14 @@ fn answered(
     under: &str,
     scope: &Scope<'_>,
 ) -> Done {
-    let text = if under.is_empty() {
-        format_code_search(search, args, hits, scope)
+    let (text, truncated) = if under.is_empty() {
+        format_code_search_outcome(search, args, hits, scope)
     } else {
-        format_hits(search, args, hits, under, scope)
+        format_hits_outcome(search, args, hits, under, scope)
     };
     Done {
         text,
+        truncated,
         ..Done::default()
     }
 }

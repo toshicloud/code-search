@@ -20,19 +20,22 @@ const TOO_COMPLEX: &str = "slice: function exceeds the analysis limit.";
 const MAX_AST_BYTES: usize = 1_048_576;
 const PARSE_TIMEOUT_MICROS: u64 = 250_000;
 
-pub(super) fn format_slice(
+pub(super) fn format_slice_outcome(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     _hits: &[SearchHit],
     under: &str,
     scope: &Scope<'_>,
-) -> String {
+) -> (String, bool) {
     let mut parts = args.query.split_whitespace();
     let target = parts.next().unwrap_or_default().trim_start_matches("./");
     let var = parts.next();
     if target.is_empty() || parts.next().is_some() {
-        return "slice: expected path:line or [file::]symbol, optionally followed by a variable."
-            .into();
+        return (
+            "slice: expected path:line or [file::]symbol, optionally followed by a variable."
+                .into(),
+            false,
+        );
     }
     let target = if under.is_empty() {
         target
@@ -59,28 +62,31 @@ pub(super) fn format_slice(
             }) && allowed(path)
         });
         let Some(loc) = defs.into_iter().next() else {
-            return UNRESOLVED.into();
+            return (UNRESOLVED.into(), false);
         };
         (loc.path, loc.def.start_line, Some(loc.def.name))
     };
     if !allowed(&path) || !search.has_file(&path) {
-        return UNRESOLVED.into();
+        return (UNRESOLVED.into(), false);
     }
     scope.confirm(search, [path.as_str()]);
     if !scope.read_back_ok(&path) {
-        return UNRESOLVED.into();
+        return (UNRESOLVED.into(), false);
     }
     let Some(lang) = AstLang::from_path(&path) else {
-        return "slice: no AST grammar for this file.".into();
+        return ("slice: no AST grammar for this file.".into(), false);
     };
     let Some(source) = search.file_content(&path) else {
-        return UNRESOLVED.into();
+        return (UNRESOLVED.into(), false);
     };
     let Some(tree) = parse(lang, &source) else {
-        return "slice: file too large or could not parse within the time limit.".into();
+        return (
+            "slice: file too large or could not parse within the time limit.".into(),
+            false,
+        );
     };
     let Some(function) = enclosing(tree.root_node(), line, symbol.as_deref(), &source) else {
-        return "slice: no enclosing function at this location.".into();
+        return ("slice: no enclosing function at this location.".into(), false);
     };
     let anchor = symbol.is_none().then_some(line);
     let name = function_name(function, &source)
@@ -91,7 +97,8 @@ pub(super) fn format_slice(
         let path = shown_path(under, &path);
         Ok(render(&source, &path, function, name, &seed, &lines))
     });
-    sanitize_owned(result.unwrap_or_else(str::to_owned))
+    let (text, truncated) = result.unwrap_or_else(|err| (err.to_owned(), false));
+    (sanitize_owned(text), truncated)
 }
 
 fn parse(lang: AstLang, source: &str) -> Option<Tree> {
@@ -631,7 +638,7 @@ fn render(
     name: &str,
     seed: &str,
     kept: &BTreeSet<usize>,
-) -> String {
+) -> (String, bool) {
     let (start, end) = (first(function), last(function));
     let mut out = format!(
         "slice: {path}:{start}-{end} [{}] seed={} ({}/{} lines)\n",
@@ -655,12 +662,14 @@ fn render(
             break;
         }
     }
+    let mut truncated = false;
     if out.len() > TRACE_MAX_BYTES {
         const MARKER: &str = "... (slice truncated)\n";
         cut_to_lines(&mut out, TRACE_MAX_BYTES - MARKER.len());
         out.push_str(MARKER);
+        truncated = true;
     }
-    out
+    (out, truncated)
 }
 
 #[cfg(test)]

@@ -305,20 +305,30 @@ impl WorkspaceCodeSearch {
         self.prewarmed
     }
 
+    /// Clear all indexed state so the next search re-walks the workspace from scratch.
+    pub fn reset(&mut self) {
+        self.index = empty_index(self.max_file_bytes);
+        self.files.clear();
+        self.escaped.clear();
+        self.gitignore.clear();
+        self.gitignore_from_file = false;
+        self.gitignore_unreadable = false;
+        self.workspace_indexed = false;
+        self.indexed_subtrees.clear();
+        self.prewarmed = false;
+        self.last_manifest = None;
+        self.bump();
+    }
+
+    /// Whether workspace-relative `rel` is ignored by the currently loaded `.gitignore` rules.
+    pub fn is_ignored_path(&self, rel: &str, dir: bool) -> bool {
+        self.ignored(rel, dir)
+    }
+
     /// Empty a pre-warmed index, so the next search indexes the workspace through the asking session instead.
     pub fn discard_prewarmed(&mut self) {
         if self.prewarmed {
-            self.index = empty_index(self.max_file_bytes);
-            self.files.clear();
-            self.escaped.clear();
-            self.gitignore.clear();
-            self.gitignore_from_file = false;
-            self.gitignore_unreadable = false;
-            self.workspace_indexed = false;
-            self.indexed_subtrees.clear();
-            self.prewarmed = false;
-            self.last_manifest = None;
-            self.bump();
+            self.reset();
         }
     }
 

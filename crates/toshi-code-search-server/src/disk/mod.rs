@@ -4,6 +4,7 @@
 
 pub mod code_search_prewarm;
 pub mod disk_fs;
+pub mod freshness;
 pub mod git_history;
 pub mod git_index;
 pub mod parse_cache;
