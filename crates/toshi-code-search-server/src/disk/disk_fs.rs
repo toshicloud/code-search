@@ -25,11 +25,9 @@ use crate::disk::shard_lineage::OidShaMap;
 const BATCH_THREADS: usize = 4;
 
 /// How [`DiskFs`] opens a folder on the way to a file: the folder itself, never a link there.
-pub(crate) const OPEN_FOLDER: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+pub(crate) const OPEN_FOLDER: libc::c_int = toshi_dirfd::DIR_FLAGS;
 /// How it opens the file: never through a link, and with no wait where a pipe stands in its place.
-pub(crate) const OPEN_FILE: libc::c_int =
-    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+pub(crate) const OPEN_FILE: libc::c_int = toshi_dirfd::READ_FLAGS;
 
 /// `name` opened with `flags` in the folder whose handle is `at`, or as given where `at` is `AT_FDCWD`.
 pub(crate) fn open_at(at: libc::c_int, name: &OsStr, flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -184,35 +182,29 @@ impl DiskFs {
             let st = fstat_fd(&self.pinned).map_err(|error| disk_error(path, &error))?;
             return Ok(PinnedStat::Entry(String::new(), st));
         }
-        let (rel, folder, name) = self.walk_pinned_parent(path)?;
-        let name = CString::new(name.as_encoded_bytes()).expect("the pinned walk rejects NUL");
+        let (rel, folder, raw_name) = self.walk_pinned_parent(path)?;
+        let name = CString::new(raw_name.as_encoded_bytes()).expect("the pinned walk rejects NUL");
         let at = folder.as_ref().unwrap_or(&self.pinned);
-        let st =
-            crate::disk::safe_fs::stat_at(at, &name).map_err(|error| disk_error(path, &error))?;
+        let st = crate::disk::git_index::fstatat_nofollow(at, &name)
+            .map_err(|error| disk_error(path, &error))?;
         if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
             // Report an absolute link's spelling, never resolve it. A relative, ambiguous or self link
             // gets a non-absolute marker so the walk always records it as escaped.
-            let mut buf = [0_u8; libc::PATH_MAX as usize];
-            // SAFETY: the parent is pinned, name is NUL-terminated and buf is writable for its full length.
-            let len = unsafe {
-                libc::readlinkat(
-                    at.as_raw_fd(),
-                    name.as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
-            let target = buf
-                .get(..len as usize)
-                .filter(|bytes| bytes.len() < buf.len())
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            let target = at
+                .try_clone()
+                .ok()
+                .and_then(|fd| {
+                    toshi_dirfd::readlink_at(&toshi_dirfd::DirFd::from_owned_fd(fd), raw_name).ok()
+                })
+                .filter(|p| p.as_os_str().as_encoded_bytes().len() < libc::PATH_MAX as usize)
+                .and_then(|p| p.into_os_string().into_string().ok())
                 .filter(|s| {
                     s.starts_with('/')
                         && !s.split('/').any(|p| p == "..")
                         && Path::new(s) != Path::new(path)
                 })
                 .unwrap_or_default();
-            return Ok(PinnedStat::Link(target.to_owned()));
+            return Ok(PinnedStat::Link(target));
         }
         Ok(PinnedStat::Entry(rel, st))
     }
@@ -534,10 +526,10 @@ impl Fs for DiskFs {
                 digest: String::new(),
             }));
         }
-        if !crate::disk::safe_fs::is_regular(&st) {
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Ok(None);
         }
-        let mut size = crate::disk::safe_fs::size_of(&st);
+        let mut size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
         let mut digest = String::new();
         if named == path && size <= DEFAULT_MAX_FILE_BYTES as u64 {
             // Zero-read fast path: stat-clean tracked file hitting `(git_blob_oid, size) -> sha256`.

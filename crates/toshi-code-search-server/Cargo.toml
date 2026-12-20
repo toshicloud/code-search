@@ -1,6 +1,6 @@
 [package]
 name = "toshi-code-search-server"
-version = "0.1.3"
+version = "0.1.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,6 +20,8 @@ path = "src/main.rs"
 toshi-code-search = { path = "../toshi-code-search", version = "0.1.2" }
 toshi-code-search-workspace = { path = "../toshi-code-search-workspace", version = "0.1.2" }
 libc = { workspace = true }
+toshi-dirfd = { workspace = true }
+toshi-safe-git = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

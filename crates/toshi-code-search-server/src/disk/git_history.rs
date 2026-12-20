@@ -1,16 +1,13 @@
 //! Bounded, read-only Git history for workspace code search.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use toshi_safe_git::{BoundedOutput, HardeningOptions, RunLimits, is_valid_oid, read_head};
 
 use crate::workspace::git_history::{
     CommitRecord, DiffSpec, GitHistoryProvider, MAX_COMMIT_BODY_BYTES, MAX_COMMITS,
@@ -18,9 +15,9 @@ use crate::workspace::git_history::{
 };
 
 const HEAD_BYTES: usize = 256;
-const PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
 const LOG_BYTES: usize = 16 * 1024 * 1024;
 const DIFF_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 4 * 1024;
 
 pub struct ProcessGitHistory;
 
@@ -92,7 +89,7 @@ impl HistoryOptions {
         if bytes.len() == HEAD_BYTES {
             return None;
         }
-        oid(bytes.trim_ascii())
+        is_valid_oid(bytes.trim_ascii())
     }
 
     fn recent_commits(
@@ -128,14 +125,18 @@ impl HistoryOptions {
             args.extend([before.as_str(), age.as_str()]);
         }
         args.extend(["--", "."]);
-        let bytes = run_git_bounded(
+        let out = run_git_bounded_raw(
             git_command(workspace_root)?,
             &args,
             Duration::from_secs(5),
             LOG_BYTES,
         )?;
+        if out.status.is_some_and(|st| !st.success()) {
+            return None;
+        }
+        let bytes = out.stdout;
         let mut records = bytes.split(|&b| b == 0x1e);
-        if bytes.len() == LOG_BYTES {
+        if out.truncated || bytes.len() == LOG_BYTES {
             records.next_back(); // Only a following record separator proves completeness.
         }
         let mut rename_map = HashMap::new();
@@ -147,74 +148,6 @@ impl HistoryOptions {
                 .collect(),
         )
     }
-}
-
-fn read_ref_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let parent = crate::disk::code_search_prewarm::open_dir_nofollow(
-        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-    )?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let file = File::from(crate::disk::open_at(
-        parent.as_raw_fd(),
-        name,
-        crate::disk::OPEN_FILE,
-    )?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > limit as u64 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
-}
-
-pub(super) fn read_head(root: &Path) -> Option<String> {
-    let dirs = crate::disk::git_index::resolve_git_dirs(root)?;
-    let mut bytes = read_ref_file(&dirs.gitdir.join("HEAD"), HEAD_BYTES).ok()?;
-    for _ in 0..8 {
-        if let Some(id) = oid(bytes.trim_ascii()) {
-            return Some(id);
-        }
-        let target = str::from_utf8(bytes.trim_ascii())
-            .ok()?
-            .strip_prefix("ref: ")?;
-        if !target.starts_with("refs/")
-            || target.contains("..")
-            || target.contains(['\0', '\\', '\n', '\r'])
-            || target.split('/').any(|part| part.is_empty() || part == ".")
-        {
-            return None;
-        }
-        let mut loose = read_ref_file(&dirs.gitdir.join(target), HEAD_BYTES);
-        if dirs.gitdir != dirs.commondir
-            && matches!(&loose, Err(e) if e.kind() == io::ErrorKind::NotFound)
-        {
-            loose = read_ref_file(&dirs.commondir.join(target), HEAD_BYTES);
-        }
-        match loose {
-            Ok(data) => bytes = data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let packed =
-                    read_ref_file(&dirs.commondir.join("packed-refs"), PACKED_REFS_BYTES).ok()?;
-                for line in packed.split(|&b| b == b'\n') {
-                    if matches!(line.first(), Some(b'#' | b'^')) {
-                        continue;
-                    }
-                    let mut fields = line.splitn(2, |&b| b == b' ');
-                    let id = fields.next()?;
-                    if fields.next() == Some(target.as_bytes()) {
-                        return oid(id);
-                    }
-                }
-                return None;
-            }
-            Err(_) => return None,
-        }
-    }
-    oid(bytes.trim_ascii())
 }
 
 impl GitHistoryProvider for ProcessGitHistory {
@@ -250,11 +183,12 @@ impl GitHistoryProvider for ProcessGitHistory {
             }
             _ => {}
         }
-        let mut git = git_command(workspace_root)?;
-        if matches!(spec, DiffSpec::Working | DiffSpec::Ref(_)) {
+        let git = if matches!(spec, DiffSpec::Working | DiffSpec::Ref(_)) {
             let overrides = disabled_filter_overrides(workspace_root)?;
-            set_config_pairs(&mut git, HARDENED_GIT_OVERRIDES.len(), overrides)?;
-        }
+            git_command_with_overrides(workspace_root, &overrides)?
+        } else {
+            git_command(workspace_root)?
+        };
         let mut args = vec!["diff"];
         if matches!(spec, DiffSpec::Staged) {
             args.push("--cached");
@@ -291,159 +225,81 @@ fn decode_bounded_diff(bytes: &[u8], limit: usize) -> String {
     text
 }
 
-pub(super) const HARDENED_GIT_OVERRIDES: [(&str, &str); 20] = [
-    ("core.fsmonitor", "false"),
-    ("core.hooksPath", "/dev/null"),
-    ("safe.bareRepository", "explicit"),
-    ("core.pager", "cat"),
-    ("protocol.allow", "never"),
-    ("protocol.file.allow", "never"),
-    ("protocol.ext.allow", "never"),
-    ("core.quotePath", "false"),
-    ("log.showSignature", "false"),
-    ("gpg.program", "false"),
-    ("diff.external", ""),
-    ("core.sshCommand", "false"),
-    ("core.attributesFile", "/dev/null"),
-    ("attr.tree", ""),
-    ("credential.helper", ""),
-    ("submodule.recurse", "false"),
-    ("diff.submodule", "short"),
-    ("status.submoduleSummary", "false"),
-    ("transfer.bundleURI", "false"),
-    ("core.alternateRefsCommand", ""),
-];
-
-const GIT_REDIRECT_ENV: [&str; 20] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_EXEC_PATH",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_PROXY_COMMAND",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_TEXTCONV",
-    "GIT_PAGER",
-    "GIT_EDITOR",
-    "GIT_SEQUENCE_EDITOR",
-    "GIT_SUPER_PREFIX",
-];
-
-fn resolve_git_in_path(path: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("git"))
-        .find(|path| {
-            path.metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+pub(super) fn git_command(root: &str) -> Option<Command> {
+    git_command_with_overrides(root, &[])
 }
 
-pub(super) fn set_config_pairs<K: AsRef<str>>(
-    git: &mut Command,
-    mut index: usize,
-    pairs: impl IntoIterator<Item = (K, &'static str)>,
-) -> Option<()> {
-    for (key, value) in pairs {
-        let key = key.as_ref();
-        if key.contains(['\0', '\n', '\r']) {
+pub(super) fn git_command_with_overrides(
+    root: &str,
+    extra_overrides: &[(String, String)],
+) -> Option<Command> {
+    if root.is_empty() || root.contains('\0') {
+        return None;
+    }
+    let cwd = Path::new(root);
+    if !cwd.is_dir() {
+        return None;
+    }
+    let git_bin = toshi_safe_git::resolve_git_in_path(std::env::var_os("PATH").as_deref())?;
+    let discovered = toshi_safe_git::inspect_dir(cwd);
+    if !discovered.rejected_includes.is_empty() {
+        return None;
+    }
+
+    // Partition dynamic and caller overrides because `-c key=value` and
+    // `toshi_safe_git` key validation reject `=` inside config subsection names,
+    // while `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` preserves them verbatim.
+    let mut safe_overrides = Vec::new();
+    let mut eq_overrides = Vec::new();
+    for (key, value) in discovered
+        .dynamic_overrides()
+        .into_iter()
+        .chain(extra_overrides.iter().cloned())
+    {
+        if key.is_empty() || key.contains(['\0', '\n', '\r']) || value.contains('\0') {
             return None;
         }
-        git.env(format!("GIT_CONFIG_KEY_{index}"), key);
-        git.env(format!("GIT_CONFIG_VALUE_{index}"), value);
-        index += 1;
-    }
-    git.env("GIT_CONFIG_COUNT", index.to_string());
-    Some(())
-}
-
-fn reset_git_config(git: &mut Command, inherited: impl Iterator<Item = OsString>) -> Option<()> {
-    for key in inherited {
-        let bytes = key.as_encoded_bytes();
-        if bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_") {
-            git.env_remove(key);
+        let target = if key.contains('=') {
+            &mut eq_overrides
+        } else {
+            &mut safe_overrides
+        };
+        if !target.iter().any(|(k, v)| k == &key && v == &value) {
+            target.push((key, value));
         }
     }
-    set_config_pairs(git, 0, HARDENED_GIT_OVERRIDES)
+
+    let opts = HardeningOptions {
+        inspect_repo_config: false,
+        extra_overrides: safe_overrides,
+        ..HardeningOptions::default()
+    };
+    let mut cmd = toshi_safe_git::hardened_command(&git_bin, cwd, [] as [&str; 0], &opts).ok()?;
+    if !eq_overrides.is_empty() {
+        let mut index = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == OsStr::new("GIT_CONFIG_COUNT")).then_some(v))
+            .flatten()
+            .and_then(|v| v.to_str())
+            .and_then(|s| s.parse::<usize>().ok())?;
+        for (key, value) in eq_overrides {
+            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key);
+            cmd.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+            index = index.checked_add(1)?;
+        }
+        cmd.env("GIT_CONFIG_COUNT", index.to_string());
+    }
+    Some(cmd)
 }
 
-pub(super) fn git_command(root: &str) -> Option<Command> {
-    if root.is_empty() || root.contains('\0') || !Path::new(root).is_dir() {
-        return None;
-    }
-    let mut git = Command::new(resolve_git_in_path(std::env::var_os("PATH").as_deref())?);
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut git, 0);
-    for (key, value) in HARDENED_GIT_OVERRIDES {
-        git.arg("-c").arg(format!("{key}={value}"));
-    }
-    reset_git_config(&mut git, std::env::vars_os().map(|(key, _)| key))?;
-    for var in GIT_REDIRECT_ENV {
-        git.env_remove(var);
-    }
-    git.args(["--no-replace-objects", "-C", root])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_TEMPLATE_DIR", "")
-        .env("GIT_ASKPASS", "")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    Some(git)
-}
-
-const FILTER_CONFIG_BYTES: usize = 64 * 1024;
-
-pub(super) fn disabled_filter_overrides(workspace_root: &str) -> Option<Vec<(String, &'static str)>> {
-    let args = [
-        "config",
-        "--includes",
-        "--null",
-        "--name-only",
-        "--get-regexp",
-        "^filter\\..*\\.(clean|smudge|process)$",
-    ];
-    let (status, bytes) = run_git_bounded_status(
-        workspace_root,
-        &args,
+pub(super) fn disabled_filter_overrides(workspace_root: &str) -> Option<Vec<(String, String)>> {
+    let git_bin = toshi_safe_git::resolve_git_in_path(std::env::var_os("PATH").as_deref())?;
+    toshi_safe_git::disabled_filter_overrides(
+        &git_bin,
+        Path::new(workspace_root),
         Duration::from_secs(1),
-        FILTER_CONFIG_BYTES,
-    )?;
-    if bytes.len() >= FILTER_CONFIG_BYTES {
-        return None;
-    }
-    match status.code() {
-        Some(0) => {}
-        Some(1) => return Some(Vec::new()),
-        _ => return None,
-    }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let mut overrides = Vec::new();
-    let mut bases: Vec<&str> = Vec::new();
-    for key in text.split('\0') {
-        if key.is_empty() {
-            continue;
-        }
-        let (base, _) = key.rsplit_once('.')?;
-        overrides.push((key.to_owned(), ""));
-        if !bases.contains(&base) {
-            bases.push(base);
-            overrides.push((format!("{base}.required"), "false"));
-        }
-    }
-    Some(overrides)
+    )
+    .ok()
 }
 
 fn run_git_bounded(
@@ -452,21 +308,11 @@ fn run_git_bounded(
     timeout: Duration,
     limit: usize,
 ) -> Option<Vec<u8>> {
-    let (status, bytes) = run_git_bounded_raw(git, args, timeout, limit)?;
-    match status {
+    let out = run_git_bounded_raw(git, args, timeout, limit)?;
+    match out.status {
         Some(status) if !status.success() => None,
-        _ => Some(bytes),
+        _ => Some(out.stdout),
     }
-}
-
-fn run_git_bounded_status(
-    root: &str,
-    args: &[&str],
-    timeout: Duration,
-    limit: usize,
-) -> Option<(std::process::ExitStatus, Vec<u8>)> {
-    let (status, bytes) = run_git_bounded_raw(git_command(root)?, args, timeout, limit)?;
-    Some((status?, bytes))
 }
 
 pub(super) fn run_git_bounded_raw(
@@ -474,66 +320,14 @@ pub(super) fn run_git_bounded_raw(
     args: &[&str],
     timeout: Duration,
     limit: usize,
-) -> Option<(Option<std::process::ExitStatus>, Vec<u8>)> {
-    let deadline = Instant::now() + timeout;
-    let mut child = git.args(args).spawn().ok()?;
-    let stdout = child.stdout.take().expect("git stdout is piped");
-    let (tx, rx) = mpsc::channel();
-    let Ok(reader) = thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        if stdout.take(limit as u64).read_to_end(&mut bytes).is_ok() {
-            let _ = tx.send(bytes);
-        }
-    }) else {
-        terminate(&mut child);
-        return None;
+) -> Option<BoundedOutput> {
+    git.args(args);
+    let limits = RunLimits {
+        timeout,
+        max_stdout_bytes: limit,
+        max_stderr_bytes: MAX_STDERR_BYTES,
     };
-    let Some(output) = deadline
-        .checked_duration_since(Instant::now())
-        .and_then(|left| rx.recv_timeout(left).ok())
-    else {
-        terminate(&mut child);
-        let _ = reader.join();
-        return None;
-    };
-    let capped = output.len() == limit;
-    if !capped {
-        // EOF alone doesn't mean the process exited successfully.
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = reader.join();
-                    return Some((Some(status), output));
-                }
-                Ok(None) => thread::sleep(left.min(Duration::from_millis(5))),
-                Err(_) => break,
-            }
-        }
-    }
-    terminate(&mut child);
-    let _ = reader.join();
-    if capped { Some((None, output)) } else { None }
-}
-
-fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    if let Ok(pgid) = libc::pid_t::try_from(child.id())
-        && pgid > 0
-    {
-        // SAFETY: process_group(0) made this unreaped child the leader of its own group.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-pub(super) fn oid(bytes: &[u8]) -> Option<String> {
-    if !matches!(bytes.len(), 40 | 64) || !bytes.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    Some(str::from_utf8(bytes).ok()?.to_owned())
+    toshi_safe_git::run_git_bounded_raw(git, &limits, &|| false).ok()
 }
 
 fn parse_record(
@@ -542,7 +336,7 @@ fn parse_record(
     rename_map: &mut HashMap<String, String>,
 ) -> Option<CommitRecord> {
     let mut fields = record.splitn(5, |&b| b == 0x1f);
-    let oid = oid(fields.next()?)?;
+    let oid = is_valid_oid(fields.next()?)?;
     let timestamp = str::from_utf8(fields.next()?).ok()?.parse::<i64>().ok()?;
     if cutoff.is_some_and(|epoch| timestamp > epoch) {
         return None;
@@ -609,8 +403,14 @@ fn clean_path(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use toshi_safe_git::{
+        HARDENED_STATIC, REDIRECT_ENV, reset_git_config, resolve_git_in_path, set_config_pairs,
+    };
 
     struct Repo(PathBuf);
 
@@ -1084,20 +884,25 @@ mod tests {
         for key in keys {
             cmd.env(key, "inherited");
         }
-        reset_git_config(&mut cmd, keys.into_iter().map(OsString::from)).unwrap();
+        let pairs = toshi_safe_git::static_overrides(true);
+        reset_git_config(&mut cmd, keys.into_iter().map(OsString::from), &pairs).unwrap();
         let envs: HashMap<_, _> = cmd.get_envs().collect();
         assert_eq!(
             envs[OsStr::new("GIT_CONFIG_COUNT")],
-            Some(OsStr::new(&HARDENED_GIT_OVERRIDES.len().to_string()))
+            Some(OsStr::new(&HARDENED_STATIC.len().to_string()))
         );
         assert_eq!(
             envs[OsStr::new("GIT_CONFIG_KEY_0")],
+            Some(OsStr::new("core.hooksPath"))
+        );
+        assert_eq!(
+            envs[OsStr::new("GIT_CONFIG_KEY_1")],
             Some(OsStr::new("core.fsmonitor"))
         );
         assert_eq!(envs[OsStr::new("GIT_CONFIG_KEY_998")], None);
         assert_eq!(envs[OsStr::new("GIT_CONFIG_VALUE_998")], None);
-        for key in ["name\0key", "name\nkey", "name\rkey"] {
-            assert_eq!(set_config_pairs(&mut cmd, 0, [(key, "")]), None);
+        for key in ["name\0key", "name\nkey", "name\rkey", "name=key"] {
+            assert!(set_config_pairs(&mut cmd, 0, [(key, "")]).is_err());
         }
     }
 
@@ -1109,7 +914,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        for (key, value) in HARDENED_GIT_OVERRIDES {
+        for (key, value) in HARDENED_STATIC {
             assert!(
                 args.contains(&format!("{key}={value}")),
                 "missing -c {key}={value}: {args:?}"
@@ -1140,7 +945,7 @@ mod tests {
         );
         assert!(envs.iter().any(|(k, v)| k.starts_with("GIT_CONFIG_KEY_")
             && v.as_deref() == Some("safe.bareRepository")));
-        for var in GIT_REDIRECT_ENV {
+        for var in REDIRECT_ENV {
             assert!(envs.contains(&(var.into(), None)), "must remove {var}");
         }
     }

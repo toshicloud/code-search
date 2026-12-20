@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use super::{ABSENT, DiskParseBlobStore, pack, try_lock_file};
 use crate::disk::safe_fs::{
-    TMP_PREFIX, is_regular, list_dir, mtime_of, stat_at, sub_dir, write_atomic,
+    FileKind, TMP_PREFIX, is_regular, list_dir, mtime_of, stat_at, sub_dir, write_atomic,
 };
 use crate::disk::{OPEN_FOLDER, open_at};
 
@@ -110,7 +110,7 @@ impl DiskParseBlobStore {
                     remaining -= 1;
                     stats.removed_files += usize::from(unlink(&blobs, &name, 0));
                 }
-            } else if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            } else if st.kind == FileKind::Dir {
                 // Legacy shard directories are hex strings. Never convert a foreign name lossily.
                 let Ok(shard) = name.to_str() else { continue };
                 let Ok(child) = open_at(blobs.as_raw_fd(), OsStr::new(shard), OPEN_FOLDER) else {

@@ -65,7 +65,7 @@ impl CacheRoot {
                         .mode(0o700)
                         .create(dir);
                 }
-                open_at(libc::AT_FDCWD, dir.as_os_str(), OPEN_FOLDER).ok()
+                toshi_dirfd::open_nofollow(dir).ok().map(OwnedFd::from)
             }
             CacheRoot::HomeFallback(home) => {
                 let mut dir = crate::disk::code_search_prewarm::open_dir_nofollow(home).ok()?;
@@ -306,7 +306,7 @@ fn try_lock_file(dir: &OwnedFd, lock_name: &CStr) -> Option<PackLock> {
     }
     // SAFETY: `fd` was just opened, and nothing else owns it.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    if !is_regular(&fstat_fd(&owned)?) {
+    if !toshi_dirfd::fstat(&owned).ok()?.is_regular() {
         return None;
     }
     let file = File::from(owned);
