@@ -16,7 +16,8 @@ include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
 test-support = ["toshi-code-search/test-support"]
 
 [dependencies]
-toshi-code-search = { path = "../toshi-code-search", version = "0.1.1" }
+toshi-code-search = { path = "../toshi-code-search", version = "0.1.2" }
+toshi-code-search-outline = { path = "../toshi-code-search-outline", version = "0.1.2" }
 globset = { workspace = true }
 ignore = { workspace = true }
 regex = { workspace = true }
@@ -25,7 +26,7 @@ serde_json = { workspace = true }
 tree-sitter = { workspace = true }
 
 [dev-dependencies]
-toshi-code-search = { path = "../toshi-code-search", version = "0.1.1", features = ["test-support"] }
+toshi-code-search = { path = "../toshi-code-search", version = "0.1.2", features = ["test-support"] }
 
 [lints]
 workspace = true

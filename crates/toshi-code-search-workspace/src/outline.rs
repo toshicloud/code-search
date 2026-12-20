@@ -1,46 +1,7 @@
 //! Structural outlines use the supplied text only; the path selects the parser.
 
 use crate::code_search::{AstLang, SymbolKind, analyze_file};
-
-const PREVIEW_LINES: usize = 25;
-
-fn capped(text: &str, bytes: usize) -> &str {
-    &text[..text.floor_char_boundary(bytes)]
-}
-
-fn begin_outline(
-    path: &str,
-    text: &str,
-    max_bytes: usize,
-    total_items: usize,
-) -> (String, usize, String) {
-    let total_lines = text.lines().count();
-    let total_bytes = text.len();
-    let footer = format!(
-        "[truncated; use offset=<N>&limit=<M> for a specific range, or force=true for raw lines 1-800 (showing outline of {total_lines} lines)]"
-    );
-    let omitted_len = format!("... ({total_items} more symbols)\n").len();
-    let budget = max_bytes
-        .saturating_sub(footer.len())
-        .saturating_sub(omitted_len);
-    let suffix = format!(
-        " ({total_lines} lines, {total_bytes} B) — pass offset & limit to read ranges, or force=true for raw lines]\n"
-    );
-    // Leave room for a symbol even with an unusually long virtual path.
-    let path_cap = budget.saturating_sub("[outline of ".len() + suffix.len() + 256);
-    let path = capped(path, path_cap);
-    let mut out = format!("[outline of {path}{suffix}");
-    for (index, line) in text.split_terminator('\n').take(PREVIEW_LINES).enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let preview = format!("{}: {}\n", index + 1, capped(line, 160));
-        if out.len() + preview.len() + 256 > budget {
-            break;
-        }
-        out.push_str(&preview);
-    }
-    out.push('\n');
-    (out, budget, footer)
-}
+use toshi_code_search_outline::{begin_outline, capped};
 
 /// Render a bounded preview and symbol map, or nothing if the source cannot be outlined.
 pub fn render_ast_outline(path: &str, content: &str, max_bytes: usize) -> Option<String> {
@@ -52,7 +13,10 @@ pub fn render_ast_outline(path: &str, content: &str, max_bytes: usize) -> Option
     if symbols.is_empty() {
         return None;
     }
-    let (mut out, budget, footer) = begin_outline(path, content, max_bytes, symbols.len());
+    let total_lines = content.lines().count();
+    let total_bytes = content.len();
+    let (mut out, budget, footer) =
+        begin_outline(path, content, total_lines, total_bytes, max_bytes, symbols.len());
 
     // Symbols are in document order. Advance to each start once, cloning only the cursor for
     // lookahead so overlapping definitions work without indexing every line of a large file.
@@ -99,5 +63,24 @@ fn kind_label(kind: SymbolKind) -> &'static str {
         SymbolKind::Service => "service",
         SymbolKind::Rpc => "rpc",
         SymbolKind::Variant => "variant",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_ast_outline;
+    use toshi_code_search_outline::{OUTLINE_MAX_BYTES, PREVIEW_LINES};
+
+    #[test]
+    fn long_utf8_lines_and_excess_symbols_leave_the_footer_intact() {
+        let mut text = format!("//{}\n", "界".repeat(300)).repeat(PREVIEW_LINES);
+        for i in 0..300 {
+            text.push_str(&format!("fn function_{i}() {{}}\n"));
+        }
+        let outline = render_ast_outline("/w/a.rs", &text, OUTLINE_MAX_BYTES).expect("Rust symbols");
+        assert!(outline.len() <= OUTLINE_MAX_BYTES);
+        assert!(outline.contains("fn function_0() {} [L26-26]"));
+        assert!(outline.contains(" more symbols)\n[truncated;"));
+        assert!(outline.ends_with("(showing outline of 325 lines)]"));
     }
 }

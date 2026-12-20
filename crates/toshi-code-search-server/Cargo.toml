@@ -17,8 +17,8 @@ name = "toshi-code-search"
 path = "src/main.rs"
 
 [dependencies]
-toshi-code-search = { path = "../toshi-code-search", version = "0.1.1" }
-toshi-code-search-workspace = { path = "../toshi-code-search-workspace", version = "0.1.1" }
+toshi-code-search = { path = "../toshi-code-search", version = "0.1.2" }
+toshi-code-search-workspace = { path = "../toshi-code-search-workspace", version = "0.1.2" }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
