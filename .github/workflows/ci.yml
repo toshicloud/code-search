@@ -35,3 +35,4 @@ jobs:
           cargo package --list -p toshi-code-search
           cargo package --list -p toshi-code-search-workspace
           cargo package --list -p toshi-code-search-server
+          cargo package --list -p toshi-code-search-client
