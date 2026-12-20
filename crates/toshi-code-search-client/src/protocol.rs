@@ -46,15 +46,19 @@ impl RpcResponse {
         }));
     }
 
+    fn map_error(error: RpcError) -> ClientError {
+        match error.code.as_str() {
+            "cancelled" => ClientError::Cancelled,
+            "invalid_argument" => ClientError::InvalidArgument(error.message),
+            "permission_denied" => ClientError::PermissionDenied(error.message),
+            "unavailable" => ClientError::Unavailable(error.message),
+            _ => ClientError::Internal(error.message),
+        }
+    }
+
     pub(crate) fn into_search_reply(self) -> Result<SearchReply, ClientError> {
-        if let Some(RpcError { code, message }) = self.error {
-            return Err(match code.as_str() {
-                "cancelled" => ClientError::Cancelled,
-                "invalid_argument" => ClientError::InvalidArgument(message),
-                "permission_denied" => ClientError::PermissionDenied(message),
-                "unavailable" => ClientError::Unavailable(message),
-                _ => ClientError::Internal(message),
-            });
+        if let Some(error) = self.error {
+            return Err(Self::map_error(error));
         }
         let value = self.result.unwrap_or_default();
         if !value.get("referenced_paths").is_some_and(Value::is_array) {
@@ -65,6 +69,15 @@ impl RpcResponse {
         serde_json::from_value(value)
             .map_err(|err| ClientError::Internal(format!("invalid code search reply: {err}")))
     }
+
+    pub(crate) fn into_git_snapshot_reply(self) -> Result<GitSnapshotReply, ClientError> {
+        if let Some(error) = self.error {
+            return Err(Self::map_error(error));
+        }
+        let value = self.result.unwrap_or_default();
+        serde_json::from_value(value)
+            .map_err(|err| ClientError::Internal(format!("invalid git snapshot reply: {err}")))
+    }
 }
 
 /// Outgoing JSON-RPC request frame.
@@ -72,7 +85,7 @@ impl RpcResponse {
 pub struct Request<'a, T> {
     /// Unique request identifier chosen by the client.
     pub id: u64,
-    /// RPC method name (`ping`, `search`, `outline`, `prewarm`, `invalidate`, `cancel`, or `shutdown`).
+    /// RPC method name (`ping`, `search`, `outline`, `git_snapshot`, `prewarm`, `invalidate`, `cancel`, or `shutdown`).
     pub method: &'a str,
     /// Method parameters serialized as a JSON object.
     pub params: T,
@@ -157,6 +170,68 @@ pub struct OutlineRequest {
 pub struct OutlineReply {
     /// Formatted outline text, or `None` if unavailable.
     pub outline: Option<String>,
+}
+
+/// Parameters for a read-only `git_snapshot` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSnapshotRequest {
+    /// Workspace directory to inspect.
+    pub cwd: String,
+    /// Optional sandbox read policy applied by the server when listing changed paths.
+    #[serde(default)]
+    pub sandbox: Option<SandboxReadPolicy>,
+}
+
+/// Tracking branch commit divergence reported by `git_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitAheadBehind {
+    /// Commits reachable from `HEAD` but not from the upstream branch.
+    pub ahead: u32,
+    /// Commits reachable from the upstream branch but not from `HEAD`.
+    pub behind: u32,
+}
+
+/// Compact summary of one recent commit returned by `git_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitSummary {
+    /// Full hexadecimal commit object ID.
+    pub hash: String,
+    /// Committer Unix timestamp in seconds.
+    pub timestamp: i64,
+    /// Sanitized single-line commit subject, bounded to at most 120 characters.
+    pub subject: String,
+}
+
+/// Bounded, sanitized snapshot returned by a `git_snapshot` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSnapshotReply {
+    /// Current branch name, or `None` when `HEAD` is detached.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Current `HEAD` commit object ID, or `None` for an unborn repository.
+    #[serde(default)]
+    pub head: Option<String>,
+    /// Divergence relative to the configured upstream branch, if any.
+    #[serde(default)]
+    pub ahead_behind: Option<GitAheadBehind>,
+    /// Workspace-relative paths with staged changes.
+    #[serde(default)]
+    pub staged: Vec<String>,
+    /// Workspace-relative paths with unstaged changes.
+    #[serde(default)]
+    pub unstaged: Vec<String>,
+    /// Workspace-relative untracked paths.
+    #[serde(default)]
+    pub untracked: Vec<String>,
+    /// Sanitized short diff summary line.
+    #[serde(default)]
+    pub diff_stat: String,
+    /// Up to 10 most recent commits.
+    #[serde(default)]
+    pub recent_commits: Vec<GitCommitSummary>,
+    /// Whether any path list, command output, or payload bound was truncated.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 // Bound serialization itself, rather than measuring an already allocated JSON string.

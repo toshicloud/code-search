@@ -459,3 +459,36 @@ fn auto_locate_zero_hit_non_ast_trace_emits_bounded_uncertainty() {
     assert!(uline.contains("not AST-parsed"), "{uline}");
     assert!(uline.chars().count() <= 140, "{uline}");
 }
+
+#[test]
+fn omitted_mode_auto_locates_lone_snake_case_with_unique_exact_def() {
+    let files = owned(&[
+        (
+            "/w/src/lib.rs",
+            "pub fn resolve_widget_id(raw: &str) -> usize {\n    raw.len()\n}\n",
+        ),
+        (
+            "/w/src/caller.rs",
+            "use crate::resolve_widget_id;\n\npub fn handle(input: &str) -> usize {\n    resolve_widget_id(input)\n}\n",
+        ),
+    ]);
+    let text = ask(&files, "resolve_widget_id", None);
+    assert!(text.contains("[function resolve_widget_id]"), "{text}");
+    assert!(text.contains("callers:"), "{text}");
+    assert!(text.contains("handle"), "{text}");
+    let explicit = ask(&files, "resolve_widget_id", Some("search"));
+    assert_ne!(text, explicit, "auto mode should upgrade to auto-locate");
+    assert!(explicit.contains(" (score "), "{explicit}");
+}
+
+#[test]
+fn omitted_mode_keeps_unindexed_lone_snake_case_in_ranked_search() {
+    let files = owned(&[(
+        "/w/src/lib.rs",
+        "pub fn alpha() -> &'static str {\n    \"missing_widget_key\"\n}\n",
+    )]);
+    let auto = ask(&files, "missing_widget_key", None);
+    let explicit = ask(&files, "missing_widget_key", Some("search"));
+    assert_eq!(auto, explicit, "unindexed snake_case must stay ranked search");
+    assert!(auto.contains(" (score "), "{auto}");
+}

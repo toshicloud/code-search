@@ -29,9 +29,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    CancelParams, FrameRead, HitSeed, InvalidateParams, MAX_FRAME_BYTES, OutlineParams,
-    OutlineResult, PROTOCOL_VERSION, PrewarmParams, Request, Response, SearchParams, SearchResult,
-    read_line_capped, write_response,
+    CancelParams, FrameRead, GitSnapshotParams, HitSeed, InvalidateParams, MAX_FRAME_BYTES,
+    OutlineParams, OutlineResult, PROTOCOL_VERSION, PrewarmParams, Request, Response,
+    SearchParams, SearchResult, read_line_capped, write_response,
 };
 
 const MAX_SEARCHES: usize = 4;
@@ -69,6 +69,7 @@ fn input() -> mpsc::Receiver<Incoming> {
 enum Work {
     Search(SearchParams),
     Outline(OutlineParams),
+    GitSnapshot(GitSnapshotParams),
 }
 
 struct QueuedRequest {
@@ -141,6 +142,7 @@ impl Server {
                         );
                         Response::success(id, json!(OutlineResult { outline }))
                     }
+                    Work::GitSnapshot(params) => handle_git_snapshot(id, params),
                 }
             }))
             .unwrap_or_else(|_| Response::error(id, "internal", "search failed"));
@@ -204,18 +206,20 @@ impl Server {
                 }
                 json!({"cancelled": flag.is_some()})
             }
-            "search" | "outline" => {
-                let work = if method == "outline" {
-                    let params: OutlineParams = decode(id, params)?;
-                    if params.content.len() > MAX_OUTLINE_CONTENT_BYTES {
-                        return Ok(Some(Response::success(
-                            id,
-                            json!(OutlineResult { outline: None }),
-                        )));
+            "search" | "outline" | "git_snapshot" => {
+                let work = match method.as_str() {
+                    "outline" => {
+                        let params: OutlineParams = decode(id, params)?;
+                        if params.content.len() > MAX_OUTLINE_CONTENT_BYTES {
+                            return Ok(Some(Response::success(
+                                id,
+                                json!(OutlineResult { outline: None }),
+                            )));
+                        }
+                        Work::Outline(params)
                     }
-                    Work::Outline(params)
-                } else {
-                    Work::Search(decode(id, params)?)
+                    "git_snapshot" => Work::GitSnapshot(decode(id, params)?),
+                    _ => Work::Search(decode(id, params)?),
                 };
                 let mut queue = self.queue.lock().unwrap();
                 if queue.cancels.contains_key(&id) {
@@ -242,6 +246,25 @@ impl Server {
             _ => return Err(Response::error(id, "invalid_argument", "unknown method")),
         };
         Ok(Some(Response::success(id, result)))
+    }
+}
+
+fn handle_git_snapshot(id: u64, params: GitSnapshotParams) -> Response {
+    let policy = params.sandbox.map(|p| ReadPolicy {
+        read_denies: p.read_denies,
+        read_exceptions: p.read_exceptions,
+    });
+    match disk::git_snapshot::git_snapshot(&params.cwd, policy.as_ref()) {
+        Ok(result) => Response::success(id, json!(result)),
+        Err(disk::git_snapshot::SnapshotError::InvalidArgument(msg)) => {
+            Response::error(id, "invalid_argument", msg)
+        }
+        Err(disk::git_snapshot::SnapshotError::PermissionDenied(msg)) => {
+            Response::error(id, "permission_denied", msg)
+        }
+        Err(disk::git_snapshot::SnapshotError::Unavailable(msg)) => {
+            Response::error(id, "unavailable", msg)
+        }
     }
 }
 

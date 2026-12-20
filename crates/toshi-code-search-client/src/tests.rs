@@ -336,6 +336,8 @@ set -eu
 while IFS=':,' read -r key id field method params; do
     echo "$method" >> "$0.log"
     case "$method" in
+      '"git_snapshot"')
+        result='{"branch":"main","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ahead_behind":{"ahead":2,"behind":1},"staged":["src/lib.rs"],"unstaged":["src/main.rs"],"untracked":["notes.md"],"diff_stat":"1 file changed, 3 insertions(+)","recent_commits":[{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timestamp":1700000000,"subject":"initial"}],"truncated":false}' ;;
       '"search"')
         case "$params" in
           *'"query":"retry"'*)
@@ -385,6 +387,28 @@ done
                 .text,
             "cancelled"
         );
+        let snap = client
+            .git_snapshot(
+                &GitSnapshotRequest {
+                    cwd: "project".into(),
+                    sandbox: None,
+                },
+                &timeout,
+            )
+            .unwrap();
+        assert_eq!(snap.branch.as_deref(), Some("main"));
+        assert_eq!(
+            snap.ahead_behind,
+            Some(GitAheadBehind {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        assert_eq!(snap.staged, ["src/lib.rs"]);
+        assert_eq!(snap.unstaged, ["src/main.rs"]);
+        assert_eq!(snap.untracked, ["notes.md"]);
+        assert_eq!(snap.recent_commits.len(), 1);
+        assert!(!snap.truncated);
         client.shutdown();
         let log = fs::read_to_string(folder.0.join("mock.log")).unwrap();
         assert_eq!(
@@ -401,6 +425,7 @@ done
                 "search",
                 "cancel",
                 "search",
+                "git_snapshot",
                 "shutdown"
             ]
         );
