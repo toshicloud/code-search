@@ -4,10 +4,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::mem::MaybeUninit;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -15,7 +13,9 @@ use crate::workspace::parse_cache::is_valid_hex64;
 use serde_json::{Map, Value};
 
 use crate::disk::parse_cache::CacheRoot;
-use crate::disk::safe_fs::{is_regular, list_dir, mtime_of};
+use crate::disk::safe_fs::{
+    FILE_MODE, TMP_PREFIX, is_regular, list_dir, mtime_of, stat_at, sub_dir, write_atomic_capped,
+};
 use crate::disk::{OPEN_FILE, OPEN_FOLDER, open_at};
 
 /// Maximum recent shard keys remembered per repository lineage id.
@@ -27,13 +27,6 @@ const MAX_LINEAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Folder below `<cache>/shards` holding lineage metadata.
 const LINEAGE_DIR: &str = "lineage";
 const SHARDS_DIR: &str = "shards";
-const TMP_PREFIX: &str = ".tmp.";
-const OPEN_NEW: libc::c_int =
-    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-const FILE_MODE: libc::c_uint = 0o600;
-const DIR_MODE: libc::mode_t = 0o700;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LINEAGE_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Serialize publication and the reference scan through unlink, across all repositories.
@@ -380,18 +373,6 @@ fn open_lineage_dir(root: &CacheRoot, create: bool) -> Option<OwnedFd> {
     sub_dir(&shards, LINEAGE_DIR, create)
 }
 
-fn sub_dir(at: &OwnedFd, name: &str, create: bool) -> Option<OwnedFd> {
-    match open_at(at.as_raw_fd(), OsStr::new(name), OPEN_FOLDER) {
-        Ok(dir) => return Some(dir),
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    let c_name = CString::new(name).ok()?;
-    // SAFETY: `at` is an open folder and `c_name` is a NUL-terminated string that outlives the call.
-    let _ = unsafe { libc::mkdirat(at.as_raw_fd(), c_name.as_ptr(), DIR_MODE) };
-    open_at(at.as_raw_fd(), OsStr::new(name), OPEN_FOLDER).ok()
-}
-
 fn read_capped(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
     let file = File::from(open_at(dir.as_raw_fd(), OsStr::new(name), OPEN_FILE).ok()?);
     let meta = file.metadata().ok()?;
@@ -406,64 +387,14 @@ fn read_capped(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_LINEAGE_FILE_BYTES).then_some(bytes)
 }
 
-fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `dir` is an open folder, `name` is NUL-terminated, and `stat` is valid out memory.
-    if unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fstatat` succeeded.
-    Ok(unsafe { stat.assume_init() })
-}
-
 fn write_atomic(dir: &OwnedFd, name: &CStr, bytes: &[u8]) -> Option<()> {
-    if bytes.len() as u64 > MAX_LINEAGE_FILE_BYTES {
-        return None;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = CString::new(format!("{TMP_PREFIX}{}.{seq}", std::process::id())).ok()?;
-    // SAFETY: `dir` is an open folder and `tmp` is NUL-terminated.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), tmp.as_ptr(), OPEN_NEW, FILE_MODE) };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `fd` was just opened and nothing else owns it.
-    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    let ok = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        drop(file);
-        match stat_at(dir, name) {
-            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {}
-            Ok(_) => return Err(io::Error::other("destination is not a regular file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let at = dir.as_raw_fd();
-        // SAFETY: `at` is an open folder and both names are NUL-terminated.
-        if unsafe { libc::renameat(at, tmp.as_ptr(), at, name.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    })();
-    if ok.is_err() {
-        // SAFETY: `tmp` is the fresh file created above in `dir`.
-        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
-        return None;
-    }
-    Some(())
+    write_atomic_capped(dir, name, bytes, MAX_LINEAGE_FILE_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 

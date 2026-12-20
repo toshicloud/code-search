@@ -1,6 +1,6 @@
 //! Bounded, read-only git repository snapshot built on the hardened git runner.
 //!
-//! Reuses `git_history`'s CVE-2026-45033 hardened command environment (`core.fsmonitor=false`,
+//! Reuses `toshi-safe-git` and `git_history`'s CVE-2026-45033 hardened command environment (`core.fsmonitor=false`,
 //! `core.hooksPath=/dev/null`, `safe.bareRepository=explicit`, `diff.external=`, disabled
 //! repository filters, sanitized `GIT_CONFIG_*` env, and `O_NOFOLLOW` `.git/HEAD` reads),
 //! enforces `--no-optional-locks`, `--no-ext-diff`, `--no-textconv`, and strict `--`, and
@@ -10,9 +10,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use toshi_safe_git::{is_valid_oid, read_head};
+
 use crate::disk::git_history::{
-    HARDENED_GIT_OVERRIDES, disabled_filter_overrides, git_command, oid, read_head,
-    run_git_bounded_raw, set_config_pairs,
+    disabled_filter_overrides, git_command_with_overrides, run_git_bounded_raw,
 };
 use crate::disk::git_index::resolve_git_dirs;
 use crate::protocol::{GitAheadBehind, GitCommitSummary, GitSnapshotResult};
@@ -49,15 +50,8 @@ pub enum SnapshotError {
     Unavailable(String),
 }
 
-fn hardened_command(root: &str, filter_overrides: &[(String, &'static str)]) -> Option<Command> {
-    let mut git = git_command(root)?;
-    if !filter_overrides.is_empty() {
-        set_config_pairs(
-            &mut git,
-            HARDENED_GIT_OVERRIDES.len(),
-            filter_overrides.iter().map(|(k, v)| (k.as_str(), *v)),
-        )?;
-    }
+fn hardened_command(root: &str, filter_overrides: &[(String, String)]) -> Option<Command> {
+    let mut git = git_command_with_overrides(root, filter_overrides)?;
     git.arg("--no-optional-locks");
     Some(git)
 }
@@ -198,18 +192,19 @@ pub fn git_snapshot(cwd: &str, policy: Option<&ReadPolicy>) -> Result<GitSnapsho
         "--",
         ".",
     ];
-    let (status_exit, status_bytes) =
+    let status_out =
         run_git_bounded_raw(status_cmd, &status_args, GIT_SNAPSHOT_TIMEOUT, MAX_STATUS_RAW_BYTES)
             .ok_or_else(|| SnapshotError::Unavailable("git status failed or timed out".into()))?;
-    if status_bytes.len() == MAX_STATUS_RAW_BYTES {
+    if status_out.truncated {
         truncated = true;
-    } else if !status_exit.is_some_and(|st| st.success()) {
+    } else if !status_out.status.is_some_and(|st| st.success()) {
         return Err(SnapshotError::Unavailable("git status exited with error".into()));
     }
+    let status_bytes = status_out.stdout;
 
     parse_status_v2(
         &status_bytes,
-        status_bytes.len() == MAX_STATUS_RAW_BYTES,
+        status_out.truncated,
         &real_root,
         policy,
         &mut head,
@@ -290,7 +285,7 @@ fn parse_status_v2(
         if let Some(rest) = line.strip_prefix("# ") {
             if let Some(raw_oid) = rest.strip_prefix("branch.oid ") {
                 if head.is_none() && raw_oid != "(initial)" {
-                    *head = oid(raw_oid.as_bytes());
+                    *head = is_valid_oid(raw_oid.as_bytes());
                 }
             } else if let Some(raw_head) = rest.strip_prefix("branch.head ") {
                 if raw_head == "(detached)" {
@@ -371,7 +366,7 @@ fn nth_field_tail(mut s: &str, spaces: usize) -> Option<&str> {
 
 fn read_diff_stat(
     root: &str,
-    filter_overrides: &[(String, &'static str)],
+    filter_overrides: &[(String, String)],
     has_head: bool,
     truncated: &mut bool,
 ) -> String {
@@ -383,24 +378,24 @@ fn read_diff_stat(
         args.push("HEAD");
     }
     args.extend(["--", "."]);
-    let Some((status, bytes)) =
+    let Some(out) =
         run_git_bounded_raw(cmd, &args, GIT_SNAPSHOT_TIMEOUT, MAX_DIFF_STAT_RAW_BYTES)
     else {
         *truncated = true;
         return String::new();
     };
-    if bytes.len() == MAX_DIFF_STAT_RAW_BYTES {
+    if out.truncated {
         *truncated = true;
-    } else if !status.is_some_and(|st| st.success()) {
+    } else if !out.status.is_some_and(|st| st.success()) {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&out.stdout);
     sanitize_text(text.trim(), MAX_DIFF_STAT_CHARS)
 }
 
 fn read_recent_commits(
     root: &str,
-    filter_overrides: &[(String, &'static str)],
+    filter_overrides: &[(String, String)],
     truncated: &mut bool,
 ) -> Vec<GitCommitSummary> {
     let Some(cmd) = hardened_command(root, filter_overrides) else {
@@ -418,19 +413,17 @@ fn read_recent_commits(
         "--",
         ".",
     ];
-    let Some((status, bytes)) =
-        run_git_bounded_raw(cmd, &args, GIT_SNAPSHOT_TIMEOUT, MAX_LOG_RAW_BYTES)
-    else {
+    let Some(out) = run_git_bounded_raw(cmd, &args, GIT_SNAPSHOT_TIMEOUT, MAX_LOG_RAW_BYTES) else {
         *truncated = true;
         return Vec::new();
     };
-    if bytes.len() == MAX_LOG_RAW_BYTES {
+    if out.truncated {
         *truncated = true;
-    } else if !status.is_some_and(|st| st.success()) {
+    } else if !out.status.is_some_and(|st| st.success()) {
         return Vec::new();
     }
     let mut commits = Vec::new();
-    for raw in bytes.split(|&b| b == 0x1E).skip(1) {
+    for raw in out.stdout.split(|&b| b == 0x1E).skip(1) {
         if commits.len() >= MAX_RECENT_COMMITS {
             break;
         }
@@ -440,7 +433,7 @@ fn read_recent_commits(
         else {
             continue;
         };
-        let Some(hash) = oid(raw_hash.trim_ascii()) else {
+        let Some(hash) = is_valid_oid(raw_hash.trim_ascii()) else {
             continue;
         };
         let timestamp = std::str::from_utf8(raw_ts.trim_ascii())

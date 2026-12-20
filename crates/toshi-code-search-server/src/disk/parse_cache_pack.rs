@@ -120,7 +120,7 @@ fn dir_stamp(s: &libc::stat) -> DirSig {
     DirSig {
         dev: s.st_dev,
         ino: s.st_ino,
-        mtime: mtime_of(s),
+        mtime: toshi_dirfd::FileStat::from_raw(s).mtime(),
         ctime,
     }
 }

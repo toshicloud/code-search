@@ -3,7 +3,7 @@
 use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const PREWARM_ENV: &str = "TOSHI_CODE_SEARCH_PREWARM";
 
@@ -70,24 +70,7 @@ pub(crate) fn is_serve_process() -> bool {
 /// Open every component of canonical absolute path `canonical` from `/` with `O_NOFOLLOW | O_DIRECTORY`, so no
 /// ancestor or leaf swapped for a symlink after canonicalization can redirect the pinned directory handle.
 pub(crate) fn open_dir_nofollow(canonical: &Path) -> io::Result<OwnedFd> {
-    let mut components = canonical.components();
-    if components.next() != Some(Component::RootDir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not absolute",
-        ));
-    }
-    let mut cur = crate::disk::open_at(libc::AT_FDCWD, OsStr::new("/"), crate::disk::OPEN_FOLDER)?;
-    for component in components {
-        let Component::Normal(part) = component else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is not canonical",
-            ));
-        };
-        cur = crate::disk::open_at(cur.as_raw_fd(), part, crate::disk::OPEN_FOLDER)?;
-    }
-    Ok(cur)
+    toshi_dirfd::open_path_nofollow(canonical).map(OwnedFd::from)
 }
 
 /// Whether the pinned directory handle `dir` contains any project-root marker entry (checked via `fstatat` with
@@ -97,16 +80,7 @@ fn has_marker_at(dir: &OwnedFd) -> bool {
         let Ok(name) = CString::new(*marker) else {
             return false;
         };
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `dir` is an open directory fd, `name` is NUL-terminated, and `st` is valid out memory.
-        unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            ) == 0
-        }
+        toshi_dirfd::fstatat_cstr_nofollow(dir.as_raw_fd(), &name).is_ok()
     })
 }
 

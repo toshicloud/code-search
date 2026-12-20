@@ -665,7 +665,7 @@ fn read_regular_text(dir: &OwnedFd, name: &str, max_bytes: u64) -> Option<String
         .flatten()
 }
 
-fn fstatat_nofollow(dir: &OwnedFd, name: &CStr) -> std::io::Result<libc::stat> {
+pub(super) fn fstatat_nofollow(dir: &OwnedFd, name: &CStr) -> std::io::Result<libc::stat> {
     let mut st = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `dir` is an open directory fd, `name` is NUL-terminated, and `st` is valid out memory.
     if unsafe {
