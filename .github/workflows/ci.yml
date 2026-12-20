@@ -32,6 +32,7 @@ jobs:
         run: cargo doc --workspace --no-deps
       - name: cargo package --list
         run: |
+          cargo package --list -p toshi-code-search-outline
           cargo package --list -p toshi-code-search
           cargo package --list -p toshi-code-search-workspace
           cargo package --list -p toshi-code-search-server

@@ -1,0 +1,18 @@
+[package]
+name = "toshi-code-search-outline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency structural outline extractors and bounded preview formatting"
+readme = "README.md"
+keywords = ["code-search", "outline", "markdown", "toml", "json"]
+categories = ["parsing", "development-tools", "text-processing"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[dependencies]
+
+[lints]
+workspace = true
