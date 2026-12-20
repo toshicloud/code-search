@@ -1,0 +1,20 @@
+[package]
+name = "toshi-code-search-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Lazy, supervised stdio JSON-RPC client for the toshi-code-search server"
+readme = "README.md"
+keywords = ["code-search", "client", "stdio", "json-rpc"]
+categories = ["development-tools"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
