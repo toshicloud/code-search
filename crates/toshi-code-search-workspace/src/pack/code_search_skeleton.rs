@@ -51,22 +51,33 @@ pub(super) fn refresh_candidate_paths(
         .collect()
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn format_skeleton(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    format_skeleton_outcome(search, args, under, scope).0
+}
+
+pub(crate) fn format_skeleton_outcome(
+    search: &WorkspaceCodeSearch,
+    args: &CodeSearchArgs,
+    under: &str,
+    scope: &Scope<'_>,
+) -> (String, bool) {
     let query = args.query.trim();
     let changed;
     let mut candidates: Vec<&str> = if let Ok(Some(kind)) = args.diff_kind() {
         let text = match diff::resolve_diff(search, kind, scope) {
             Ok(text) => text,
-            Err(msg) => return format::sanitize_owned(msg),
+            Err(msg) => return (format::sanitize_owned(msg), false),
         };
         changed = diff::diff_changed_paths(search, &text, scope);
         if changed.is_empty() {
-            return format!("No in-scope {} changed files found.", kind.label());
+            return (format!("No in-scope {} changed files found.", kind.label()), false);
         }
         // A query narrows the diff without reordering it.
         let tokens = query_paths(query, under);
@@ -99,7 +110,10 @@ pub(crate) fn format_skeleton(
     let omitted = candidates.len().saturating_sub(limit);
     candidates.truncate(limit);
     if candidates.is_empty() {
-        return format::sanitize_owned(enoent::skeleton_no_match(search, args, under, scope));
+        return (
+            format::sanitize_owned(enoent::skeleton_no_match(search, args, under, scope)),
+            false,
+        );
     }
 
     let mut out = String::new();
@@ -109,6 +123,7 @@ pub(crate) fn format_skeleton(
         String::new()
     };
     let budget = SKELETON_MAX_BYTES - note.len();
+    let mut truncated = false;
     for path in candidates {
         render_file(&mut out, search, under, path, budget);
         if out.len() > budget {
@@ -117,11 +132,12 @@ pub(crate) fn format_skeleton(
             let end = out.as_bytes()[..room].iter().rposition(|&b| b == b'\n');
             out.truncate(end.map_or(0, |i| i + 1));
             out.push_str(&trailer);
+            truncated = true;
             break;
         }
     }
     out.push_str(&note);
-    format::sanitize_owned(out)
+    (format::sanitize_owned(out), truncated)
 }
 
 struct QueryPath {

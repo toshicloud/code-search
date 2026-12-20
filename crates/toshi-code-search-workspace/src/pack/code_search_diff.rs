@@ -132,6 +132,8 @@ pub(super) fn refresh_candidate_paths(
     paths
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn format_structured_diff(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
@@ -139,9 +141,19 @@ pub(crate) fn format_structured_diff(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    format_structured_diff_outcome(search, args, kind, under, scope).0
+}
+
+pub(crate) fn format_structured_diff_outcome(
+    search: &WorkspaceCodeSearch,
+    args: &CodeSearchArgs,
+    kind: DiffKind<'_>,
+    under: &str,
+    scope: &Scope<'_>,
+) -> (String, bool) {
     let text = match resolve_diff(search, kind, scope) {
         Ok(text) => text,
-        Err(msg) => return format::sanitize_owned(msg),
+        Err(msg) => return (format::sanitize_owned(msg), false),
     };
     let (mut confirmed, deleted) = changed_files(search, &text, scope);
     scope.confirm(search, confirmed.iter().map(String::as_str));
@@ -171,7 +183,7 @@ pub(crate) fn format_structured_diff(
     let no_changes = || format!("No in-scope {label} changes found.");
     let total = confirmed.len();
     if total == 0 {
-        return no_changes();
+        return (no_changes(), false);
     }
 
     let removed = if impact::looks_like_unified_diff(&text) {
@@ -200,8 +212,9 @@ pub(crate) fn format_structured_diff(
         }
     }
     if out.len() == header_len {
-        return no_changes();
+        return (no_changes(), false);
     }
+    let mut truncated = false;
     if out.len() > TRACE_MAX_BYTES {
         let trailer = format!("... (truncated at {TRACE_MAX_BYTES} bytes)\n");
         let room = TRACE_MAX_BYTES - trailer.len();
@@ -211,6 +224,7 @@ pub(crate) fn format_structured_diff(
             .map_or(0, |i| i + 1);
         out.truncate(end);
         out.push_str(&trailer);
+        truncated = true;
     }
-    format::sanitize_owned(out)
+    (format::sanitize_owned(out), truncated)
 }

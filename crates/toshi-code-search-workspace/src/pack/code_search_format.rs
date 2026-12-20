@@ -54,13 +54,24 @@ const SECONDARY_BODY_LINES: usize = 25;
 /// shows wherever it leaves hits out or ranks test files down. Every graph line names only paths
 /// `scope` admits. In `mode: "trace"` each definition the query names is shown whole instead, with more of each
 /// ([`trace::format_trace`]).
+#[cfg(test)]
 pub(crate) fn format_code_search(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     hits: &[SearchHit],
     scope: &Scope<'_>,
 ) -> String {
-    format_hits(search, args, hits, "", scope)
+    format_code_search_outcome(search, args, hits, scope).0
+}
+
+/// Like [`format_code_search`], also returning whether the formatted answer was truncated.
+pub(crate) fn format_code_search_outcome(
+    search: &WorkspaceCodeSearch,
+    args: &CodeSearchArgs,
+    hits: &[SearchHit],
+    scope: &Scope<'_>,
+) -> (String, bool) {
+    format_hits_outcome(search, args, hits, "", scope)
 }
 
 /// The answer to `query` where no file matches it.
@@ -69,6 +80,7 @@ pub(crate) fn no_hits(query: &str) -> String {
 }
 
 /// [`format_code_search`], each hit's path shown below the folder `under` where it isn't empty.
+#[cfg(test)]
 pub(crate) fn format_hits(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
@@ -76,15 +88,31 @@ pub(crate) fn format_hits(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    format_hits_outcome(search, args, hits, under, scope).0
+}
+
+/// Like [`format_hits`], also returning whether the formatted answer was truncated.
+pub(crate) fn format_hits_outcome(
+    search: &WorkspaceCodeSearch,
+    args: &CodeSearchArgs,
+    hits: &[SearchHit],
+    under: &str,
+    scope: &Scope<'_>,
+) -> (String, bool) {
     let (out, truncated) = render_hits(search, args, hits, under, scope);
     cap_answer(args, out, truncated)
 }
 
-pub(super) fn cap_answer(args: &CodeSearchArgs, mut out: String, truncated: bool) -> String {
-    if let Some(cap) = args.max_bytes {
-        lines::cap_output_bytes(&mut out, cap, truncated);
-    }
-    out
+pub(super) fn cap_answer(
+    args: &CodeSearchArgs,
+    mut out: String,
+    truncated: bool,
+) -> (String, bool) {
+    let was_truncated = match args.max_bytes {
+        Some(cap) => lines::cap_output_bytes(&mut out, cap, truncated),
+        None => truncated,
+    };
+    (out, was_truncated)
 }
 
 fn render_hits(
@@ -98,13 +126,10 @@ fn render_hits(
         return (atlas::format_atlas(search, args, under, scope), false);
     }
     if args.mode.as_deref() == Some("skeleton") {
-        return (skeleton::format_skeleton(search, args, under, scope), false);
+        return skeleton::format_skeleton_outcome(search, args, under, scope);
     }
     if let Ok(Some(kind)) = args.diff_kind() {
-        return (
-            diff::format_structured_diff(search, args, kind, under, scope),
-            false,
-        );
+        return diff::format_structured_diff_outcome(search, args, kind, under, scope);
     }
     let tracing = args.is_trace() || args.to.as_deref().is_some_and(|s| !s.trim().is_empty());
     // A pasted panic, traceback or stack trace is answered by its in-scope frames, in either mode; where none
@@ -115,7 +140,7 @@ fn render_hits(
     {
         (resolved, false)
     } else if args.mode.as_deref() == Some("slice") {
-        return (slice::format_slice(search, args, hits, under, scope), false);
+        return slice::format_slice_outcome(search, args, hits, under, scope);
     } else if tracing {
         let trace = trace::format_trace_with_options(
             search,
@@ -185,7 +210,7 @@ pub(crate) fn format_ranked(
     scope: &Scope<'_>,
 ) -> String {
     let (out, truncated) = render_ranked(search, args, hits, under, scope);
-    cap_answer(args, out, truncated)
+    cap_answer(args, out, truncated).0
 }
 
 fn render_ranked(

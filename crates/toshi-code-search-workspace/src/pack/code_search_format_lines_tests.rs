@@ -13,20 +13,20 @@ use crate::pack::fs::test_fs::MemFs;
 fn byte_cap_only_marks_truncated_answers_and_keeps_whole_lines() {
     let trailer = "... (capped at 64 bytes)";
     let mut exact = "x".repeat(64);
-    cap_output_bytes(&mut exact, 64, false);
+    assert!(!cap_output_bytes(&mut exact, 64, false));
     assert_eq!(exact, "x".repeat(64));
     let mut short = "first\nsecond\n\n".to_owned();
-    cap_output_bytes(&mut short, 64, false);
+    assert!(!cap_output_bytes(&mut short, 64, false));
     assert_eq!(short, "first\nsecond\n\n");
-    cap_output_bytes(&mut short, 64, true);
+    assert!(cap_output_bytes(&mut short, 64, true));
     assert_eq!(short, format!("first\nsecond\n{trailer}"));
 
     let mut lines = format!("first\n{}", "x".repeat(50));
-    cap_output_bytes(&mut lines, 64, true);
+    assert!(cap_output_bytes(&mut lines, 64, true));
     assert_eq!(lines, format!("first\n{trailer}"));
     let first = "x".repeat(64 - trailer.len() - 1);
     let mut boundary = format!("{first}\n{}", "y".repeat(64));
-    cap_output_bytes(&mut boundary, 64, false);
+    assert!(cap_output_bytes(&mut boundary, 64, false));
     assert_eq!(boundary, format!("{first}\n{trailer}"));
     assert_eq!(boundary.len(), 64);
 }
@@ -36,13 +36,44 @@ fn byte_cap_falls_back_to_a_utf8_prefix_for_an_overlong_first_line() {
     let trailer = "... (capped at 64 bytes)";
     let prefix = "界".repeat(12);
     let mut line = format!("{prefix}{}", "🚀".repeat(20));
-    cap_output_bytes(&mut line, 64, false);
+    assert!(cap_output_bytes(&mut line, 64, false));
     assert_eq!(line, format!("{prefix}\n{trailer}"));
     for cap in 0..64 {
         let mut line = "界🚀".repeat(20);
-        cap_output_bytes(&mut line, cap, false);
+        assert!(cap_output_bytes(&mut line, cap, false));
         assert!(line.len() <= cap, "{cap}: {line}");
     }
+}
+
+#[test]
+fn run_code_search_sets_done_truncated_accurately_for_max_bytes() {
+    let mut body = String::from("pub fn truncation_probe() -> usize {\n");
+    for i in 0..30 {
+        body.push_str(&format!("    let item_{i} = {i}; // filler line for truncation\n"));
+    }
+    body.push_str("    item_0\n}\n");
+    let fs = MemFs::new(&[("/w/lib.rs", body.as_str())]);
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").expect("a root"));
+    let cache = CodeSearchCache::default();
+
+    let capped_args = CodeSearchArgs {
+        query: "truncation_probe".into(),
+        max_bytes: Some(256),
+        ..Default::default()
+    };
+    let capped = run_code_search(&search, &cache, &capped_args, &fs, "s", None, Some("/w"))
+        .expect("capped search succeeds");
+    assert!(capped.truncated, "expected truncated=true: {:?}", capped.text);
+    assert!(capped.text.contains("... (capped at 256 bytes)"));
+
+    let full_args = CodeSearchArgs {
+        query: "truncation_probe".into(),
+        max_bytes: Some(16_384),
+        ..Default::default()
+    };
+    let full = run_code_search(&search, &cache, &full_args, &fs, "s", None, Some("/w"))
+        .expect("uncapped search succeeds");
+    assert!(!full.truncated, "expected truncated=false: {:?}", full.text);
 }
 
 fn answer(files: Vec<(String, String)>, query: &str, mode: Option<&str>) -> String {

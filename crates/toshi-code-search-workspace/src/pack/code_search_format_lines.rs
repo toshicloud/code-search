@@ -9,14 +9,19 @@ use super::super::{CUT, LINE_BYTES, SNIPPET_BYTES};
 use crate::code_search::{SearchHit, WorkspaceCodeSearch};
 
 /// Fit an answer and its truncation notice, preferring complete lines over a partial last line.
-pub(super) fn cap_output_bytes(text: &mut String, max_bytes: usize, already_truncated: bool) {
+/// Returns `true` when `already_truncated` is set or `text` exceeded `max_bytes`.
+pub(super) fn cap_output_bytes(
+    text: &mut String,
+    max_bytes: usize,
+    already_truncated: bool,
+) -> bool {
     if text.len() <= max_bytes && !already_truncated {
-        return;
+        return false;
     }
     let trailer = format!("... (capped at {max_bytes} bytes)");
     if max_bytes <= trailer.len() {
         text.truncate(text.floor_char_boundary(max_bytes));
-        return;
+        return true;
     }
     let prefix_budget = max_bytes.saturating_sub(trailer.len() + 1);
     if text.trim_end_matches('\n').len() > prefix_budget {
@@ -33,6 +38,7 @@ pub(super) fn cap_output_bytes(text: &mut String, max_bytes: usize, already_trun
         text.push('\n');
     }
     text.push_str(&trailer);
+    true
 }
 
 /// `text` cut after its last whole line that fits in `max` bytes.
