@@ -62,7 +62,7 @@ fn unique_match_keeps_its_body_callers_and_tests_with_no_namesake_header() {
             "#[test]\nfn unique_target_check() {\n    assert_eq!(unique_target(), 1);\n}\n",
         ),
     ];
-    let text = search(&files, "unique_target", None);
+    let text = answer(&files, "unique_target", Some("search"), None, None);
     assert!(!text.contains("definitions of"), "{text}");
     assert!(!text.contains("comparable defs"), "{text}");
     assert!(

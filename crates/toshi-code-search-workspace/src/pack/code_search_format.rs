@@ -750,13 +750,13 @@ fn classify_auto_token(token: &str) -> Option<AutoTokenKind> {
     None
 }
 
-/// The identifiers in query worth tracing in an auto answer, deduplicated in first-seen order: qualified
-/// paths, snake_case names and CamelCase or capitalized names, edge punctuation stripped. A lone bare
-/// lowercase snake_case token extracts nothing, as does a lone one in a query asking for tests: those
-/// queries keep the ranked search answer they already had.
-pub(crate) fn extract_auto_locate_tokens(query: &str) -> Vec<String> {
+fn is_bare_lowercase_snake(token: &AutoToken) -> bool {
+    token.kind == AutoTokenKind::SnakeCase && !token.text.chars().any(|c| c.is_ascii_uppercase())
+}
+
+fn extract_auto_tokens(query: &str) -> (usize, Vec<AutoToken>) {
     if query.is_empty() || query.contains('\n') {
-        return Vec::new();
+        return (0, Vec::new());
     }
     let raw_tokens: Vec<&str> = query.split_whitespace().collect();
     let mut extracted: Vec<AutoToken> = Vec::new();
@@ -780,16 +780,38 @@ pub(crate) fn extract_auto_locate_tokens(query: &str) -> Vec<String> {
             kind,
         });
     }
-    let bare_snake = |t: &AutoToken| {
-        t.kind == AutoTokenKind::SnakeCase && !t.text.chars().any(|c| c.is_ascii_uppercase())
-    };
-    if raw_tokens.len() == 1 && extracted.len() == 1 && bare_snake(&extracted[0]) {
+    (raw_tokens.len(), extracted)
+}
+
+/// The identifiers in query worth tracing in an auto answer, deduplicated in first-seen order: qualified
+/// paths, snake_case names and CamelCase or capitalized names, edge punctuation stripped. A lone bare
+/// lowercase snake_case token extracts nothing, as does a lone one in a query asking for tests: those
+/// queries keep the ranked search answer they already had unless `format_auto_locate` finds a unique
+/// exact symbol definition for the lone token.
+pub(crate) fn extract_auto_locate_tokens(query: &str) -> Vec<String> {
+    let (raw_count, extracted) = extract_auto_tokens(query);
+    if raw_count == 1 && extracted.len() == 1 && is_bare_lowercase_snake(&extracted[0]) {
         return Vec::new();
     }
-    if SearchHit::query_wants_tests(query) && extracted.len() == 1 && bare_snake(&extracted[0]) {
+    if SearchHit::query_wants_tests(query)
+        && extracted.len() == 1
+        && is_bare_lowercase_snake(&extracted[0])
+    {
         return Vec::new();
     }
     extracted.into_iter().map(|t| t.text).collect()
+}
+
+fn extract_lone_bare_snake_token(query: &str) -> Option<String> {
+    if SearchHit::query_wants_tests(query) {
+        return None;
+    }
+    let (raw_count, mut extracted) = extract_auto_tokens(query);
+    if raw_count == 1 && extracted.len() == 1 && is_bare_lowercase_snake(&extracted[0]) {
+        Some(extracted.pop()?.text)
+    } else {
+        None
+    }
 }
 
 fn format_auto_locate(
@@ -799,12 +821,21 @@ fn format_auto_locate(
     under: &str,
     scope: &Scope<'_>,
 ) -> Option<String> {
-    let tokens = extract_auto_locate_tokens(&args.query);
+    let mut tokens = extract_auto_locate_tokens(&args.query);
+    let mut lone_snake = false;
     if tokens.is_empty() {
-        return None;
+        let candidate = extract_lone_bare_snake_token(&args.query)?;
+        let exact_count = search
+            .find_defs(&candidate, |rel| scope.allows(search, rel))
+            .len();
+        if exact_count != 1 {
+            return None;
+        }
+        tokens.push(candidate);
+        lone_snake = true;
     }
     let defs = trace::resolve_auto_defs(search, &tokens, args.display_limit(), scope);
-    if defs.is_empty() {
+    if defs.is_empty() || (lone_snake && defs.len() != 1) {
         return None;
     }
     let spans: Vec<(String, usize, usize)> = defs
@@ -913,6 +944,7 @@ mod format_security_tests {
 
         let search_args = CodeSearchArgs {
             query: "validate_badge".into(),
+            mode: Some("search".into()),
             ..CodeSearchArgs::default()
         };
         let hits = search.search(&search_args.query, 5);

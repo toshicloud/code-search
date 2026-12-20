@@ -247,7 +247,7 @@ fn hits_index_leads_multi_hit_search_and_is_omitted_for_one_hit_or_a_disambig_he
             "pub fn beta_caller() -> u32 {\n    alpha_token()\n}\n".to_owned(),
         ),
     ];
-    let text = answer(multi, "alpha_token", None);
+    let text = answer(multi, "alpha_token", Some("search"));
     assert!(
         text.starts_with("Hits:\n  1. src/a.rs:1-3 [alpha_token]\n"),
         "{text}"
@@ -269,7 +269,7 @@ fn hits_index_leads_multi_hit_search_and_is_omitted_for_one_hit_or_a_disambig_he
         "/w/src/only.rs".to_owned(),
         "pub fn solo_token() -> u32 {\n    9\n}\n".to_owned(),
     )];
-    let one = answer(single, "solo_token", None);
+    let one = answer(single, "solo_token", Some("search"));
     assert!(one.starts_with("src/only.rs:1-3 (score "), "{one}");
     assert!(!one.contains("Hits:\n"), "{one}");
 

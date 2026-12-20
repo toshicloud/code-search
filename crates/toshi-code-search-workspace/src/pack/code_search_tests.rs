@@ -966,7 +966,7 @@ fn a_unique_search_hit_shows_its_body_graph_and_caller_check() {
         ),
     ];
     let (fs, search) = warm(&files);
-    let text = answer(&search, &fs, &asked("zebra_unique", None, None), None);
+    let text = answer(&search, &fs, &asked("zebra_unique", None, Some("search")), None);
     assert!(text.starts_with("Hits:\n  1. src/unique.rs:1-3 [zebra_unique]\n  2. src/user.rs:2-5\n\n\nsrc/unique.rs:1-3 (score "), "{text}");
     assert!(
         text.contains("1: pub fn zebra_unique() -> usize {\n2:     7\n3: }\n"),

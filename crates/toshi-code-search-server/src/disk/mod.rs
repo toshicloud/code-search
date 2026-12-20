@@ -7,6 +7,7 @@ pub mod disk_fs;
 pub mod freshness;
 pub mod git_history;
 pub mod git_index;
+pub mod git_snapshot;
 pub mod parse_cache;
 mod safe_fs;
 mod shard_lineage;

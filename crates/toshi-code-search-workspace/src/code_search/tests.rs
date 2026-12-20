@@ -1478,7 +1478,10 @@ fn an_edit_in_one_session_drops_another_sessions_cached_index_of_that_workspace(
         run_code_search(
             &search,
             &cache,
-            &ask("fresh_term", None),
+            &CodeSearchArgs {
+                mode: Some("search".into()),
+                ..ask("fresh_term", None)
+            },
             fs,
             session,
             None,

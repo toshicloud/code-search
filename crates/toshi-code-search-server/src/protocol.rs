@@ -152,6 +152,39 @@ pub struct CancelParams {
     pub request_id: u64,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct GitSnapshotParams {
+    pub cwd: String,
+    #[serde(default)]
+    pub sandbox: Option<SandboxReadPolicyWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitAheadBehind {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitSummary {
+    pub hash: String,
+    pub timestamp: i64,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSnapshotResult {
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub ahead_behind: Option<GitAheadBehind>,
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
+    pub diff_stat: String,
+    pub recent_commits: Vec<GitCommitSummary>,
+    pub truncated: bool,
+}
+
 pub fn write_response<W: Write>(writer: &mut W, resp: &Response) -> io::Result<()> {
     let bytes = serde_json::to_vec(resp)?;
     if bytes.len() > MAX_FRAME_BYTES {

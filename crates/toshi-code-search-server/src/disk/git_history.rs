@@ -171,7 +171,7 @@ fn read_ref_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_head(root: &Path) -> Option<String> {
+pub(super) fn read_head(root: &Path) -> Option<String> {
     let dirs = crate::disk::git_index::resolve_git_dirs(root)?;
     let mut bytes = read_ref_file(&dirs.gitdir.join("HEAD"), HEAD_BYTES).ok()?;
     for _ in 0..8 {
@@ -291,7 +291,7 @@ fn decode_bounded_diff(bytes: &[u8], limit: usize) -> String {
     text
 }
 
-const HARDENED_GIT_OVERRIDES: [(&str, &str); 20] = [
+pub(super) const HARDENED_GIT_OVERRIDES: [(&str, &str); 20] = [
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("safe.bareRepository", "explicit"),
@@ -347,7 +347,7 @@ fn resolve_git_in_path(path: Option<&OsStr>) -> Option<PathBuf> {
         })
 }
 
-fn set_config_pairs<K: AsRef<str>>(
+pub(super) fn set_config_pairs<K: AsRef<str>>(
     git: &mut Command,
     mut index: usize,
     pairs: impl IntoIterator<Item = (K, &'static str)>,
@@ -375,7 +375,7 @@ fn reset_git_config(git: &mut Command, inherited: impl Iterator<Item = OsString>
     set_config_pairs(git, 0, HARDENED_GIT_OVERRIDES)
 }
 
-fn git_command(root: &str) -> Option<Command> {
+pub(super) fn git_command(root: &str) -> Option<Command> {
     if root.is_empty() || root.contains('\0') || !Path::new(root).is_dir() {
         return None;
     }
@@ -406,7 +406,7 @@ fn git_command(root: &str) -> Option<Command> {
 
 const FILTER_CONFIG_BYTES: usize = 64 * 1024;
 
-fn disabled_filter_overrides(workspace_root: &str) -> Option<Vec<(String, &'static str)>> {
+pub(super) fn disabled_filter_overrides(workspace_root: &str) -> Option<Vec<(String, &'static str)>> {
     let args = [
         "config",
         "--includes",
@@ -469,7 +469,7 @@ fn run_git_bounded_status(
     Some((status?, bytes))
 }
 
-fn run_git_bounded_raw(
+pub(super) fn run_git_bounded_raw(
     mut git: Command,
     args: &[&str],
     timeout: Duration,
@@ -529,7 +529,7 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn oid(bytes: &[u8]) -> Option<String> {
+pub(super) fn oid(bytes: &[u8]) -> Option<String> {
     if !matches!(bytes.len(), 40 | 64) || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }

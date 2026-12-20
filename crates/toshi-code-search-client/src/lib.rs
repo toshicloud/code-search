@@ -25,7 +25,8 @@ use connection::Connection;
 use protocol::frame;
 
 pub use protocol::{
-    HitSeed, MAX_FRAME_BYTES, OutlineReply, OutlineRequest, PROTOCOL_VERSION, Request, RpcError,
+    GitAheadBehind, GitCommitSummary, GitSnapshotReply, GitSnapshotRequest, HitSeed,
+    MAX_FRAME_BYTES, OutlineReply, OutlineRequest, PROTOCOL_VERSION, Request, RpcError,
     RpcResponse, SandboxReadPolicy, SearchReply, SearchRequest,
 };
 
@@ -380,6 +381,21 @@ impl CodeSearchClient {
     ) -> Result<SearchReply, ClientError> {
         self.request("search", request, self.config.search_timeout, is_cancelled)?
             .into_search_reply()
+    }
+
+    /// Request a bounded, read-only git status and history snapshot for `request.cwd`.
+    pub fn git_snapshot(
+        &self,
+        request: &GitSnapshotRequest,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<GitSnapshotReply, ClientError> {
+        self.request(
+            "git_snapshot",
+            request,
+            Duration::from_secs(10),
+            is_cancelled,
+        )?
+        .into_git_snapshot_reply()
     }
 
     /// Request a compact syntax outline, returning `None` if unavailable or on error.
