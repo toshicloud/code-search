@@ -236,19 +236,53 @@ mod tests {
                 prewarm_max_bytes: 2 * 1024 * 1024,
             }))
         );
+        // Repeated valid flags are last-wins.
+        assert_eq!(
+            parse_args_with_env(
+                args(&[
+                    "serve",
+                    "--idle-secs",
+                    "60",
+                    "--idle-secs",
+                    "120",
+                    "--pool-capacity",
+                    "4",
+                    "--pool-capacity",
+                    "6",
+                    "--prewarm-max-bytes",
+                    "2097152",
+                    "--prewarm-max-bytes",
+                    "4194304",
+                ]),
+                None,
+                None,
+            ),
+            Some(Command::Serve(ServeConfig {
+                idle_secs: 120,
+                pool_capacity: 6,
+                prewarm_max_bytes: 4 * 1024 * 1024,
+            }))
+        );
     }
 
     #[test]
     fn zero_invalid_and_out_of_bounds_values_fallback_or_clamp() {
-        // Invalid, empty, or zero env values fall back to defaults.
-        for bad in ["", "   ", "0", "-1", "nope"] {
+        // Invalid, empty, overflowing, or zero env values fall back to defaults.
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "-1",
+            "nope",
+            "99999999999999999999999999999",
+        ] {
             assert_eq!(
                 parse_args_with_env(args(&["serve"]), Some(bad), Some(bad)),
                 Some(Command::Serve(ServeConfig::default())),
                 "env={bad:?}"
             );
         }
-        // Env values clamp cleanly to bounds.
+        // Env values clamp cleanly to bounds (using 32-bit-safe usize literals).
         assert_eq!(
             parse_args_with_env(args(&["serve"]), Some("1"), Some("1")),
             Some(Command::Serve(ServeConfig {
@@ -258,7 +292,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse_args_with_env(args(&["serve"]), Some("99"), Some("9999999999")),
+            parse_args_with_env(args(&["serve"]), Some("1000"), Some("1000000000")),
             Some(Command::Serve(ServeConfig {
                 idle_secs: 300,
                 pool_capacity: MAX_SHARED_POOL_CAPACITY,
@@ -274,13 +308,13 @@ mod tests {
             ),
             Some(Command::Serve(ServeConfig::default()))
         );
-        // CLI values below min or above max clamp cleanly.
+        // CLI values below min or above max clamp cleanly (32-bit-safe usize literals).
         assert_eq!(
             parse_args_with_env(
                 args(&[
                     "serve",
                     "--pool-capacity",
-                    "99",
+                    "1000",
                     "--prewarm-max-bytes",
                     "512",
                 ]),
@@ -300,7 +334,7 @@ mod tests {
                     "--pool-capacity",
                     "1",
                     "--prewarm-max-bytes",
-                    "1073741824",
+                    "1000000000",
                 ]),
                 None,
                 None,
@@ -321,15 +355,18 @@ mod tests {
             &["serve", "--unknown"][..],
             &["serve", "--idle-secs"][..],
             &["serve", "--idle-secs", "nope"][..],
+            &["serve", "--idle-secs", "99999999999999999999999999999"][..],
             &["serve", "--idle-secs="][..],
             &["serve", "--idle-secs", "5", "extra"][..],
             &["serve", "--pool-capacity"][..],
             &["serve", "--pool-capacity", "nope"][..],
             &["serve", "--pool-capacity", "-1"][..],
+            &["serve", "--pool-capacity", "99999999999999999999999999999"][..],
             &["serve", "--pool-capacity="][..],
             &["serve", "--prewarm-max-bytes"][..],
             &["serve", "--prewarm-max-bytes", "nope"][..],
             &["serve", "--prewarm-max-bytes", "-5"][..],
+            &["serve", "--prewarm-max-bytes", "99999999999999999999999999999"][..],
             &["serve", "--prewarm-max-bytes="][..],
         ] {
             assert_eq!(

@@ -6,15 +6,22 @@ exit). The library exposes the same entry point as `toshi_code_search_server::ru
 programmatic configuration via `server::serve_with_config(ServeConfig)`, and disk-backed
 indexing in `disk`.
 
-Memory caps take precedence in order **CLI flag > environment variable > default**:
+Memory caps take precedence in order **CLI flag > environment variable > built-in default**
+(repeated valid CLI flags are last-wins, and `--idle-secs 0` continues to disable idle exit):
 
 - **Shared workspace pool capacity** (`--pool-capacity <N>` / `TOSHI_CODE_SEARCH_POOL_CAPACITY`):
-  default `2`, bounded to `1..=16`. Missing, empty, invalid, or `0` values fall back to `2`;
-  values above `16` clamp to `16`.
+  built-in default `2`, bounded to `1..=16`. Positive values above `16` clamp to `16`.
 - **Background prewarm byte ceiling** (`--prewarm-max-bytes <BYTES>` / `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES`):
-  default `64 MiB` (`67108864`), bounded to `1 MiB..=512 MiB`. Missing, empty, invalid, or `0`
-  values fall back to `64 MiB`; positive values below `1 MiB` clamp to `1 MiB` and values above
-  `512 MiB` clamp to `512 MiB`.
+  built-in default `64 MiB` (`67108864`), bounded to `1 MiB..=512 MiB`. Positive values below
+  `1 MiB` clamp to `1 MiB` and values above `512 MiB` clamp to `512 MiB`.
+- **Environment vs CLI validation**:
+  - Environment variables: missing, empty, invalid, overflowing, or `0` values fall back to
+    the built-in default.
+  - CLI flags: missing, malformed, negative, or overflowing values (and unknown flags) exit
+    with status `2`. Passing `0` on the CLI overrides any environment variable and selects the
+    built-in default (including when forwarded via `Some(0)` in `toshi-code-search-client`'s
+    `SpawnLimits`); omitting a flag leaves environment-variable and default resolution to the
+    server.
 
 Send one JSON request per line on stdin and match stdout replies by `id`.
 Frames are limited to 16 MiB, excluding the newline. For example:

@@ -67,6 +67,21 @@ impl std::error::Error for ClientError {}
 pub const DEFAULT_IDLE_SECS: u64 = 180;
 
 /// Configuration controlling how [`CodeSearchClient`] spawns and talks to the server.
+///
+/// ```
+/// use std::time::Duration;
+/// use toshi_code_search_client::ClientConfig;
+///
+/// let config = ClientConfig {
+///     binary_label: "toshi-code-search".into(),
+///     missing_binary_hint: "toshi-code-search binary not found".into(),
+///     idle_secs: 180,
+///     search_timeout: Duration::from_secs(60),
+///     outline_timeout: Duration::from_secs(5),
+///     ping_timeout: Duration::from_secs(3),
+/// };
+/// assert_eq!(config, ClientConfig::default());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     /// Label used in diagnostic messages for the server binary.
@@ -75,14 +90,6 @@ pub struct ClientConfig {
     pub missing_binary_hint: String,
     /// Idle timeout in seconds passed via `serve --idle-secs <N>`.
     pub idle_secs: u64,
-    /// Optional workspace index pool capacity forwarded via `serve --pool-capacity <N>`.
-    ///
-    /// When `None`, the flag is omitted so the server applies its environment variable or default.
-    pub pool_capacity: Option<usize>,
-    /// Optional pre-warm index byte ceiling forwarded via `serve --prewarm-max-bytes <BYTES>`.
-    ///
-    /// When `None`, the flag is omitted so the server applies its environment variable or default.
-    pub prewarm_max_bytes: Option<usize>,
     /// Maximum duration to wait for a `search` response.
     pub search_timeout: Duration,
     /// Maximum duration to wait for an `outline` response.
@@ -91,7 +98,33 @@ pub struct ClientConfig {
     pub ping_timeout: Duration,
 }
 
-impl ClientConfig {
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            binary_label: "toshi-code-search".into(),
+            missing_binary_hint: "toshi-code-search binary not found".into(),
+            idle_secs: DEFAULT_IDLE_SECS,
+            search_timeout: Duration::from_secs(60),
+            outline_timeout: Duration::from_secs(5),
+            ping_timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+/// Optional memory caps forwarded when [`CodeSearchClient`] spawns `toshi-code-search serve`.
+///
+/// When a field is `None`, its CLI flag is omitted so the server applies its environment variable
+/// or built-in default. When `Some(0)` is set, `--<flag> 0` is forwarded so the server overrides
+/// any environment variable and selects its built-in default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpawnLimits {
+    /// Optional workspace index pool capacity forwarded via `serve --pool-capacity <N>`.
+    pub pool_capacity: Option<usize>,
+    /// Optional pre-warm index byte ceiling forwarded via `serve --prewarm-max-bytes <BYTES>`.
+    pub prewarm_max_bytes: Option<usize>,
+}
+
+impl SpawnLimits {
     /// Forward `--pool-capacity <N>` when spawning the server.
     #[must_use]
     pub fn with_pool_capacity(mut self, capacity: usize) -> Self {
@@ -104,21 +137,6 @@ impl ClientConfig {
     pub fn with_prewarm_max_bytes(mut self, max_bytes: usize) -> Self {
         self.prewarm_max_bytes = Some(max_bytes);
         self
-    }
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            binary_label: "toshi-code-search".into(),
-            missing_binary_hint: "toshi-code-search binary not found".into(),
-            idle_secs: DEFAULT_IDLE_SECS,
-            pool_capacity: None,
-            prewarm_max_bytes: None,
-            search_timeout: Duration::from_secs(60),
-            outline_timeout: Duration::from_secs(5),
-            ping_timeout: Duration::from_secs(3),
-        }
     }
 }
 
@@ -154,10 +172,11 @@ impl Starts {
         resolve: &Resolver,
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
+        limits: SpawnLimits,
     ) -> Result<Connection, String> {
         let bin = resolve().ok_or_else(|| config.missing_binary_hint.clone())?;
         self.record(Instant::now(), &config.binary_label)?;
-        Connection::spawn(bin, dispatch, config)
+        Connection::spawn(bin, dispatch, config, limits)
             .map_err(|err| format!("cannot start {}: {err}", config.binary_label))
     }
 
@@ -182,9 +201,10 @@ fn supervise(
     dispatch: Dispatch,
     resolve: Resolver,
     config: Arc<ClientConfig>,
+    limits: SpawnLimits,
 ) {
     let mut current: Option<Connection> = None;
-    supervise_on(actions, dispatch, resolve, &config, &mut current);
+    supervise_on(actions, dispatch, resolve, &config, limits, &mut current);
 }
 
 fn supervise_on(
@@ -192,12 +212,13 @@ fn supervise_on(
     dispatch: Dispatch,
     resolve: Resolver,
     config: &Arc<ClientConfig>,
+    limits: SpawnLimits,
     current: &mut Option<Connection>,
 ) {
     let mut starts = Starts::default();
     for action in actions {
         if current.is_none() && matches!(action, Action::Search(..) | Action::Prewarm(_)) {
-            match starts.launch(&resolve, &dispatch, config) {
+            match starts.launch(&resolve, &dispatch, config, limits) {
                 Ok(child) => *current = Some(child),
                 Err(message) => {
                     if let Action::Search(id, _, reply) = action {
@@ -275,6 +296,7 @@ pub struct CodeSearchClient {
     supervisor: Mutex<Option<Supervisor>>,
     resolve: Resolver,
     config: Arc<ClientConfig>,
+    limits: SpawnLimits,
 }
 
 impl CodeSearchClient {
@@ -288,10 +310,20 @@ impl CodeSearchClient {
         config: ClientConfig,
         resolve: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_config_and_limits(config, SpawnLimits::default(), resolve)
+    }
+
+    /// Create a client with custom [`ClientConfig`], optional [`SpawnLimits`], and a binary resolver closure.
+    pub fn with_config_and_limits(
+        config: ClientConfig,
+        limits: SpawnLimits,
+        resolve: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             supervisor: Mutex::new(None),
             resolve: Arc::new(resolve),
             config: Arc::new(config),
+            limits,
         }
     }
 
@@ -305,10 +337,11 @@ impl CodeSearchClient {
         let dispatch = Arc::new(dispatch);
         let resolve = self.resolve.clone();
         let config = self.config.clone();
+        let limits = self.limits;
         let tx = dispatch.clone();
         let join = thread::Builder::new()
             .name("search-supervisor".into())
-            .spawn(move || supervise(actions, tx, resolve, config))
+            .spawn(move || supervise(actions, tx, resolve, config, limits))
             .map_err(|err| ClientError::Unavailable(err.to_string()))?;
         *supervisor = Some(Supervisor {
             dispatch: dispatch.clone(),

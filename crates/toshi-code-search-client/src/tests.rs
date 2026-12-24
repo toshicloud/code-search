@@ -147,26 +147,41 @@ fn missing_binary_is_actionable_but_cancellation_needs_no_process() {
 }
 
 #[test]
-fn client_config_defaults_and_spawn_args_forwarding() {
+fn client_config_preserves_exhaustive_six_field_literal_compatibility() {
+    let exhaustive = ClientConfig {
+        binary_label: "toshi-code-search".into(),
+        missing_binary_hint: "toshi-code-search binary not found".into(),
+        idle_secs: 180,
+        search_timeout: Duration::from_secs(60),
+        outline_timeout: Duration::from_secs(5),
+        ping_timeout: Duration::from_secs(3),
+    };
+    assert_eq!(exhaustive, ClientConfig::default());
+    let _client = CodeSearchClient::with_config(exhaustive, || None);
+}
+
+#[test]
+fn client_config_defaults_and_spawn_limits_forwarding() {
     let defaults = ClientConfig::default();
     assert_eq!(defaults.idle_secs, 180);
     assert_eq!(defaults.idle_secs, DEFAULT_IDLE_SECS);
-    assert_eq!(defaults.pool_capacity, None);
-    assert_eq!(defaults.prewarm_max_bytes, None);
+    let default_limits = SpawnLimits::default();
+    assert_eq!(default_limits.pool_capacity, None);
+    assert_eq!(default_limits.prewarm_max_bytes, None);
     assert_eq!(
-        connection::spawn_args(&defaults),
+        connection::spawn_args_with_limits(&defaults, default_limits),
         ["serve", "--idle-secs", "180"]
     );
 
-    let with_pool = ClientConfig::default().with_pool_capacity(4);
+    let with_pool = SpawnLimits::default().with_pool_capacity(4);
     assert_eq!(
-        connection::spawn_args(&with_pool),
+        connection::spawn_args_with_limits(&defaults, with_pool),
         ["serve", "--idle-secs", "180", "--pool-capacity", "4"]
     );
 
-    let with_prewarm = ClientConfig::default().with_prewarm_max_bytes(32 * 1024 * 1024);
+    let with_prewarm = SpawnLimits::default().with_prewarm_max_bytes(32 * 1024 * 1024);
     assert_eq!(
-        connection::spawn_args(&with_prewarm),
+        connection::spawn_args_with_limits(&defaults, with_prewarm),
         [
             "serve",
             "--idle-secs",
@@ -176,14 +191,15 @@ fn client_config_defaults_and_spawn_args_forwarding() {
         ]
     );
 
-    let with_both = ClientConfig {
+    let custom_cfg = ClientConfig {
         idle_secs: 90,
         ..ClientConfig::default()
-            .with_pool_capacity(3)
-            .with_prewarm_max_bytes(16 * 1024 * 1024)
     };
+    let with_both = SpawnLimits::default()
+        .with_pool_capacity(3)
+        .with_prewarm_max_bytes(16 * 1024 * 1024);
     assert_eq!(
-        connection::spawn_args(&with_both),
+        connection::spawn_args_with_limits(&custom_cfg, with_both),
         [
             "serve",
             "--idle-secs",
@@ -192,6 +208,23 @@ fn client_config_defaults_and_spawn_args_forwarding() {
             "3",
             "--prewarm-max-bytes",
             "16777216",
+        ]
+    );
+
+    let explicit_zero = SpawnLimits {
+        pool_capacity: Some(0),
+        prewarm_max_bytes: Some(0),
+    };
+    assert_eq!(
+        connection::spawn_args_with_limits(&defaults, explicit_zero),
+        [
+            "serve",
+            "--idle-secs",
+            "180",
+            "--pool-capacity",
+            "0",
+            "--prewarm-max-bytes",
+            "0",
         ]
     );
 }
@@ -264,6 +297,7 @@ mod unix {
             dummy_tx.clone(),
             Arc::new(|| None),
             &config,
+            SpawnLimits::default(),
             &mut current,
         );
         assert!(current.is_some(), "stale exit must not drop active child");
@@ -271,7 +305,14 @@ mod unix {
         let (disp, actions) = mpsc::sync_channel(4);
         disp.send(Action::Closed(active_pending)).unwrap();
         drop(disp);
-        supervise_on(actions, dummy_tx, Arc::new(|| None), &config, &mut current);
+        supervise_on(
+            actions,
+            dummy_tx,
+            Arc::new(|| None),
+            &config,
+            SpawnLimits::default(),
+            &mut current,
+        );
         assert!(current.is_none(), "matching exit must drop active child");
     }
 
@@ -398,10 +439,12 @@ done
         let config = ClientConfig {
             idle_secs: 120,
             ..ClientConfig::default()
-                .with_pool_capacity(3)
-                .with_prewarm_max_bytes(32 * 1024 * 1024)
         };
-        let client = CodeSearchClient::with_config(config, move || Some(bin.clone()));
+        let limits = SpawnLimits::default()
+            .with_pool_capacity(3)
+            .with_prewarm_max_bytes(32 * 1024 * 1024);
+        let client =
+            CodeSearchClient::with_config_and_limits(config, limits, move || Some(bin.clone()));
         let reply = client.search(&search_request("check"), &|| false).unwrap();
         assert_eq!(reply.text, "configured");
         client.shutdown();

@@ -53,6 +53,7 @@ fn invalidate_blocks_when_supervisor_queue_is_full_and_preserves_fifo() {
         })),
         resolve: Arc::new(|| None),
         config: Arc::new(ClientConfig::default()),
+        limits: SpawnLimits::default(),
     });
     let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -113,6 +114,7 @@ fn disconnected_invalidate_forgets_dead_supervisor() {
         supervisor: Mutex::new(Some(Supervisor { dispatch, join })),
         resolve: Arc::new(|| None),
         config: Arc::new(ClientConfig::default()),
+        limits: SpawnLimits::default(),
     };
     client.invalidate("project", &["a.rs".into()]);
     assert!(client.supervisor.lock().unwrap().is_none());
@@ -229,7 +231,14 @@ fn dead_writer_on_invalidate_tears_down_child() {
     let inv_bytes = frame(43, "invalidate", json!({"root": "p", "paths": ["x.rs"]})).unwrap();
     disp.send(Action::Invalidate(inv_bytes)).unwrap();
     disp.send(Action::Shutdown).unwrap();
-    supervise_on(actions, disp, Arc::new(|| None), &config, &mut current);
+    supervise_on(
+        actions,
+        disp,
+        Arc::new(|| None),
+        &config,
+        SpawnLimits::default(),
+        &mut current,
+    );
     assert!(
         current.is_none(),
         "dead writer on invalidate must tear down child"

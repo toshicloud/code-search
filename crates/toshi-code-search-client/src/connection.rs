@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::protocol::{PROTOCOL_VERSION, frame, read_responses};
-use crate::{Action, ClientConfig, Dispatch, Pending, QUEUE_SIZE, lock, next_id};
+use crate::{Action, ClientConfig, Dispatch, Pending, QUEUE_SIZE, SpawnLimits, lock, next_id};
 
 const STDERR_LIMIT: usize = 4096;
 
@@ -70,17 +70,17 @@ pub(crate) struct Connection {
     config: Arc<ClientConfig>,
 }
 
-pub(crate) fn spawn_args(config: &ClientConfig) -> Vec<String> {
+pub(crate) fn spawn_args_with_limits(config: &ClientConfig, limits: SpawnLimits) -> Vec<String> {
     let mut args = vec![
         "serve".to_owned(),
         "--idle-secs".to_owned(),
         config.idle_secs.to_string(),
     ];
-    if let Some(pool_capacity) = config.pool_capacity {
+    if let Some(pool_capacity) = limits.pool_capacity {
         args.push("--pool-capacity".to_owned());
         args.push(pool_capacity.to_string());
     }
-    if let Some(prewarm_max_bytes) = config.prewarm_max_bytes {
+    if let Some(prewarm_max_bytes) = limits.prewarm_max_bytes {
         args.push("--prewarm-max-bytes".to_owned());
         args.push(prewarm_max_bytes.to_string());
     }
@@ -92,9 +92,10 @@ impl Connection {
         bin: PathBuf,
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
+        limits: SpawnLimits,
     ) -> io::Result<Self> {
         let child = Command::new(bin)
-            .args(spawn_args(config))
+            .args(spawn_args_with_limits(config, limits))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

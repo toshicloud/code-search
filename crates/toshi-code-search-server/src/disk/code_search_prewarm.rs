@@ -566,63 +566,131 @@ impl WalkRunner {
     }
 }
 
-static CONFIGURED_POOL_CAPACITY: AtomicUsize = AtomicUsize::new(0);
-static CONFIGURED_PREWARM_MAX_BYTES: AtomicUsize = AtomicUsize::new(0);
-static POOL: OnceLock<Arc<SharedWorkspacePool>> = OnceLock::new();
-static PREWARMER: OnceLock<Arc<SessionPrewarmer>> = OnceLock::new();
-
-fn effective_pool_capacity() -> usize {
-    match CONFIGURED_POOL_CAPACITY.load(Ordering::Acquire) {
-        0 => pool_capacity_from_env(),
-        configured => configured,
-    }
+/// Process-wide singleton holder synchronizing runtime limit updates with lazy initialization
+/// so a concurrent `configure_limits` call can never miss an in-flight `OnceLock` initializer.
+struct RuntimeSingletons {
+    sync: Mutex<()>,
+    configured_pool_capacity: AtomicUsize,
+    configured_prewarm_max_bytes: AtomicUsize,
+    pool: OnceLock<Arc<SharedWorkspacePool>>,
+    prewarmer: OnceLock<Arc<SessionPrewarmer>>,
 }
 
-fn effective_prewarm_max_bytes() -> usize {
-    match CONFIGURED_PREWARM_MAX_BYTES.load(Ordering::Acquire) {
-        0 => prewarm_max_bytes_from_env(),
-        configured => configured,
+impl RuntimeSingletons {
+    const fn new() -> Self {
+        Self {
+            sync: Mutex::new(()),
+            configured_pool_capacity: AtomicUsize::new(0),
+            configured_prewarm_max_bytes: AtomicUsize::new(0),
+            pool: OnceLock::new(),
+            prewarmer: OnceLock::new(),
+        }
     }
-}
 
-/// Apply the process-wide shared pool capacity and pre-warm byte ceiling.
-pub(crate) fn configure_limits(pool_capacity: usize, prewarm_max_bytes: usize) {
-    let pool_capacity = normalize_pool_capacity(pool_capacity);
-    let prewarm_max_bytes = normalize_prewarm_max_bytes(prewarm_max_bytes);
-    CONFIGURED_POOL_CAPACITY.store(pool_capacity, Ordering::Release);
-    CONFIGURED_PREWARM_MAX_BYTES.store(prewarm_max_bytes, Ordering::Release);
-    if let Some(pool) = POOL.get() {
-        pool.set_capacity(pool_capacity);
+    fn effective_pool_capacity(&self) -> usize {
+        match self.configured_pool_capacity.load(Ordering::Acquire) {
+            0 => pool_capacity_from_env(),
+            configured => configured,
+        }
     }
-    if let Some(prewarmer) = PREWARMER.get() {
-        prewarmer.set_max_bytes(prewarm_max_bytes);
+
+    fn effective_prewarm_max_bytes(&self) -> usize {
+        match self.configured_prewarm_max_bytes.load(Ordering::Acquire) {
+            0 => prewarm_max_bytes_from_env(),
+            configured => configured,
+        }
     }
-}
 
-pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
-    POOL.get_or_init(|| Arc::new(SharedWorkspacePool::with_capacity(effective_pool_capacity())))
-}
+    fn pool_locked_with(&self, before_publish: impl FnOnce()) -> &Arc<SharedWorkspacePool> {
+        if let Some(pool) = self.pool.get() {
+            return pool;
+        }
+        let capacity = self.effective_pool_capacity();
+        before_publish();
+        let pool = Arc::new(SharedWorkspacePool::with_capacity(capacity));
+        self.pool.get_or_init(|| pool)
+    }
 
-fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
-    PREWARMER.get_or_init(|| {
+    fn shared_pool_with(&self, before_publish: impl FnOnce()) -> &Arc<SharedWorkspacePool> {
+        if let Some(pool) = self.pool.get() {
+            return pool;
+        }
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pool_locked_with(before_publish)
+    }
+
+    fn shared_pool(&self) -> &Arc<SharedWorkspacePool> {
+        self.shared_pool_with(|| {})
+    }
+
+    fn session_prewarmer_with(&self, before_publish: impl FnOnce()) -> &Arc<SessionPrewarmer> {
+        if let Some(prewarmer) = self.prewarmer.get() {
+            return prewarmer;
+        }
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prewarmer) = self.prewarmer.get() {
+            return prewarmer;
+        }
+        let pool = Arc::clone(self.pool_locked_with(|| {}));
+        let max_bytes = self.effective_prewarm_max_bytes();
+        before_publish();
         let prewarmer = SessionPrewarmer::new(
             SESSION_PREWARM_DEBOUNCE,
             SESSION_PREWARM_MAX_CONCURRENT,
             SESSION_PREWARM_MAX_PENDING,
             SESSION_PREWARM_MAX_RECENT,
             Arc::new(is_prewarm_eligible_dir),
-            Arc::clone(shared_pool()),
+            pool,
             Arc::new(crate::disk::new_code_search),
         );
-        prewarmer.set_max_bytes(effective_prewarm_max_bytes());
-        Arc::new(prewarmer)
-    })
+        prewarmer.set_max_bytes(max_bytes);
+        self.prewarmer.get_or_init(|| Arc::new(prewarmer))
+    }
+
+    fn session_prewarmer(&self) -> &Arc<SessionPrewarmer> {
+        self.session_prewarmer_with(|| {})
+    }
+
+    fn configure_limits(&self, pool_capacity: usize, prewarm_max_bytes: usize) {
+        let pool_capacity = normalize_pool_capacity(pool_capacity);
+        let prewarm_max_bytes = normalize_prewarm_max_bytes(prewarm_max_bytes);
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        self.configured_pool_capacity
+            .store(pool_capacity, Ordering::Release);
+        self.configured_prewarm_max_bytes
+            .store(prewarm_max_bytes, Ordering::Release);
+        if let Some(pool) = self.pool.get() {
+            pool.set_capacity(pool_capacity);
+        }
+        if let Some(prewarmer) = self.prewarmer.get() {
+            prewarmer.set_max_bytes(prewarm_max_bytes);
+        }
+    }
+
+    fn shutdown_if_started(&self) {
+        if let Some(prewarmer) = self.prewarmer.get() {
+            prewarmer.shutdown();
+        }
+    }
+}
+
+static RUNTIME: RuntimeSingletons = RuntimeSingletons::new();
+
+/// Apply the process-wide shared pool capacity and pre-warm byte ceiling.
+pub(crate) fn configure_limits(pool_capacity: usize, prewarm_max_bytes: usize) {
+    RUNTIME.configure_limits(pool_capacity, prewarm_max_bytes);
+}
+
+pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
+    RUNTIME.shared_pool()
+}
+
+fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
+    RUNTIME.session_prewarmer()
 }
 
 pub(crate) fn shutdown_if_started() {
-    if let Some(prewarmer) = PREWARMER.get() {
-        prewarmer.shutdown();
-    }
+    RUNTIME.shutdown_if_started();
     reaper::shutdown_if_started();
 }
 

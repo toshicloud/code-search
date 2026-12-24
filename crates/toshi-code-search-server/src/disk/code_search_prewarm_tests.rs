@@ -770,6 +770,7 @@ mod pool_tests {
             Some("0"),
             Some("-1"),
             Some("abc"),
+            Some("99999999999999999999999999999"),
         ] {
             assert_eq!(
                 parse_pool_capacity_env(raw),
@@ -851,6 +852,7 @@ mod pool_tests {
             Some("0"),
             Some("-5"),
             Some("bad"),
+            Some("99999999999999999999999999999"),
         ] {
             assert_eq!(
                 parse_prewarm_max_bytes_env(raw),
@@ -907,6 +909,88 @@ mod pool_tests {
             prewarmer.runner.pool.lookup_ready(&dir.0).is_some(),
             "walk within 2 MiB cap must publish"
         );
+    }
+
+    #[test]
+    fn configure_limits_never_loses_updates_across_concurrent_singleton_init() {
+        // 1. Concurrent configure_limits while `pool` is paused between reading limits and publishing.
+        let runtime = Arc::new(RuntimeSingletons::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_cfg_tx, started_cfg_rx) = mpsc::channel();
+        let (done_cfg_tx, done_cfg_rx) = mpsc::channel();
+
+        let init_rt = Arc::clone(&runtime);
+        let init_handle = std::thread::spawn(move || {
+            let _ = init_rt.shared_pool_with(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let cfg_rt = Arc::clone(&runtime);
+        let cfg_handle = std::thread::spawn(move || {
+            started_cfg_tx.send(()).unwrap();
+            cfg_rt.configure_limits(7, 16 * 1024 * 1024);
+            done_cfg_tx.send(()).unwrap();
+        });
+        started_cfg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            done_cfg_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "configure_limits must synchronize with an in-flight pool initializer"
+        );
+
+        release_tx.send(()).unwrap();
+        init_handle.join().unwrap();
+        cfg_handle.join().unwrap();
+
+        assert_eq!(runtime.shared_pool().capacity(), 7);
+        assert_eq!(runtime.session_prewarmer().max_bytes(), 16 * 1024 * 1024);
+
+        // 2. Concurrent configure_limits while `prewarmer` is paused before publishing.
+        let runtime2 = Arc::new(RuntimeSingletons::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_cfg_tx, started_cfg_rx) = mpsc::channel();
+        let (done_cfg_tx, done_cfg_rx) = mpsc::channel();
+
+        let init_rt2 = Arc::clone(&runtime2);
+        let init_handle2 = std::thread::spawn(move || {
+            let _ = init_rt2.session_prewarmer_with(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let cfg_rt2 = Arc::clone(&runtime2);
+        let cfg_handle2 = std::thread::spawn(move || {
+            started_cfg_tx.send(()).unwrap();
+            cfg_rt2.configure_limits(9, 24 * 1024 * 1024);
+            done_cfg_tx.send(()).unwrap();
+        });
+        started_cfg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            done_cfg_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "configure_limits must synchronize with an in-flight prewarmer initializer"
+        );
+
+        release_tx.send(()).unwrap();
+        init_handle2.join().unwrap();
+        cfg_handle2.join().unwrap();
+
+        assert_eq!(runtime2.shared_pool().capacity(), 9);
+        assert_eq!(runtime2.session_prewarmer().max_bytes(), 24 * 1024 * 1024);
+
+        // 3. Configure before init and reconfigure after init both take effect.
+        let runtime3 = RuntimeSingletons::new();
+        runtime3.configure_limits(5, 32 * 1024 * 1024);
+        assert_eq!(runtime3.shared_pool().capacity(), 5);
+        assert_eq!(runtime3.session_prewarmer().max_bytes(), 32 * 1024 * 1024);
+        runtime3.configure_limits(3, 8 * 1024 * 1024);
+        assert_eq!(runtime3.shared_pool().capacity(), 3);
+        assert_eq!(runtime3.session_prewarmer().max_bytes(), 8 * 1024 * 1024);
     }
 
     fn prewarmer(factory: FactoryFn) -> SessionPrewarmer {
