@@ -8,7 +8,12 @@
 | [toshi-code-search-server](crates/toshi-code-search-server) | Disk caches, prewarming and the `toshi-code-search` stdio service. |
 | [toshi-code-search-client](crates/toshi-code-search-client) | Lazy, supervised stdio JSON-RPC client using only `serde` and `serde_json`. |
 
-Run the server with `cargo run --bin toshi-code-search -- serve` or test all five crates with
+Run the server with
+`cargo run --bin toshi-code-search -- serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]`
+(defaults: `300` s server idle timeout, `180` s client default `--idle-secs`, `2` pooled
+workspaces bounded to `1..=16`, `64 MiB` prewarm byte cap bounded to `1 MiB..=512 MiB`;
+overridable via `TOSHI_CODE_SEARCH_POOL_CAPACITY` and `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES`,
+with CLI flags taking precedence) or test all five crates with
 `cargo test --workspace --all-features`.
 
 Dual-licensed under Apache-2.0 or MIT.

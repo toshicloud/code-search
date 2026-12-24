@@ -291,7 +291,50 @@ fn new_server_cache() -> CodeSearchCache {
         .with_prewarm_coordinator(disk::shared_prewarm_coordinator())
 }
 
+/// Default idle timeout in seconds for `toshi-code-search serve`.
+pub const DEFAULT_IDLE_SECS: u64 = 300;
+
+/// Runtime configuration for [`serve_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeConfig {
+    /// Exit cleanly after this many idle seconds (`0` disables idle exit).
+    pub idle_secs: u64,
+    /// Maximum workspace indexes retained in the shared pool (`1..=16`; `0` uses the default `2`).
+    pub pool_capacity: usize,
+    /// Maximum bytes of text indexed by a background pre-warm walk
+    /// (`1 MiB..=512 MiB`; `0` uses the default `64 MiB`).
+    pub prewarm_max_bytes: usize,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            idle_secs: DEFAULT_IDLE_SECS,
+            pool_capacity: disk::code_search_prewarm::DEFAULT_SHARED_POOL_CAPACITY,
+            prewarm_max_bytes: disk::code_search_prewarm::DEFAULT_PREWARM_MAX_BYTES,
+        }
+    }
+}
+
+impl ServeConfig {
+    /// Construct a [`ServeConfig`] using `idle_secs` and resolving memory caps from
+    /// `TOSHI_CODE_SEARCH_POOL_CAPACITY` and `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES`.
+    pub fn from_env(idle_secs: u64) -> Self {
+        Self {
+            idle_secs,
+            pool_capacity: disk::code_search_prewarm::pool_capacity_from_env(),
+            prewarm_max_bytes: disk::code_search_prewarm::prewarm_max_bytes_from_env(),
+        }
+    }
+}
+
 pub fn serve(idle_secs: u64) -> i32 {
+    serve_with_config(ServeConfig::from_env(idle_secs))
+}
+
+pub fn serve_with_config(config: ServeConfig) -> i32 {
+    disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
+    let idle_secs = config.idle_secs;
     let server = Arc::new(Server {
         queue: Mutex::default(),
         ready: Condvar::new(),

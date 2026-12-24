@@ -70,6 +70,23 @@ pub(crate) struct Connection {
     config: Arc<ClientConfig>,
 }
 
+pub(crate) fn spawn_args(config: &ClientConfig) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_owned(),
+        "--idle-secs".to_owned(),
+        config.idle_secs.to_string(),
+    ];
+    if let Some(pool_capacity) = config.pool_capacity {
+        args.push("--pool-capacity".to_owned());
+        args.push(pool_capacity.to_string());
+    }
+    if let Some(prewarm_max_bytes) = config.prewarm_max_bytes {
+        args.push("--prewarm-max-bytes".to_owned());
+        args.push(prewarm_max_bytes.to_string());
+    }
+    args
+}
+
 impl Connection {
     pub(crate) fn spawn(
         bin: PathBuf,
@@ -77,7 +94,7 @@ impl Connection {
         config: &Arc<ClientConfig>,
     ) -> io::Result<Self> {
         let child = Command::new(bin)
-            .args(["serve", "--idle-secs", &config.idle_secs.to_string()])
+            .args(spawn_args(config))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

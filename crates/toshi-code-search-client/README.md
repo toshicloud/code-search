@@ -32,7 +32,9 @@ client.shutdown();
 ## Features
 
 - Bounded streaming serialization and capped newline-delimited reading (16 MiB frame limit, excluding delimiter).
-- Lazy child process spawning (`serve --idle-secs <N>`) on first `search`, `outline`, or `prewarm`.
+- Lazy child process spawning (`serve --idle-secs <N>`, default `180` seconds, with optional
+  `--pool-capacity <N>` and `--prewarm-max-bytes <BYTES>` forwarding) on first `search`,
+  `outline`, or `prewarm`.
 - `ping` handshake validating `protocol == 1` (or absent for older servers) with bounded 4 KiB stderr tail diagnostics.
 - Rolling restart cap (initial launch plus at most 3 restarts per 10 seconds) and single transparent retry on disconnect.
 - Strict FIFO blocking `invalidate`, non-blocking `prewarm`, and cooperative cancellation polling with `cancel` notifications.

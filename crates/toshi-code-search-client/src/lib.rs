@@ -63,6 +63,9 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+/// Default idle timeout in seconds forwarded via `serve --idle-secs <N>`.
+pub const DEFAULT_IDLE_SECS: u64 = 180;
+
 /// Configuration controlling how [`CodeSearchClient`] spawns and talks to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
@@ -72,6 +75,14 @@ pub struct ClientConfig {
     pub missing_binary_hint: String,
     /// Idle timeout in seconds passed via `serve --idle-secs <N>`.
     pub idle_secs: u64,
+    /// Optional workspace index pool capacity forwarded via `serve --pool-capacity <N>`.
+    ///
+    /// When `None`, the flag is omitted so the server applies its environment variable or default.
+    pub pool_capacity: Option<usize>,
+    /// Optional pre-warm index byte ceiling forwarded via `serve --prewarm-max-bytes <BYTES>`.
+    ///
+    /// When `None`, the flag is omitted so the server applies its environment variable or default.
+    pub prewarm_max_bytes: Option<usize>,
     /// Maximum duration to wait for a `search` response.
     pub search_timeout: Duration,
     /// Maximum duration to wait for an `outline` response.
@@ -80,12 +91,30 @@ pub struct ClientConfig {
     pub ping_timeout: Duration,
 }
 
+impl ClientConfig {
+    /// Forward `--pool-capacity <N>` when spawning the server.
+    #[must_use]
+    pub fn with_pool_capacity(mut self, capacity: usize) -> Self {
+        self.pool_capacity = Some(capacity);
+        self
+    }
+
+    /// Forward `--prewarm-max-bytes <BYTES>` when spawning the server.
+    #[must_use]
+    pub fn with_prewarm_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.prewarm_max_bytes = Some(max_bytes);
+        self
+    }
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             binary_label: "toshi-code-search".into(),
             missing_binary_hint: "toshi-code-search binary not found".into(),
-            idle_secs: 300,
+            idle_secs: DEFAULT_IDLE_SECS,
+            pool_capacity: None,
+            prewarm_max_bytes: None,
             search_timeout: Duration::from_secs(60),
             outline_timeout: Duration::from_secs(5),
             ping_timeout: Duration::from_secs(3),

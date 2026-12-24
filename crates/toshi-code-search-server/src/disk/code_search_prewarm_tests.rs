@@ -723,19 +723,190 @@ mod pool_tests {
     }
 
     #[test]
-    fn fifth_root_evicts_the_lru_not_the_first() {
+    fn third_root_evicts_the_lru_not_the_first() {
+        assert_eq!(DEFAULT_SHARED_POOL_CAPACITY, 2);
+        assert_eq!(pool::SHARED_POOL_CAPACITY, 2);
         let pool = SharedWorkspacePool::default();
-        let dirs: Vec<_> = (0..5).map(|_| TempDir::new("lru")).collect();
+        assert_eq!(pool.capacity(), 2);
+
+        // LRU eviction: touch root 0 before inserting root 2 so root 1 is evicted.
+        let dirs: Vec<_> = (0..3).map(|_| TempDir::new("lru")).collect();
         for (i, dir) in dirs.iter().enumerate() {
-            if i == 4 {
+            if i == 2 {
                 assert!(pool.lookup(&dirs[0].0).is_some());
             }
             let root = dir.0.to_str().unwrap();
             pool.startup(&dir.0, root, WorkspaceCodeSearch::new(root).unwrap());
         }
-        for (i, dir) in dirs.iter().enumerate() {
-            assert_eq!(pool.lookup(&dir.0).is_some(), i != 1);
+        assert!(pool.lookup(&dirs[0].0).is_some());
+        assert!(pool.lookup(&dirs[1].0).is_none());
+        assert!(pool.lookup(&dirs[2].0).is_some());
+
+        // Without touching, the 3rd distinct workspace evicts the oldest entry.
+        let fifo_pool = SharedWorkspacePool::default();
+        let fifo_dirs: Vec<_> = (0..3).map(|_| TempDir::new("fifo")).collect();
+        for dir in &fifo_dirs {
+            let root = dir.0.to_str().unwrap();
+            fifo_pool.startup(&dir.0, root, WorkspaceCodeSearch::new(root).unwrap());
         }
+        assert!(fifo_pool.lookup(&fifo_dirs[0].0).is_none());
+        assert!(fifo_pool.lookup(&fifo_dirs[1].0).is_some());
+        assert!(fifo_pool.lookup(&fifo_dirs[2].0).is_some());
+    }
+
+    #[test]
+    fn pool_capacity_bounds_env_parsing_and_custom_capacity() {
+        assert_eq!(normalize_pool_capacity(0), DEFAULT_SHARED_POOL_CAPACITY);
+        assert_eq!(normalize_pool_capacity(1), MIN_SHARED_POOL_CAPACITY);
+        assert_eq!(normalize_pool_capacity(2), 2);
+        assert_eq!(normalize_pool_capacity(16), MAX_SHARED_POOL_CAPACITY);
+        assert_eq!(normalize_pool_capacity(17), MAX_SHARED_POOL_CAPACITY);
+        assert_eq!(normalize_pool_capacity(999), MAX_SHARED_POOL_CAPACITY);
+
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-1"),
+            Some("abc"),
+        ] {
+            assert_eq!(
+                parse_pool_capacity_env(raw),
+                DEFAULT_SHARED_POOL_CAPACITY,
+                "raw={raw:?}"
+            );
+        }
+        assert_eq!(parse_pool_capacity_env(Some("1")), 1);
+        assert_eq!(parse_pool_capacity_env(Some(" 4 ")), 4);
+        assert_eq!(parse_pool_capacity_env(Some("16")), 16);
+        assert_eq!(parse_pool_capacity_env(Some("64")), 16);
+
+        // Custom capacity 4 retains 4 workspaces and evicts LRU on the 5th.
+        let pool4 = SharedWorkspacePool::with_capacity(4);
+        assert_eq!(pool4.capacity(), 4);
+        let dirs: Vec<_> = (0..5).map(|_| TempDir::new("cap4")).collect();
+        for (i, dir) in dirs.iter().enumerate() {
+            if i == 4 {
+                assert!(pool4.lookup(&dirs[0].0).is_some());
+            }
+            let root = dir.0.to_str().unwrap();
+            pool4.startup(&dir.0, root, WorkspaceCodeSearch::new(root).unwrap());
+        }
+        for (i, dir) in dirs.iter().enumerate() {
+            assert_eq!(pool4.lookup(&dir.0).is_some(), i != 1);
+        }
+
+        // Shrinking capacity evicts the oldest entries immediately.
+        pool4.set_capacity(1);
+        assert_eq!(pool4.capacity(), 1);
+        assert!(pool4.lookup(&dirs[4].0).is_some());
+        assert!(pool4.lookup(&dirs[0].0).is_none());
+
+        // Zero and out-of-range capacities normalize cleanly.
+        assert_eq!(
+            SharedWorkspacePool::with_capacity(0).capacity(),
+            DEFAULT_SHARED_POOL_CAPACITY
+        );
+        assert_eq!(
+            SharedWorkspacePool::with_capacity(99).capacity(),
+            MAX_SHARED_POOL_CAPACITY
+        );
+    }
+
+    #[test]
+    fn prewarm_max_bytes_default_bounds_and_runtime_enforcement() {
+        assert_eq!(DEFAULT_PREWARM_MAX_BYTES, 64 * 1024 * 1024);
+        assert_eq!(PREWARM_MAX_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MIN_PREWARM_MAX_BYTES, 1024 * 1024);
+        assert_eq!(MAX_PREWARM_MAX_BYTES, 512 * 1024 * 1024);
+
+        assert_eq!(normalize_prewarm_max_bytes(0), DEFAULT_PREWARM_MAX_BYTES);
+        assert_eq!(normalize_prewarm_max_bytes(1), MIN_PREWARM_MAX_BYTES);
+        assert_eq!(
+            normalize_prewarm_max_bytes(MIN_PREWARM_MAX_BYTES - 1),
+            MIN_PREWARM_MAX_BYTES
+        );
+        assert_eq!(
+            normalize_prewarm_max_bytes(MIN_PREWARM_MAX_BYTES),
+            MIN_PREWARM_MAX_BYTES
+        );
+        assert_eq!(
+            normalize_prewarm_max_bytes(32 * 1024 * 1024),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            normalize_prewarm_max_bytes(MAX_PREWARM_MAX_BYTES),
+            MAX_PREWARM_MAX_BYTES
+        );
+        assert_eq!(
+            normalize_prewarm_max_bytes(MAX_PREWARM_MAX_BYTES + 1),
+            MAX_PREWARM_MAX_BYTES
+        );
+
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("-5"),
+            Some("bad"),
+        ] {
+            assert_eq!(
+                parse_prewarm_max_bytes_env(raw),
+                DEFAULT_PREWARM_MAX_BYTES,
+                "raw={raw:?}"
+            );
+        }
+        assert_eq!(
+            parse_prewarm_max_bytes_env(Some("512")),
+            MIN_PREWARM_MAX_BYTES
+        );
+        assert_eq!(
+            parse_prewarm_max_bytes_env(Some(" 16777216 ")),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_prewarm_max_bytes_env(Some("1073741824")),
+            MAX_PREWARM_MAX_BYTES
+        );
+
+        // Runtime enforcement: a ~1.25 MiB workspace is capped at 1 MiB and published at 2 MiB.
+        let dir = TempDir::new("prewarm-bytes");
+        let padding = "// ".to_owned() + &"a".repeat(32 * 1024) + "\n";
+        for i in 0..40 {
+            std::fs::write(
+                dir.0.join(format!("f{i:02}.rs")),
+                format!("pub fn f_{i:02}() {{}}\n{padding}"),
+            )
+            .unwrap();
+        }
+        let prewarmer = prewarmer(Arc::new(WorkspaceCodeSearch::new));
+        assert_eq!(prewarmer.max_bytes(), DEFAULT_PREWARM_MAX_BYTES);
+
+        prewarmer.set_max_bytes(MIN_PREWARM_MAX_BYTES);
+        assert_eq!(prewarmer.max_bytes(), MIN_PREWARM_MAX_BYTES);
+        assert_eq!(
+            prewarmer.enqueue(dir.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        prewarmer.wait_idle();
+        assert!(
+            prewarmer.runner.pool.lookup(&dir.0).is_none(),
+            "walk exceeding 1 MiB cap must not publish"
+        );
+
+        prewarmer.set_max_bytes(2 * 1024 * 1024);
+        assert_eq!(prewarmer.max_bytes(), 2 * 1024 * 1024);
+        assert_eq!(
+            prewarmer.enqueue(dir.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        prewarmer.wait_idle();
+        assert!(
+            prewarmer.runner.pool.lookup_ready(&dir.0).is_some(),
+            "walk within 2 MiB cap must publish"
+        );
     }
 
     fn prewarmer(factory: FactoryFn) -> SessionPrewarmer {
