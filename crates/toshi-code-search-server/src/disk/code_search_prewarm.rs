@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,12 +22,51 @@ mod reaper;
 pub(crate) use guard::*;
 use pool::SharedWorkspacePool;
 pub(crate) use pool::shared_prewarm_coordinator;
+pub use pool::{
+    DEFAULT_SHARED_POOL_CAPACITY, MAX_SHARED_POOL_CAPACITY, MIN_SHARED_POOL_CAPACITY,
+    POOL_CAPACITY_ENV, normalize_pool_capacity, parse_pool_capacity_env, pool_capacity_from_env,
+};
 pub(crate) use reaper::*;
 
 /// The most files a pre-warm walk indexes; past it the walk is dropped, not installed.
 pub(crate) const PREWARM_MAX_FILES: usize = 25_000;
-/// The most bytes of text a pre-warm walk indexes; past it the walk is dropped, not installed.
-pub(crate) const PREWARM_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum bytes of text a pre-warm walk indexes (`64 MiB`); past it the walk is dropped, not installed.
+pub const DEFAULT_PREWARM_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum configurable pre-warm index byte ceiling (`1 MiB`).
+pub const MIN_PREWARM_MAX_BYTES: usize = 1024 * 1024;
+/// Maximum configurable pre-warm index byte ceiling (`512 MiB`).
+pub const MAX_PREWARM_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_PREWARM_MAX_BYTES`].
+pub const PREWARM_MAX_BYTES_ENV: &str = "TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES";
+/// Default byte ceiling used by background pre-warm walks (`64 MiB`).
+#[cfg(test)]
+pub(crate) const PREWARM_MAX_BYTES: usize = DEFAULT_PREWARM_MAX_BYTES;
+
+/// Bound a pre-warm index byte ceiling to `[1 MiB, 512 MiB]`, falling back to
+/// [`DEFAULT_PREWARM_MAX_BYTES`] (`64 MiB`) when `max_bytes == 0`.
+pub fn normalize_prewarm_max_bytes(max_bytes: usize) -> usize {
+    if max_bytes == 0 {
+        DEFAULT_PREWARM_MAX_BYTES
+    } else {
+        max_bytes.clamp(MIN_PREWARM_MAX_BYTES, MAX_PREWARM_MAX_BYTES)
+    }
+}
+
+/// Parse a raw `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES` value into a bounded byte ceiling.
+///
+/// Missing, empty, invalid, or `0` values fall back to [`DEFAULT_PREWARM_MAX_BYTES`] (`64 MiB`);
+/// values below [`MIN_PREWARM_MAX_BYTES`] (`1 MiB`) clamp to `1 MiB` and values above
+/// [`MAX_PREWARM_MAX_BYTES`] (`512 MiB`) clamp to `512 MiB`.
+pub fn parse_prewarm_max_bytes_env(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .map_or(DEFAULT_PREWARM_MAX_BYTES, normalize_prewarm_max_bytes)
+}
+
+/// Resolve the pre-warm index byte ceiling from `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES`.
+pub fn prewarm_max_bytes_from_env() -> usize {
+    parse_prewarm_max_bytes_env(std::env::var(PREWARM_MAX_BYTES_ENV).ok().as_deref())
+}
 /// Minimum interval between repeated pre-warm walks of the same canonical root.
 pub(crate) const SESSION_PREWARM_DEBOUNCE: Duration = Duration::from_secs(60);
 /// Maximum number of concurrent pre-warm walks across startup and session roots combined.
@@ -109,6 +148,7 @@ impl SessionPrewarmer {
                 debounce,
                 max_recent: max_recent.max(1),
                 max_files: PREWARM_MAX_FILES,
+                max_bytes: AtomicUsize::new(DEFAULT_PREWARM_MAX_BYTES),
                 eligible,
                 pool,
                 factory,
@@ -117,6 +157,17 @@ impl SessionPrewarmer {
             max_concurrent: max_concurrent.max(1),
             max_pending: max_pending.max(1),
         }
+    }
+
+    pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
+        self.runner
+            .max_bytes
+            .store(normalize_prewarm_max_bytes(max_bytes), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.runner.max_bytes.load(Ordering::Acquire)
     }
 
     fn clear_recent(&self) {
@@ -234,6 +285,7 @@ struct WalkRunner {
     debounce: Duration,
     max_recent: usize,
     max_files: usize,
+    max_bytes: AtomicUsize,
     eligible: EligibleFn,
     pool: Arc<SharedWorkspacePool>,
     factory: FactoryFn,
@@ -491,7 +543,8 @@ impl WalkRunner {
         });
         let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir);
         let disk = disk.with_skip_cold_stat_digest(!reopen);
-        let mut built = built.with_index_limits(self.max_files, PREWARM_MAX_BYTES);
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
+        let mut built = built.with_index_limits(self.max_files, max_bytes);
         self.dirty.store(true, Ordering::Release);
         let result = built.index_workspace_with_cancel(&disk, None, &cancelled);
         drop(disk);
@@ -513,31 +566,131 @@ impl WalkRunner {
     }
 }
 
-pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
-    static POOL: OnceLock<Arc<SharedWorkspacePool>> = OnceLock::new();
-    POOL.get_or_init(Arc::default)
+/// Process-wide singleton holder synchronizing runtime limit updates with lazy initialization
+/// so a concurrent `configure_limits` call can never miss an in-flight `OnceLock` initializer.
+struct RuntimeSingletons {
+    sync: Mutex<()>,
+    configured_pool_capacity: AtomicUsize,
+    configured_prewarm_max_bytes: AtomicUsize,
+    pool: OnceLock<Arc<SharedWorkspacePool>>,
+    prewarmer: OnceLock<Arc<SessionPrewarmer>>,
 }
 
-static PREWARMER: OnceLock<Arc<SessionPrewarmer>> = OnceLock::new();
+impl RuntimeSingletons {
+    const fn new() -> Self {
+        Self {
+            sync: Mutex::new(()),
+            configured_pool_capacity: AtomicUsize::new(0),
+            configured_prewarm_max_bytes: AtomicUsize::new(0),
+            pool: OnceLock::new(),
+            prewarmer: OnceLock::new(),
+        }
+    }
 
-fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
-    PREWARMER.get_or_init(|| {
-        Arc::new(SessionPrewarmer::new(
+    fn effective_pool_capacity(&self) -> usize {
+        match self.configured_pool_capacity.load(Ordering::Acquire) {
+            0 => pool_capacity_from_env(),
+            configured => configured,
+        }
+    }
+
+    fn effective_prewarm_max_bytes(&self) -> usize {
+        match self.configured_prewarm_max_bytes.load(Ordering::Acquire) {
+            0 => prewarm_max_bytes_from_env(),
+            configured => configured,
+        }
+    }
+
+    fn pool_locked_with(&self, before_publish: impl FnOnce()) -> &Arc<SharedWorkspacePool> {
+        if let Some(pool) = self.pool.get() {
+            return pool;
+        }
+        let capacity = self.effective_pool_capacity();
+        before_publish();
+        let pool = Arc::new(SharedWorkspacePool::with_capacity(capacity));
+        self.pool.get_or_init(|| pool)
+    }
+
+    fn shared_pool_with(&self, before_publish: impl FnOnce()) -> &Arc<SharedWorkspacePool> {
+        if let Some(pool) = self.pool.get() {
+            return pool;
+        }
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pool_locked_with(before_publish)
+    }
+
+    fn shared_pool(&self) -> &Arc<SharedWorkspacePool> {
+        self.shared_pool_with(|| {})
+    }
+
+    fn session_prewarmer_with(&self, before_publish: impl FnOnce()) -> &Arc<SessionPrewarmer> {
+        if let Some(prewarmer) = self.prewarmer.get() {
+            return prewarmer;
+        }
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prewarmer) = self.prewarmer.get() {
+            return prewarmer;
+        }
+        let pool = Arc::clone(self.pool_locked_with(|| {}));
+        let max_bytes = self.effective_prewarm_max_bytes();
+        before_publish();
+        let prewarmer = SessionPrewarmer::new(
             SESSION_PREWARM_DEBOUNCE,
             SESSION_PREWARM_MAX_CONCURRENT,
             SESSION_PREWARM_MAX_PENDING,
             SESSION_PREWARM_MAX_RECENT,
             Arc::new(is_prewarm_eligible_dir),
-            Arc::clone(shared_pool()),
+            pool,
             Arc::new(crate::disk::new_code_search),
-        ))
-    })
+        );
+        prewarmer.set_max_bytes(max_bytes);
+        self.prewarmer.get_or_init(|| Arc::new(prewarmer))
+    }
+
+    fn session_prewarmer(&self) -> &Arc<SessionPrewarmer> {
+        self.session_prewarmer_with(|| {})
+    }
+
+    fn configure_limits(&self, pool_capacity: usize, prewarm_max_bytes: usize) {
+        let pool_capacity = normalize_pool_capacity(pool_capacity);
+        let prewarm_max_bytes = normalize_prewarm_max_bytes(prewarm_max_bytes);
+        let _guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        self.configured_pool_capacity
+            .store(pool_capacity, Ordering::Release);
+        self.configured_prewarm_max_bytes
+            .store(prewarm_max_bytes, Ordering::Release);
+        if let Some(pool) = self.pool.get() {
+            pool.set_capacity(pool_capacity);
+        }
+        if let Some(prewarmer) = self.prewarmer.get() {
+            prewarmer.set_max_bytes(prewarm_max_bytes);
+        }
+    }
+
+    fn shutdown_if_started(&self) {
+        if let Some(prewarmer) = self.prewarmer.get() {
+            prewarmer.shutdown();
+        }
+    }
+}
+
+static RUNTIME: RuntimeSingletons = RuntimeSingletons::new();
+
+/// Apply the process-wide shared pool capacity and pre-warm byte ceiling.
+pub(crate) fn configure_limits(pool_capacity: usize, prewarm_max_bytes: usize) {
+    RUNTIME.configure_limits(pool_capacity, prewarm_max_bytes);
+}
+
+pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
+    RUNTIME.shared_pool()
+}
+
+fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
+    RUNTIME.session_prewarmer()
 }
 
 pub(crate) fn shutdown_if_started() {
-    if let Some(prewarmer) = PREWARMER.get() {
-        prewarmer.shutdown();
-    }
+    RUNTIME.shutdown_if_started();
     reaper::shutdown_if_started();
 }
 

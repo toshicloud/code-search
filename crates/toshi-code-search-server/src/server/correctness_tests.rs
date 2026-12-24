@@ -138,6 +138,7 @@ fn scoped_and_sandboxed_working_diffs_use_git_history() {
 
 #[test]
 fn search_result_reports_truncated_flag_accurately() {
+    let _pool_lock = disk::shared_pool_test_lock();
     let repo = TempRepo::new("trunc");
     let mut body = String::from("pub fn server_trunc_target() -> usize {\n");
     for i in 0..30 {
@@ -173,6 +174,7 @@ fn search_result_reports_truncated_flag_accurately() {
 
 #[test]
 fn warm_index_detects_external_create_edit_and_delete_without_invalidate() {
+    let _pool_lock = disk::shared_pool_test_lock();
     let repo = TempRepo::new("fresh");
     repo.write("existing.rs", "pub fn alpha_one() -> i32 { 1 }\n");
 
@@ -260,6 +262,7 @@ fn warm_index_detects_external_create_edit_and_delete_without_invalidate() {
 
 #[test]
 fn invalidate_empty_paths_resets_and_waits_for_concurrent_read_lock() {
+    let _pool_lock = disk::shared_pool_test_lock();
     let repo = TempRepo::new("inv");
     repo.write("a.rs", "pub fn initial_sym() {}\n");
 

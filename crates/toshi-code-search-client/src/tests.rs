@@ -147,6 +147,89 @@ fn missing_binary_is_actionable_but_cancellation_needs_no_process() {
 }
 
 #[test]
+fn client_config_preserves_exhaustive_six_field_literal_compatibility() {
+    let exhaustive = ClientConfig {
+        binary_label: "toshi-code-search".into(),
+        missing_binary_hint: "toshi-code-search binary not found".into(),
+        idle_secs: 180,
+        search_timeout: Duration::from_secs(60),
+        outline_timeout: Duration::from_secs(5),
+        ping_timeout: Duration::from_secs(3),
+    };
+    assert_eq!(exhaustive, ClientConfig::default());
+    let _client = CodeSearchClient::with_config(exhaustive, || None);
+}
+
+#[test]
+fn client_config_defaults_and_spawn_limits_forwarding() {
+    let defaults = ClientConfig::default();
+    assert_eq!(defaults.idle_secs, 180);
+    assert_eq!(defaults.idle_secs, DEFAULT_IDLE_SECS);
+    let default_limits = SpawnLimits::default();
+    assert_eq!(default_limits.pool_capacity, None);
+    assert_eq!(default_limits.prewarm_max_bytes, None);
+    assert_eq!(
+        connection::spawn_args_with_limits(&defaults, default_limits),
+        ["serve", "--idle-secs", "180"]
+    );
+
+    let with_pool = SpawnLimits::default().with_pool_capacity(4);
+    assert_eq!(
+        connection::spawn_args_with_limits(&defaults, with_pool),
+        ["serve", "--idle-secs", "180", "--pool-capacity", "4"]
+    );
+
+    let with_prewarm = SpawnLimits::default().with_prewarm_max_bytes(32 * 1024 * 1024);
+    assert_eq!(
+        connection::spawn_args_with_limits(&defaults, with_prewarm),
+        [
+            "serve",
+            "--idle-secs",
+            "180",
+            "--prewarm-max-bytes",
+            "33554432",
+        ]
+    );
+
+    let custom_cfg = ClientConfig {
+        idle_secs: 90,
+        ..ClientConfig::default()
+    };
+    let with_both = SpawnLimits::default()
+        .with_pool_capacity(3)
+        .with_prewarm_max_bytes(16 * 1024 * 1024);
+    assert_eq!(
+        connection::spawn_args_with_limits(&custom_cfg, with_both),
+        [
+            "serve",
+            "--idle-secs",
+            "90",
+            "--pool-capacity",
+            "3",
+            "--prewarm-max-bytes",
+            "16777216",
+        ]
+    );
+
+    let explicit_zero = SpawnLimits {
+        pool_capacity: Some(0),
+        prewarm_max_bytes: Some(0),
+    };
+    assert_eq!(
+        connection::spawn_args_with_limits(&defaults, explicit_zero),
+        [
+            "serve",
+            "--idle-secs",
+            "180",
+            "--pool-capacity",
+            "0",
+            "--prewarm-max-bytes",
+            "0",
+        ]
+    );
+}
+
+#[test]
 fn rapid_restarts_are_refused_until_the_window_expires() {
     let mut starts = Starts::default();
     let now = Instant::now();
@@ -214,6 +297,7 @@ mod unix {
             dummy_tx.clone(),
             Arc::new(|| None),
             &config,
+            SpawnLimits::default(),
             &mut current,
         );
         assert!(current.is_some(), "stale exit must not drop active child");
@@ -221,7 +305,14 @@ mod unix {
         let (disp, actions) = mpsc::sync_channel(4);
         disp.send(Action::Closed(active_pending)).unwrap();
         drop(disp);
-        supervise_on(actions, dummy_tx, Arc::new(|| None), &config, &mut current);
+        supervise_on(
+            actions,
+            dummy_tx,
+            Arc::new(|| None),
+            &config,
+            SpawnLimits::default(),
+            &mut current,
+        );
         assert!(current.is_none(), "matching exit must drop active child");
     }
 
@@ -325,6 +416,41 @@ done
     }
 
     #[test]
+    fn spawn_forwards_optional_pool_capacity_and_prewarm_max_bytes() {
+        let folder = Folder::new();
+        let bin = folder.0.join("mock");
+        install(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+[ "$*" = "serve --idle-secs 120 --pool-capacity 3 --prewarm-max-bytes 33554432" ]
+while IFS=':,' read -r key id field method params; do
+    case "$method" in
+      '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.1.4","protocol":1}}\n' "$id" ;;
+      '"search"') printf '{"id":%s,"result":{"text":"configured","referenced_paths":[]},"error":null}\n' "$id" ;;
+      '"shutdown"')
+        printf '{"id":%s,"result":{"ok":true},"error":null}\n' "$id"
+        exit 0 ;;
+      *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let config = ClientConfig {
+            idle_secs: 120,
+            ..ClientConfig::default()
+        };
+        let limits = SpawnLimits::default()
+            .with_pool_capacity(3)
+            .with_prewarm_max_bytes(32 * 1024 * 1024);
+        let client =
+            CodeSearchClient::with_config_and_limits(config, limits, move || Some(bin.clone()));
+        let reply = client.search(&search_request("check"), &|| false).unwrap();
+        assert_eq!(reply.text, "configured");
+        client.shutdown();
+    }
+
+    #[test]
     fn live_search_retries_a_disconnect_then_cancels_and_shuts_down_the_warm_child() {
         let folder = Folder::new();
         let bin = folder.0.join("mock");
@@ -332,7 +458,7 @@ done
             &bin,
             r#"#!/bin/sh
 set -eu
-[ "$*" = "serve --idle-secs 300" ]
+[ "$*" = "serve --idle-secs 180" ]
 while IFS=':,' read -r key id field method params; do
     echo "$method" >> "$0.log"
     case "$method" in

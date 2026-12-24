@@ -113,6 +113,20 @@ pub fn shutdown_if_started() {
     code_search_prewarm::shutdown_if_started();
 }
 
+/// Apply the process-wide shared pool capacity and pre-warm byte ceiling.
+pub(crate) fn configure_limits(pool_capacity: usize, prewarm_max_bytes: usize) {
+    code_search_prewarm::configure_limits(pool_capacity, prewarm_max_bytes);
+}
+
+/// Serialize unit tests that inspect the process-wide shared workspace pool so concurrent
+/// test threads do not evict each other's temporary roots under the bounded default capacity.
+#[cfg(test)]
+pub(crate) fn shared_pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -148,6 +162,7 @@ mod tests {
 
     #[test]
     fn one_index_serves_each_real_root_however_it_is_named() {
+        let _pool_lock = shared_pool_test_lock();
         let (one, two) = (Folder::new(), Folder::new());
         let first = shared_code_search(&one.0, always_enabled).expect("an index of the first root");
         let again = shared_code_search(&one.0.join("."), always_enabled).expect("the same index");
@@ -159,6 +174,7 @@ mod tests {
 
     #[test]
     fn a_linked_root_is_indexed_under_its_real_place_so_deny_rules_on_it_match() {
+        let _pool_lock = shared_pool_test_lock();
         let folder = Folder::new();
         let real = folder.0.join("real");
         std::fs::create_dir_all(real.join("secrets")).expect("a real root");
