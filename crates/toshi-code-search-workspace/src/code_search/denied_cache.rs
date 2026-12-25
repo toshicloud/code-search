@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ReadPolicy;
 
-use super::engine::{PreparedDoc, prepare_doc_with_sha256};
+use super::engine::{PreparedDoc, is_denied_secret_path, prepare_doc_with_sha256};
 use super::{
     AstFileAnalysis, AstLang, EditedTarget, GITIGNORE, IndexStats, SearchHit, WorkspaceCodeSearch,
     analyze_file, edited_target,
@@ -96,6 +96,12 @@ impl PreparedEdit {
     /// The path the edit was prepared for, as given.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// How many parses preparing it took, from the cache or made.
+    #[cfg(test)]
+    pub(super) fn parses(&self) -> usize {
+        self.cache_hits + self.cache_misses
     }
 }
 
@@ -191,6 +197,15 @@ pub(super) fn prepare_walk_file_with_sha256(
     content: Arc<str>,
     precomputed_sha256: Option<[u8; 32]>,
 ) -> PreparedWalkFile {
+    // Never hashed, parsed or cached: the index would refuse it anyway.
+    if is_denied_secret_path(&rel) {
+        return PreparedWalkFile {
+            rel,
+            doc: None,
+            cache_hit: false,
+            cache_miss: false,
+        };
+    }
     let hash = indexable_hash(&content, max_file_bytes, precomputed_sha256);
     let stored = hash
         .as_deref()
@@ -477,6 +492,8 @@ impl WorkspaceCodeSearch {
             self.shard_store = built.shard_store;
         }
         self.last_manifest = built.last_manifest;
+        self.last_walk_capped = built.last_walk_capped;
+        self.partition = built.partition;
         self.cache_hits += built.cache_hits;
         self.cache_misses += built.cache_misses;
         self.generation = self.generation.max(built.generation) + 1;

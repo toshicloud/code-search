@@ -39,6 +39,10 @@ client.shutdown();
   `0` to select the server's built-in default over environment variables).
 - `ping` handshake validating `protocol == 1` (or absent for older servers) with bounded 4 KiB stderr tail diagnostics.
 - Rolling restart cap (initial launch plus at most 3 restarts per 10 seconds) and single transparent retry on disconnect.
+- Replies that don't prove which files their text names (`SearchReply::verify_provenance`),
+  as those of servers without structured provenance, are refused with `ClientError::Internal`.
+- `prewarm_scoped` carries the read policy the walk runs under; the server walks nothing for a
+  `prewarm` without one.
 - Strict FIFO blocking `invalidate`, non-blocking `prewarm`, and cooperative cancellation polling with `cancel` notifications.
 - Graceful `shutdown` with a 1-second wait before kill/reap on `Drop`.
 

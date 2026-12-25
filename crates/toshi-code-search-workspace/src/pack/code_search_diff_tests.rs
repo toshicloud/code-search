@@ -526,10 +526,29 @@ fn a_confirmed_deletion_still_reports_removed_symbols_without_a_current_file() {
         "--- a/deleted.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def retired():\n-    pass\n",
     );
     let search = indexed(&fs, history);
-    let text = answer(&search, &fs, json!({"diff":"working"}), None);
+    let reply = run_code_search(
+        &search,
+        &CodeSearchCache::default(),
+        &parse(json!({"diff":"working"})).unwrap(),
+        &fs,
+        "s",
+        None,
+        Some("/w"),
+    )
+    .unwrap();
+    let text = &reply.text;
     assert!(
         text.contains("cleanly removed: retired") && !text.contains("file blast radius"),
         "{text}"
+    );
+    let line = reply
+        .blocks
+        .iter()
+        .find(|block| block.text.contains("cleanly removed: "))
+        .unwrap();
+    assert!(
+        line.provenance.paths().any(|path| path == "deleted.py"),
+        "the file it was removed from is named nowhere else: {reply:?}"
     );
 }
 

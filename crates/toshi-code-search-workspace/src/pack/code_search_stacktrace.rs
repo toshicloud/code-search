@@ -17,7 +17,8 @@ use crate::code_search::{GraphCaps, SymbolDef, WorkspaceCodeSearch};
 
 use super::body_fold::{self, FoldOptions};
 use super::trace::{self, Scope};
-use super::{LINE_BYTES, TOP_HIT_BODY_BYTES, bounded_to, clip, shown_path};
+use super::{LINE_BYTES, TOP_HIT_BODY_BYTES, bounded_to, clip};
+use crate::pack::provenance::{Answer, PathRole};
 
 /// Frames parsed before the parser stops reading: a longer trace is not a report.
 const MAX_PARSED_FRAMES: usize = 200;
@@ -335,16 +336,65 @@ impl Dropped {
     }
 }
 
+/// What the first block of a stack trace's answer says, kept apart from the frames it counts.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TraceHeader {
+    /// The frames that resolve, shown or not.
+    found: usize,
+    dropped: String,
+    message: Option<String>,
+}
+
+impl TraceHeader {
+    fn text(&self, shown: usize) -> String {
+        let mut text = format!("stacktrace: {shown} resolved frame(s)");
+        if !self.dropped.is_empty() {
+            text.push_str(&format!(", dropped: {}", self.dropped));
+        }
+        if self.found > shown {
+            text.push_str(&format!(", {} omitted", self.found - shown));
+        }
+        text.push('\n');
+        if let Some(message) = &self.message {
+            text.push_str(&format!("message: {}\n", clip(message, LINE_BYTES)));
+        }
+        text
+    }
+
+    /// Make the header of `answer` count the frames that are left once it is held to `max_bytes`; those that won't be
+    /// go now, with all after them. `after` is how many blocks follow the frames.
+    pub(super) fn recount(&self, answer: &mut Answer, after: usize, max_bytes: Option<usize>) {
+        let mut shown = answer.blocks.len().saturating_sub(1 + after);
+        loop {
+            let Some(header) = answer.blocks.first_mut() else {
+                return;
+            };
+            header.text = self.text(shown);
+            // The header's own length moves with its counts, so what fits is asked again of each.
+            let mut held = answer.clone();
+            held.enforce(max_bytes);
+            let left = held.blocks.len().saturating_sub(1).min(shown);
+            if left == shown {
+                return;
+            }
+            answer.blocks.truncate(1 + left);
+            answer.truncated = true;
+            shown = left;
+        }
+    }
+}
+
 /// The answer to `query` as a stack trace: a `stacktrace:` header with the frames resolved, dropped (by reason) and
 /// omitted past `limit` (at most [`MAX_RESOLVED_FRAMES`]), the trace's redacted message, then each frame that
-/// resolves to a file `scope` admits and reads back as indexed. `None` where no frame does.
+/// resolves to a file `scope` admits and reads back as indexed. `None` where no frame does. A caller that then cuts
+/// the answer has the header count again ([`TraceHeader::recount`]).
 pub(super) fn format_stacktrace(
     search: &WorkspaceCodeSearch,
     query: &str,
     limit: usize,
     under: &str,
     scope: &Scope<'_>,
-) -> Option<String> {
+) -> Option<(Answer, TraceHeader)> {
     let parsed = parse_trace(query);
     if parsed.frames.is_empty() {
         return None;
@@ -378,31 +428,31 @@ pub(super) fn format_stacktrace(
         return None;
     }
     let cap = limit.clamp(1, MAX_RESOLVED_FRAMES);
-    let omitted = kept.len().saturating_sub(cap);
+    let found = kept.len();
     kept.truncate(cap);
-
-    let mut text = format!("stacktrace: {} resolved frame(s)", kept.len());
-    let summary = dropped.summary();
-    if !summary.is_empty() {
-        text.push_str(&format!(", dropped: {summary}"));
-    }
-    if omitted > 0 {
-        text.push_str(&format!(", {omitted} omitted"));
-    }
-    text.push('\n');
-    if let Some(message) = parsed
-        .message
-        .as_deref()
-        .map(redact)
-        .filter(|message| !message.is_empty())
-    {
-        text.push_str(&format!("message: {}\n", clip(&message, LINE_BYTES)));
-    }
+    // Rendered first, so the header counts the frames the path budget leaves.
+    let mut frames = Answer::default();
     for (idx, (rel, line)) in kept.iter().enumerate() {
-        text.push('\n');
-        text.push_str(&format_frame(search, idx + 1, rel, *line, under, scope));
+        let (text, provenance) = scope.capture(|| {
+            let frame = format_frame(search, idx + 1, rel, *line, under, scope);
+            format!("\n{frame}")
+        });
+        if !frames.try_append(Answer::of(text, provenance)) {
+            break;
+        }
     }
-    Some(text)
+    let header = TraceHeader {
+        found,
+        dropped: dropped.summary(),
+        message: parsed
+            .message
+            .as_deref()
+            .map(redact)
+            .filter(|message| !message.is_empty()),
+    };
+    let mut answer = Answer::plain(header.text(frames.blocks.len()));
+    answer.append(frames);
+    Some((answer, header))
 }
 
 /// One resolved frame: `#n path:line [kind name]`, the crash line's context, and the enclosing symbol's footer.
@@ -414,7 +464,7 @@ fn format_frame(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
-    let shown = shown_path(under, rel);
+    let shown = scope.shown(PathRole::Primary, under, rel);
     let symbol = enclosing_symbol(search, rel, line);
     let mut text = match &symbol {
         Some(symbol) => format!(

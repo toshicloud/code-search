@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use super::super::format::bounded_numbered_to;
 use super::super::{
     CodeSearchArgs, LINE_BYTES, SEARCH_CANDIDATES, SearchMode, TOP_HIT_BODY_BYTES, body_fold, clip,
-    diff, glob::kept_hits, shown_path, skeleton,
+    diff, glob::kept_hits, skeleton,
 };
 use super::impact::{def_hit, looks_like_unified_diff, symbol_tokens};
 use super::{DEFS_PER_TOKEN, MAX_TRACE_DEFS, Scope, TraceMeta, ecosystem_of};
@@ -14,6 +14,7 @@ use crate::code_search::{
     ConfidenceTier, DirGroupCount, GraphCaps, GraphEdge, SearchHit, SymbolDef, SymbolGraph,
     SymbolKind, SymbolLocation, WorkspaceCodeSearch, classify_search,
 };
+use crate::pack::provenance::{PathRole, Provenance};
 
 /// The hits `args` asks for: in `mode: "search"` the best ranked, at least [`SEARCH_CANDIDATES`] of them so the
 /// answer can be shaped and the ones past `limit` rolled up. In `mode: "trace"` at most `limit` (and
@@ -465,6 +466,23 @@ pub(crate) fn footer_for(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    footer_lines(search, kind, graph, under, scope)
+        .into_iter()
+        .map(|(line, provenance)| {
+            scope.absorb(provenance);
+            line
+        })
+        .collect()
+}
+
+/// [`footer_for`]'s lines, each with the files it names, for a caller that may drop some.
+pub(crate) fn footer_lines(
+    search: &WorkspaceCodeSearch,
+    kind: SymbolKind,
+    graph: &SymbolGraph,
+    under: &str,
+    scope: &Scope<'_>,
+) -> Vec<(String, Provenance)> {
     let incoming = match kind {
         SymbolKind::Const => "accesses",
         SymbolKind::Struct
@@ -475,7 +493,10 @@ pub(crate) fn footer_for(
         | SymbolKind::Interface => "usages",
         _ => "callers",
     };
-    let site = |edge: &GraphEdge| format!("{}:{}", shown_path(under, &edge.path), edge.line);
+    let site = |edge: &GraphEdge| {
+        let shown = scope.shown(PathRole::Via, under, &edge.path);
+        format!("{shown}:{}", edge.line)
+    };
     let caller = |edge: &GraphEdge| {
         let base = match display_edge_name(search, edge) {
             Some(name) => format!("{} {name}", site(edge)),
@@ -490,7 +511,7 @@ pub(crate) fn footer_for(
         Some(name) => format!("{name} ({})", site(edge)),
         None => site(edge),
     };
-    let mut text = String::new();
+    let mut lines = Vec::new();
     for (label, edges) in [(incoming, &graph.callers), ("tests", &graph.tests)] {
         // The graph already holds each edge to `scope`; held again here, so no edge it missed is ever named.
         // Re-sort stably so LSP `Direct` edges appended after `graph_of` still sort ahead of lower tiers.
@@ -504,24 +525,28 @@ pub(crate) fn footer_for(
                 Reverse(edge.confidence),
             )
         });
-        let shown: Vec<String> = ordered
-            .into_iter()
-            .map(|edge| clip(&caller(edge), LINE_BYTES).into_owned())
-            .collect();
+        let (shown, provenance) = scope.capture(|| {
+            ordered
+                .into_iter()
+                .map(|edge| clip(&caller(edge), LINE_BYTES).into_owned())
+                .collect::<Vec<String>>()
+        });
         if !shown.is_empty() {
-            text.push_str(&format!("{label}: {}\n", shown.join(", ")));
+            lines.push((format!("{label}: {}\n", shown.join(", ")), provenance));
         }
     }
-    let callees: Vec<String> = graph
-        .callees
-        .iter()
-        .filter(|edge| scope.allows(search, &edge.path))
-        .map(|edge| clip(&callee(edge), LINE_BYTES).into_owned())
-        .collect();
+    let (callees, provenance) = scope.capture(|| {
+        graph
+            .callees
+            .iter()
+            .filter(|edge| scope.allows(search, &edge.path))
+            .map(|edge| clip(&callee(edge), LINE_BYTES).into_owned())
+            .collect::<Vec<String>>()
+    });
     if !callees.is_empty() {
-        text.push_str(&format!("callees: {}\n", callees.join(", ")));
+        lines.push((format!("callees: {}\n", callees.join(", ")), provenance));
     }
-    text
+    lines
 }
 
 #[cfg(test)]

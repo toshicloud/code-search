@@ -3,6 +3,7 @@ pub mod code_search_spec;
 pub mod fs;
 pub mod outcome;
 pub mod path;
+pub mod provenance;
 pub mod sandbox_fs;
 pub mod search;
 

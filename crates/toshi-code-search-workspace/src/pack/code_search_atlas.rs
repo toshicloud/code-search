@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use super::contracts::{ContractRole, extract_contracts};
-use super::{
-    CodeSearchArgs, Scope, WorkspaceCodeSearch, clip, cut_to_lines, sanitize_owned, shown_path,
-};
+use super::{CodeSearchArgs, Scope, WorkspaceCodeSearch, clip, shown_path as path_shown};
+use crate::pack::provenance::{Answer, PathRole, Provenance};
 
 pub(super) const ATLAS_MAX_BYTES: usize = 4_800;
 
@@ -78,25 +77,35 @@ fn languages(paths: &[&str], limit: usize) -> String {
         .join(", ")
 }
 
-fn overview(out: &mut String, paths: &[&str], under: &str, prefix: &str) {
+fn tooling_section(paths: &[&str], under: &str, scope: &Scope<'_>) -> String {
     let mut manifests = BTreeMap::new();
-    let mut dirs: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for &path in paths {
         if let Some(tool) = tooling(path) {
             manifests.entry(tool).or_insert(path);
         }
+    }
+    let mut out = String::new();
+    if !manifests.is_empty() {
+        out.push_str("Tooling / Manifests:\n");
+        for (tool, path) in manifests {
+            let shown = scope.shown(PathRole::Primary, under, path);
+            let _ = writeln!(out, "  {tool}: {}", clip(&shown, 78));
+        }
+    }
+    out
+}
+
+/// Folders and counts alone: no file is named.
+fn directory_section(paths: &[&str], prefix: &str) -> String {
+    let mut out = String::new();
+    let mut dirs: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for &path in paths {
         let relative = path
             .strip_prefix(prefix)
             .unwrap_or(path)
             .trim_start_matches('/');
         let dir = relative.split_once('/').map_or(".", |(dir, _)| dir);
         dirs.entry(dir).or_default().push(path);
-    }
-    if !manifests.is_empty() {
-        out.push_str("Tooling / Manifests:\n");
-        for (tool, path) in manifests {
-            let _ = writeln!(out, "  {tool}: {}", clip(&shown_path(under, path), 78));
-        }
     }
     let mut dirs: Vec<_> = dirs.into_iter().collect();
     dirs.sort_unstable_by_key(|(dir, files)| (Reverse(files.len()), *dir));
@@ -112,6 +121,7 @@ fn overview(out: &mut String, paths: &[&str], under: &str, prefix: &str) {
             );
         }
     }
+    out
 }
 
 /// Reserve space in the read-back batch for each signal, even in a monorepo
@@ -149,7 +159,7 @@ fn highlights<'a>(search: &WorkspaceCodeSearch, paths: &[&'a str]) -> Vec<&'a st
 }
 
 fn details(
-    out: &mut String,
+    out: &mut Answer,
     paths: &[&str],
     search: &WorkspaceCodeSearch,
     under: &str,
@@ -165,7 +175,7 @@ fn details(
         }
         let symbols = search.symbols_in(path);
         if hubs.len() < 9 && (entrypoint(path) || !symbols.is_empty()) {
-            let mut line = format!("  {}", clip(&shown_path(under, path), 100));
+            let mut line = format!("  {}", clip(path_shown(under, path).as_ref(), 100));
             if !symbols.is_empty() {
                 let names = symbols
                     .iter()
@@ -175,7 +185,7 @@ fn details(
                     .join(", ");
                 let _ = write!(line, " — {}", clip(&names, 68));
             }
-            hubs.push(line);
+            hubs.push((path, line));
         }
         if let Some(content) = search.file_content(path) {
             for fact in extract_contracts(path, &content) {
@@ -192,44 +202,62 @@ fn details(
         }
     }
     if !hubs.is_empty() {
-        out.push_str("Entrypoints & Key Hubs:\n");
-        for hub in hubs {
-            let _ = writeln!(out, "{hub}");
+        let mut text = String::from("Entrypoints & Key Hubs:\n");
+        let mut provenance = Provenance::default();
+        for (path, hub) in hubs {
+            provenance.note(PathRole::Primary, path);
+            let _ = writeln!(text, "{hub}");
         }
+        out.push(text, provenance);
     }
     let mut contracts: Vec<_> = contracts.into_iter().collect();
     // Prefer a boundary with both endpoints to a single observation.
     contracts.sort_by_key(|(_, (def, read))| def.is_none() || read.is_none());
     if !contracts.is_empty() {
-        out.push_str("Key Cross-Boundary Contracts:\n");
+        let mut text = String::from("Key Cross-Boundary Contracts:\n");
+        let mut provenance = Provenance::default();
         for ((kind, key), (def, read)) in contracts.into_iter().take(6) {
-            let _ = write!(out, "  {} {}", kind.label(), clip(&key, 64));
+            let _ = write!(text, "  {} {}", kind.label(), clip(&key, 64));
             for (role, place) in [("defines", def), ("reads", read)] {
                 if let Some((path, line)) = place {
+                    provenance.note(PathRole::Evidence, path);
                     let _ = write!(
-                        out,
+                        text,
                         " {role}: {}:{line}",
-                        clip(&shown_path(under, path), 65)
+                        clip(path_shown(under, path).as_ref(), 65)
                     );
                 }
             }
-            out.push('\n');
+            text.push('\n');
         }
+        out.push(text, provenance);
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_atlas(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    let mut out = atlas(search, args, under, scope);
+    out.sanitize(super::sanitize_owned);
+    out.text()
+}
+
+pub(super) fn atlas(
+    search: &WorkspaceCodeSearch,
+    args: &CodeSearchArgs,
+    under: &str,
+    scope: &Scope<'_>,
+) -> Answer {
     let admitted = scope.admitted_paths(search);
     let prefix = scope.prefix.unwrap_or("").trim_end_matches('/');
     let place = match (under, prefix) {
         ("", "") => ".".to_owned(),
         (_, "") => under.to_owned(),
-        _ => shown_path(under, prefix),
+        _ => path_shown(under, prefix),
     };
     let mut out = format!(
         "Repository atlas for {} — {} admitted files\n",
@@ -260,11 +288,16 @@ pub(super) fn format_atlas(
     }
     if !paths.is_empty() {
         let _ = writeln!(out, "Languages: {}", languages(&paths, 6));
-        overview(&mut out, &paths, under, prefix);
-        details(&mut out, &paths, search, under, scope);
     }
-    cut_to_lines(&mut out, ATLAS_MAX_BYTES);
-    sanitize_owned(out)
+    let mut answer = Answer::plain(out);
+    if !paths.is_empty() {
+        let (tools, provenance) = scope.capture(|| tooling_section(&paths, under, scope));
+        answer.push(tools, provenance);
+        answer.push(directory_section(&paths, prefix), Provenance::default());
+        details(&mut answer, &paths, search, under, scope);
+    }
+    answer.cut_to_lines(ATLAS_MAX_BYTES);
+    answer
 }
 
 #[cfg(test)]

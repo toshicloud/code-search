@@ -11,9 +11,9 @@ use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 use super::trace::TRACE_MAX_BYTES;
 use super::{
     CodeSearchArgs, Scope, SearchHit, WorkspaceCodeSearch, clip, cut_to_lines, sanitize_owned,
-    shown_path,
 };
 use crate::code_search::AstLang;
+use crate::pack::provenance::PathRole;
 
 const UNRESOLVED: &str = "slice: target unresolved or unavailable in this scope.";
 const TOO_COMPLEX: &str = "slice: function exceeds the analysis limit.";
@@ -86,7 +86,10 @@ pub(super) fn format_slice_outcome(
         );
     };
     let Some(function) = enclosing(tree.root_node(), line, symbol.as_deref(), &source) else {
-        return ("slice: no enclosing function at this location.".into(), false);
+        return (
+            "slice: no enclosing function at this location.".into(),
+            false,
+        );
     };
     let anchor = symbol.is_none().then_some(line);
     let name = function_name(function, &source)
@@ -94,7 +97,7 @@ pub(super) fn format_slice_outcome(
         .unwrap_or("anonymous");
     let result = model(function, &source).and_then(|statements| {
         let (seed, lines) = select(&statements, anchor, var)?;
-        let path = shown_path(under, &path);
+        let path = scope.shown(PathRole::Primary, under, &path);
         Ok(render(&source, &path, function, name, &seed, &lines))
     });
     let (text, truncated) = result.unwrap_or_else(|err| (err.to_owned(), false));

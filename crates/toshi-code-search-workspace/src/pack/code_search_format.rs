@@ -30,6 +30,7 @@ use crate::code_search::{
     ConfidenceTier, GraphCaps, SearchHit, ShapedSearch, SymbolDef, SymbolKind, WorkspaceCodeSearch,
     classify_search,
 };
+use crate::pack::provenance::{Answer, BlockSeed, PathRole, Provenance};
 
 /// Most bytes a ranked answer spends, a note its caller puts before it included.
 pub(crate) const SEARCH_MAX_BYTES: usize = 10_000;
@@ -61,17 +62,7 @@ pub(crate) fn format_code_search(
     hits: &[SearchHit],
     scope: &Scope<'_>,
 ) -> String {
-    format_code_search_outcome(search, args, hits, scope).0
-}
-
-/// Like [`format_code_search`], also returning whether the formatted answer was truncated.
-pub(crate) fn format_code_search_outcome(
-    search: &WorkspaceCodeSearch,
-    args: &CodeSearchArgs,
-    hits: &[SearchHit],
-    scope: &Scope<'_>,
-) -> (String, bool) {
-    format_hits_outcome(search, args, hits, "", scope)
+    answer_hits(search, args, hits, "", scope).text()
 }
 
 /// The answer to `query` where no file matches it.
@@ -88,31 +79,27 @@ pub(crate) fn format_hits(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
-    format_hits_outcome(search, args, hits, under, scope).0
+    answer_hits(search, args, hits, under, scope).text()
 }
 
-/// Like [`format_hits`], also returning whether the formatted answer was truncated.
-pub(crate) fn format_hits_outcome(
+/// The answer [`format_code_search`] describes, as blocks that each carry every file they name, held to the path budget
+/// and to `args`' byte budget.
+pub(crate) fn answer_hits(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     hits: &[SearchHit],
     under: &str,
     scope: &Scope<'_>,
-) -> (String, bool) {
-    let (out, truncated) = render_hits(search, args, hits, under, scope);
-    cap_answer(args, out, truncated)
-}
-
-pub(super) fn cap_answer(
-    args: &CodeSearchArgs,
-    mut out: String,
-    truncated: bool,
-) -> (String, bool) {
-    let was_truncated = match args.max_bytes {
-        Some(cap) => lines::cap_output_bytes(&mut out, cap, truncated),
-        None => truncated,
-    };
-    (out, was_truncated)
+) -> Answer {
+    let (mut answer, stray) = scope.capture(|| render_hits(search, args, hits, under, scope));
+    debug_assert!(stray.is_empty(), "paths no block claimed: {stray:?}");
+    // A path a renderer failed to give a block still reaches the authority list, with the first block.
+    if let Some(first) = answer.blocks.first_mut() {
+        first.provenance.absorb(stray);
+    }
+    answer.sanitize(sanitize_owned);
+    answer.enforce(args.max_bytes);
+    answer
 }
 
 fn render_hits(
@@ -121,87 +108,102 @@ fn render_hits(
     hits: &[SearchHit],
     under: &str,
     scope: &Scope<'_>,
-) -> (String, bool) {
+) -> Answer {
     if args.mode.as_deref() == Some("atlas") {
-        return (atlas::format_atlas(search, args, under, scope), false);
+        return atlas::atlas(search, args, under, scope);
     }
     if args.mode.as_deref() == Some("skeleton") {
-        return skeleton::format_skeleton_outcome(search, args, under, scope);
+        return skeleton::skeleton(search, args, under, scope);
     }
     if let Ok(Some(kind)) = args.diff_kind() {
-        return diff::format_structured_diff_outcome(search, args, kind, under, scope);
+        return diff::structured_diff(search, args, kind, under, scope);
     }
     let tracing = args.is_trace() || args.to.as_deref().is_some_and(|s| !s.trim().is_empty());
     // A pasted panic, traceback or stack trace is answered by its in-scope frames, in either mode; where none
     // resolves, it is searched as any query is.
-    let (mut text, mut truncated) = if stacktrace::looks_like_stacktrace(&args.query)
-        && let Some(resolved) =
+    let mut trace_header = None;
+    let mut answer = if stacktrace::looks_like_stacktrace(&args.query)
+        && let Some((resolved, header)) =
             stacktrace::format_stacktrace(search, &args.query, args.display_limit(), under, scope)
     {
-        (resolved, false)
+        trace_header = Some(header);
+        resolved
     } else if args.mode.as_deref() == Some("slice") {
-        return slice::format_slice_outcome(search, args, hits, under, scope);
+        let ((text, truncated), provenance) =
+            scope.capture(|| slice::format_slice_outcome(search, args, hits, under, scope));
+        let mut slice = Answer::of(text, provenance);
+        slice.truncated = truncated;
+        return slice;
     } else if tracing {
-        let trace = trace::format_trace_with_options(
+        trace::trace_answer(
             search,
             hits,
             &args.query,
             under,
             scope,
             args.trace_options().unwrap_or_default(),
-        );
-        (trace, false)
+            view_budget(args),
+        )
     } else if args.is_auto()
         && let Some(auto) = format_auto_locate(search, args, hits, under, scope)
     {
-        (auto, false)
+        auto
     } else {
         render_ranked(search, args, hits, under, scope)
     };
-    if let Some(section) =
-        contracts::format_query_contracts(search, &args.query, hits, under, scope)
-    {
+    let (section, provenance) = scope
+        .capture(|| contracts::format_query_contracts(search, &args.query, hits, under, scope));
+    let mut after_frames = 0;
+    if let Some(section) = section {
         let budget = args.max_bytes.unwrap_or(if tracing {
             trace::TRACE_MAX_BYTES
         } else {
             SEARCH_MAX_BYTES
         });
         let fits = if args.max_bytes.is_some() {
-            let sep = usize::from(!text.is_empty() && !text.ends_with('\n'));
-            text.len() + sep + section.len() <= budget
+            let sep = usize::from(!answer.is_empty() && !answer.ends_with_newline());
+            answer.len() + sep + section.len() <= budget
         } else if budget > section.len() + 1 {
-            let room = budget - section.len() - 1;
-            truncated |= text.len() > room;
-            cut_to_lines(&mut text, room);
+            answer.cut_to_lines(budget - section.len() - 1);
             true
         } else {
             false
         };
-        if fits {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+        if fits && answer.has_path_room(&provenance) {
+            if !answer.is_empty() && !answer.ends_with_newline() {
+                answer.push_str("\n");
             }
-            text.push_str(&section);
+            answer.push(section, provenance);
+            after_frames = 1;
         } else {
-            truncated = true;
+            answer.truncated = true;
         }
     }
-    let out = if text.is_empty() {
+    if let Some(header) = trace_header {
+        header.recount(&mut answer, after_frames, args.max_bytes);
+    }
+    if answer.is_empty() {
         let base = no_hits(&args.query);
-        match uncertainty::zero_hit_note(search, args, scope) {
+        answer.push_str(&match uncertainty::zero_hit_note(search, args, scope) {
             Some(note) => format!("{base}\n{}", note.rendered_line()),
             None => base,
-        }
-    } else {
-        text
-    };
-    (sanitize_owned(out), truncated)
+        });
+    }
+    answer
+}
+
+/// The bytes a trace is trimmed to: its own cap, or the caller's where that is less.
+fn view_budget(args: &CodeSearchArgs) -> usize {
+    args.max_bytes.map_or(trace::TRACE_MAX_BYTES, |cap| {
+        cap.min(trace::TRACE_MAX_BYTES)
+    })
 }
 
 #[path = "code_search_disambig.rs"]
 pub(super) mod disambig;
 
 /// [`format_hits`] in `mode: "search"`.
+#[cfg(test)]
 pub(crate) fn format_ranked(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
@@ -209,17 +211,18 @@ pub(crate) fn format_ranked(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
-    let (out, truncated) = render_ranked(search, args, hits, under, scope);
-    cap_answer(args, out, truncated).0
+    let mut answer = render_ranked(search, args, hits, under, scope);
+    answer.enforce(args.max_bytes);
+    answer.text()
 }
 
-fn render_ranked(
+pub(super) fn render_ranked(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     hits: &[SearchHit],
     under: &str,
     scope: &Scope<'_>,
-) -> (String, bool) {
+) -> Answer {
     let mut truncated = false;
     let shaped = classify_search(hits, &args.query, args.display_limit());
     // How many of the best hits show a window and their 1-hop graph.
@@ -280,8 +283,8 @@ fn render_ranked(
             .filter(|_| broad)
             .map(|rollup| format!("{}\n", clip(&rollup, LINE_BYTES)))
     };
-    let disambig_header =
-        disambig::format_search_disambig(search, args, &shaped, hits, under, scope);
+    let (disambig_header, disambig_paths) = scope
+        .capture(|| disambig::format_search_disambig(search, args, &shaped, hits, under, scope));
     let limit = args.max_bytes.unwrap_or(SEARCH_MAX_BYTES - PREFACE_BYTES);
     // Room for the summary and its line breaks, and for the rollup/discriminator where they leave half the answer to the hits.
     let broad_preview = disambig::format_broad_glob_hint(
@@ -312,16 +315,16 @@ fn render_ranked(
         .as_ref()
         .filter(|header| header.len() + 1 + reserve <= limit);
     truncated |= args.max_bytes.is_some() && disambig_header.is_some() && header_block.is_none();
-    let mut text = String::new();
+    let mut answer = Answer::default();
     if let Some(header) = header_block {
-        text.push_str(header);
-        text.push('\n');
+        answer.push(format!("{header}\n"), disambig_paths);
     }
     if shaped.shown_hits > 1 && header_block.is_none() {
-        let index = lines::format_hits_index(search, &hits[..shaped.shown_hits.min(5)], under);
+        let (index, provenance) = scope.capture(|| {
+            lines::format_hits_index(search, &hits[..shaped.shown_hits.min(5)], under, scope)
+        });
         if index.len() + 1 + reserve + 512 <= limit {
-            text.push_str(&index);
-            text.push('\n');
+            answer.push(format!("{index}\n"), provenance);
         }
     }
     let mut shown_count = 0;
@@ -369,8 +372,8 @@ fn render_ranked(
                 .unwrap_or_else(|| (start + capped_lines.len().saturating_sub(1)).min(end));
             body = capped;
         }
-        let separator = usize::from(!text.is_empty());
-        let room = limit.saturating_sub(reserve + text.len() + separator);
+        let separator = usize::from(!answer.is_empty());
+        let room = limit.saturating_sub(reserve + answer.len() + separator);
         if room == 0 && args.max_bytes.is_some() {
             truncated = true;
             break;
@@ -381,7 +384,8 @@ fn render_ranked(
         } else {
             room
         };
-        let shown = shown_path(under, &hit.path);
+        scope.open_block();
+        let shown = scope.shown(PathRole::Primary, under, &hit.path);
         let file_lines = match hit.total_lines {
             0 => String::new(),
             lines => format!(" (file: {lines} lines)"),
@@ -460,6 +464,8 @@ fn render_ranked(
             header_line = make_header(start, end);
         }
         let trimmed = body.trim_end_matches('\n');
+        let mut provenance = scope.close_block();
+        provenance.seed = primary.and_then(|symbol| seed_of(search, &hit.path, symbol));
         let mut block = if trimmed.is_empty() {
             format!("{header_line}{graph_block}")
         } else {
@@ -473,10 +479,14 @@ fn render_ranked(
                 break;
             }
         }
-        if separator > 0 {
-            text.push('\n');
+        if !answer.has_path_room(&provenance) {
+            truncated = true;
+            break;
         }
-        text.push_str(&block);
+        if separator > 0 {
+            block.insert(0, '\n');
+        }
+        answer.push(block, provenance);
         shown_count += 1;
     }
     let broad_hint = disambig::format_broad_glob_hint(
@@ -493,33 +503,56 @@ fn render_ranked(
         bytes <= limit
     };
     if shown_count < total || !down_ranked.is_empty() {
-        text.push_str(&format!("\n{}\n", summary(shown_count)));
+        // A block of its own, so a byte budget that drops hits drops the count that no longer holds.
+        answer.push(
+            format!("\n{}\n", summary(shown_count)),
+            Provenance::default(),
+        );
         let rollup = if shown_count < shaped.shown_hits {
             rollup_of(&classify_search(hits, &args.query, shown_count))
         } else {
             rollup_of(&shaped)
         };
-        if let Some(broad) = broad_hint.filter(|broad| fits(text.len() + broad.len() + 1)) {
-            text.push_str(&broad);
-            text.push('\n');
+        if let Some(broad) = broad_hint.filter(|broad| fits(answer.len() + broad.len() + 1)) {
+            answer.push(format!("{broad}\n"), Provenance::default());
         }
-        if let Some(rollup) = rollup.filter(|rollup| fits(text.len() + rollup.len())) {
-            text.push_str(&rollup);
+        if let Some(rollup) = rollup.filter(|rollup| fits(answer.len() + rollup.len())) {
+            answer.push(rollup, Provenance::default());
         }
     } else {
-        if let Some(broad) = broad_hint.filter(|broad| fits(text.len() + 1 + broad.len())) {
-            text.push('\n');
-            text.push_str(&broad);
+        if let Some(broad) = broad_hint.filter(|broad| fits(answer.len() + 1 + broad.len())) {
+            answer.push(format!("\n{broad}"), Provenance::default());
         }
         if shaped.tier == ConfidenceTier::HighFanIn
             && let Some(rollup) =
-                rollup_of(&shaped).filter(|rollup| fits(text.len() + 1 + rollup.len()))
+                rollup_of(&shaped).filter(|rollup| fits(answer.len() + 1 + rollup.len()))
         {
-            text.push('\n');
-            text.push_str(&rollup);
+            answer.push(format!("\n{rollup}"), Provenance::default());
         }
     }
-    (text, truncated)
+    answer.truncated = truncated;
+    answer
+}
+
+/// Where `symbol` is named in the indexed file at `path`, for a follow-up by position.
+pub(super) fn seed_of(
+    search: &WorkspaceCodeSearch,
+    path: &str,
+    symbol: &SymbolDef,
+) -> Option<BlockSeed> {
+    let line = symbol.start_line.saturating_sub(1);
+    let content = search.file_content(path)?;
+    let column = content
+        .lines()
+        .nth(line)?
+        .split_once(&symbol.name)
+        .map_or(0, |(before, _)| before.encode_utf16().count());
+    Some(BlockSeed {
+        path: path.to_owned(),
+        symbol: Some(symbol.name.clone()),
+        line,
+        column,
+    })
 }
 
 /// `verify` with its header, keeping only command lines no earlier hit emitted (by command text, without its
@@ -820,7 +853,7 @@ fn format_auto_locate(
     hits: &[SearchHit],
     under: &str,
     scope: &Scope<'_>,
-) -> Option<String> {
+) -> Option<Answer> {
     let mut tokens = extract_auto_locate_tokens(&args.query);
     let mut lone_snake = false;
     if tokens.is_empty() {
@@ -856,24 +889,26 @@ fn format_auto_locate(
         .collect();
     scope.confirm(search, related_hits.iter().map(|hit| hit.path.as_str()));
     related_hits.retain(|hit| scope.read_back_ok(&hit.path));
-    let trace_budget = if related_hits.is_empty() {
-        trace::TRACE_MAX_BYTES
+    let whole_budget = view_budget(args);
+    let trace_budget = if related_hits.is_empty() || whole_budget < trace::TRACE_MAX_BYTES {
+        whole_budget
     } else {
         trace::TRACE_MAX_BYTES - AUTO_RELATED_RESERVE_BYTES
     };
-    let mut out = trace::format_trace_defs(search, &defs, &args.query, under, scope, trace_budget);
+    let mut out = trace::trace_defs_answer(search, &defs, &args.query, under, scope, trace_budget);
     if out.is_empty() {
         return None;
     }
     debug_assert!(out.len() <= trace::TRACE_MAX_BYTES);
     if !related_hits.is_empty() {
-        let remaining = trace::TRACE_MAX_BYTES.saturating_sub(out.len());
+        let remaining = whole_budget.saturating_sub(out.len());
         if remaining >= AUTO_RELATED_MIN_BYTES {
-            let mut section = String::from(if out.ends_with('\n') {
+            let heading = if out.ends_with_newline() {
                 "\nRelated search hits:\n"
             } else {
                 "\n\nRelated search hits:\n"
-            });
+            };
+            let mut used = heading.len();
             let mut added = 0usize;
             for hit in related_hits.iter().take(args.display_limit()) {
                 let Some(content) = search.file_content(&hit.path) else {
@@ -900,6 +935,12 @@ fn format_auto_locate(
                     .map(|s| trace::display_symbol_name(search, &hit.path, s))
                     .collect();
                 let symbols_part = format!(" [{}]", symbols.join(", "));
+                let mut provenance = Provenance::default();
+                provenance.note(PathRole::Primary, &hit.path);
+                provenance.seed = hit
+                    .matched_symbols
+                    .first()
+                    .and_then(|symbol| seed_of(search, &hit.path, symbol));
                 let raw_header = format!(
                     "{}:{start}-{shown_end} (score {:.2}){file_lines}{symbols_part}",
                     shown_path(under, &hit.path),
@@ -908,24 +949,22 @@ fn format_auto_locate(
                 let header = clip(&raw_header, LINE_BYTES);
                 let block = format!("{header}\n{body}\n");
                 let sep = if added > 0 { 1 } else { 0 };
-                if section.len() + sep + block.len() > remaining {
+                if used + sep + block.len() > remaining {
                     break;
                 }
-                if added > 0 {
-                    section.push('\n');
+                if !out.has_path_room(&provenance) {
+                    out.truncated = true;
+                    break;
                 }
-                section.push_str(&block);
+                let lead = if added > 0 { "\n" } else { heading };
+                out.push(format!("{lead}{block}"), provenance);
+                used += sep + block.len();
                 added += 1;
-            }
-            if added > 0 {
-                out.push_str(&section);
             }
         }
     }
-    if out.len() > trace::TRACE_MAX_BYTES {
-        cut_to_lines(&mut out, trace::TRACE_MAX_BYTES);
-    }
-    Some(sanitize_owned(out))
+    out.cut_to_lines(trace::TRACE_MAX_BYTES);
+    Some(out)
 }
 
 #[cfg(test)]

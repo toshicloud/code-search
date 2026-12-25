@@ -26,8 +26,9 @@ use protocol::frame;
 
 pub use protocol::{
     GitAheadBehind, GitCommitSummary, GitSnapshotReply, GitSnapshotRequest, HitSeed,
-    MAX_FRAME_BYTES, OutlineReply, OutlineRequest, PROTOCOL_VERSION, Request, RpcError,
-    RpcResponse, SandboxReadPolicy, SearchReply, SearchRequest,
+    MAX_FRAME_BYTES, OutlineReply, OutlineRequest, PROTOCOL_VERSION, PROVENANCE_VERSION,
+    PrewarmRequest, ProvenanceBlock, Request, RpcError, RpcResponse, SandboxReadPolicy,
+    SearchProvenance, SearchReply, SearchRequest,
 };
 
 const RESTART_WINDOW: Duration = Duration::from_secs(10);
@@ -436,6 +437,9 @@ impl CodeSearchClient {
     }
 
     /// Execute a `search` request, retrying once if the server disconnects mid-flight.
+    ///
+    /// A reply that doesn't prove which files its text names, as one from an older server, is refused with
+    /// [`ClientError::Internal`] ([`SearchReply::verify_provenance`]).
     pub fn search(
         &self,
         request: &SearchRequest,
@@ -473,11 +477,23 @@ impl CodeSearchClient {
             .outline
     }
 
-    /// Send a best-effort non-blocking `prewarm` hint for `cwd`.
+    /// Send a best-effort non-blocking `prewarm` hint for `cwd` with no read policy.
+    ///
+    /// The server starts for it but walks nothing, since it isn't told what may be read. Use
+    /// [`CodeSearchClient::prewarm_scoped`] to warm an index.
     pub fn prewarm(&self, cwd: &str) {
+        self.prewarm_scoped(&PrewarmRequest {
+            cwd: cwd.to_owned(),
+            sandbox: None,
+        });
+    }
+
+    /// Send a best-effort non-blocking `prewarm` hint: index `request.cwd` in the background, reading only what
+    /// `request.sandbox` lets be read, for searches that carry the same policy.
+    pub fn prewarm_scoped(&self, request: &PrewarmRequest) {
         if let Ok(mut supervisor) = self.supervisor.try_lock()
             && let Ok(dispatch) = self.start(&mut supervisor)
-            && let Ok(bytes) = frame(next_id(), "prewarm", json!({"cwd": cwd}))
+            && let Ok(bytes) = frame(next_id(), "prewarm", request)
         {
             let _ = dispatch.try_send(Action::Prewarm(bytes));
         }

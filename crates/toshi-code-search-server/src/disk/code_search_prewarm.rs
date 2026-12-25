@@ -9,8 +9,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::workspace::code_search::WorkspaceCodeSearch;
-use crate::workspace::parse_cache::content_hash_hex;
+use crate::disk::read_policy::effective_policy;
+use crate::protocol::SandboxReadPolicyWire;
+use crate::workspace::ReadPolicy;
+use crate::workspace::code_search::{WorkspaceCodeSearch, manifest_id, partitioned_lineage};
 
 #[path = "code_search_prewarm_guard.rs"]
 mod guard;
@@ -21,11 +23,12 @@ mod reaper;
 
 pub(crate) use guard::*;
 use pool::SharedWorkspacePool;
-pub(crate) use pool::shared_prewarm_coordinator;
+pub(in crate::disk) use pool::resolve_existing_prefix;
 pub use pool::{
     DEFAULT_SHARED_POOL_CAPACITY, MAX_SHARED_POOL_CAPACITY, MIN_SHARED_POOL_CAPACITY,
     POOL_CAPACITY_ENV, normalize_pool_capacity, parse_pool_capacity_env, pool_capacity_from_env,
 };
+pub(crate) use pool::{PoolKey, shared_prewarm_coordinator};
 pub(crate) use reaper::*;
 
 /// The most files a pre-warm walk indexes; past it the walk is dropped, not installed.
@@ -98,6 +101,8 @@ struct Flight {
 
 struct Pending {
     cwd: PathBuf,
+    /// As asked: links are resolved off the request thread, with the cwd.
+    policy: Arc<SandboxReadPolicyWire>,
     resolving: bool,
     flight: Flight,
 }
@@ -105,8 +110,8 @@ struct Pending {
 #[derive(Default)]
 struct SessionPrewarmState {
     pending: VecDeque<Pending>,
-    in_flight: HashMap<PathBuf, Flight>,
-    recent: HashMap<PathBuf, Instant>,
+    in_flight: HashMap<PoolKey, Flight>,
+    recent: HashMap<PoolKey, Instant>,
     runners: usize,
 }
 
@@ -195,12 +200,24 @@ impl SessionPrewarmer {
         }
     }
 
-    /// Enqueue performs no filesystem I/O. The state lock serializes spawning and handle registration
-    /// with shutdown, so even the last runner started is guaranteed to be joined.
+    /// [`SessionPrewarmer::enqueue_scoped`] under a policy that denies nothing.
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, cwd: &str, enabled: bool) -> EnqueueOutcome {
         if !enabled {
             return EnqueueOutcome::SkippedDisabled;
         }
+        self.enqueue_scoped(cwd, SandboxReadPolicyWire::default())
+    }
+
+    /// Queue a walk of `cwd` that reads only what `policy` lets it. There is no walk without a policy.
+    ///
+    /// Enqueue performs no filesystem I/O. The state lock serializes spawning and handle registration
+    /// with shutdown, so even the last runner started is guaranteed to be joined.
+    pub(crate) fn enqueue_scoped(
+        &self,
+        cwd: &str,
+        policy: SandboxReadPolicyWire,
+    ) -> EnqueueOutcome {
         let cwd = Path::new(cwd.trim());
         if !cwd.is_absolute() {
             return EnqueueOutcome::SkippedInvalid;
@@ -213,7 +230,13 @@ impl SessionPrewarmer {
         if self.runner.shutdown.load(Ordering::Acquire) {
             return EnqueueOutcome::SkippedDisabled;
         }
-        if state.pending.iter().any(|p| p.cwd == cwd) || state.in_flight.contains_key(cwd) {
+        // A walk under way is keyed by its resolved policy, so one of the same root is only found a duplicate once
+        // this one is resolved too.
+        if state
+            .pending
+            .iter()
+            .any(|p| p.cwd == cwd && *p.policy == policy)
+        {
             return EnqueueOutcome::SkippedDuplicate;
         }
         if state.pending.iter().filter(|p| !p.resolving).count() >= self.max_pending {
@@ -221,6 +244,7 @@ impl SessionPrewarmer {
         }
         state.pending.push_back(Pending {
             cwd: cwd.to_owned(),
+            policy: Arc::new(policy),
             resolving: false,
             flight: Flight::default(),
         });
@@ -317,8 +341,10 @@ impl Drop for Waiter<'_> {
 struct WalkGuard<'a> {
     runner: &'a WalkRunner,
     cwd: PathBuf,
+    asked: Arc<SandboxReadPolicyWire>,
     token: Arc<AtomicBool>,
-    real: Option<PathBuf>,
+    /// Once resolved, what the walk fills and the effective policy it runs under.
+    target: Option<(PoolKey, Arc<ReadPolicy>)>,
     completed: bool,
     published: bool,
 }
@@ -330,8 +356,8 @@ impl Drop for WalkGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(real) = self.real.take() {
-            state.in_flight.remove(&real);
+        if let Some((key, _)) = self.target.take() {
+            state.in_flight.remove(&key);
             if self.completed && !self.token.load(Ordering::Acquire) {
                 if state.recent.len() >= self.runner.max_recent
                     && let Some(oldest) = state
@@ -342,7 +368,7 @@ impl Drop for WalkGuard<'_> {
                 {
                     state.recent.remove(&oldest);
                 }
-                state.recent.insert(real, Instant::now());
+                state.recent.insert(key, Instant::now());
             }
         } else {
             state
@@ -370,39 +396,46 @@ impl WalkRunner {
             }
             true
         });
-        for (root, flight) in &state.in_flight {
-            if covers(root) {
+        for (key, flight) in &state.in_flight {
+            if covers(&key.root) {
                 flight.cancel.store(true, Ordering::Release);
             }
         }
-        state.recent.retain(|root, _| !covers(root));
+        state.recent.retain(|key, _| !covers(&key.root));
         self.idle_cv.notify_all();
     }
 
-    fn wait_for_walk(&self, root: &str, real: &Path, cancel: &dyn Fn() -> bool) -> bool {
-        // Enqueue never resolves paths. Only when a direct match fails, resolve the
-        // bounded snapshot outside the mutex (including symlinked session cwds).
+    fn wait_for_walk(&self, key: &PoolKey, cancel: &dyn Fn() -> bool) -> bool {
+        // Enqueue never resolves paths or policies. Only where no walk under way matches, resolve the bounded
+        // snapshot of the queue outside the mutex (symlinked session cwds included).
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let direct = |p: &Pending| p.cwd == real || p.cwd == Path::new(root);
-        let mut alias = None;
-        if !state.in_flight.contains_key(real)
-            && !state.pending.iter().any(direct)
-            && !state.pending.is_empty()
-        {
-            let paths: Vec<_> = state.pending.iter().map(|p| p.cwd.clone()).collect();
+        let mut queued = None;
+        if !state.in_flight.contains_key(key) && !state.pending.is_empty() {
+            let asked: Vec<_> = state
+                .pending
+                .iter()
+                .map(|p| (p.cwd.clone(), Arc::clone(&p.policy)))
+                .collect();
             drop(state);
-            alias = paths
-                .into_iter()
-                .find(|p| std::fs::canonicalize(p).is_ok_and(|path| path == real));
+            queued = asked.into_iter().find(|(cwd, policy)| {
+                std::fs::canonicalize(cwd).is_ok_and(|real| real == key.root)
+                    && cwd
+                        .to_str()
+                        .and_then(|cwd| effective_policy(policy, cwd, &key.root).ok())
+                        .is_some_and(|policy| PoolKey::new(&key.root, &policy) == *key)
+            });
             state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         }
-        let flight = if let Some(flight) = state.in_flight.get_mut(real) {
+        let SessionPrewarmState {
+            pending, in_flight, ..
+        } = &mut *state;
+        let flight = if let Some(flight) = in_flight.get_mut(key) {
             flight
-        } else if let Some(walk) = state
-            .pending
-            .iter_mut()
-            .find(|p| direct(p) || Some(&p.cwd) == alias.as_ref())
-        {
+        } else if let Some(walk) = queued.and_then(|(cwd, policy)| {
+            pending
+                .iter_mut()
+                .find(|p| p.cwd == cwd && *p.policy == *policy)
+        }) {
             &mut walk.flight
         } else {
             return !self.shutdown.load(Ordering::Acquire);
@@ -443,8 +476,9 @@ impl WalkRunner {
                 WalkGuard {
                     runner: self,
                     cwd: item.cwd.clone(),
+                    asked: Arc::clone(&item.policy),
                     token: Arc::clone(&item.flight.cancel),
-                    real: None,
+                    target: None,
                     completed: false,
                     published: false,
                 }
@@ -452,23 +486,23 @@ impl WalkRunner {
             // Count the whole worker job, including early returns and panics, as active prewarm work.
             let _active = begin_prewarm_guard();
             let _ = catch_unwind(AssertUnwindSafe(|| self.process_one(&mut walk)));
-            let cochange_root = (walk.published
+            let published = (walk.published
                 && !walk.token.load(Ordering::Acquire)
                 && !self.shutdown.load(Ordering::Acquire))
-            .then(|| walk.real.clone())
+            .then(|| walk.target.clone())
             .flatten();
             drop(walk); // Release walk waiters before git log, but keep the runner busy until it finishes.
-            if let Some(real) = cochange_root {
-                let _ = catch_unwind(AssertUnwindSafe(|| self.prewarm_cochange(&real)));
+            if let Some((key, policy)) = published {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.prewarm_cochange(key, &policy)));
             }
         }
     }
 
-    fn prewarm_cochange(&self, real: &Path) {
+    fn prewarm_cochange(&self, key: impl Into<PoolKey>, policy: &ReadPolicy) {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let Some(search) = self.pool.lookup(real) else {
+        let Some(search) = self.pool.lookup(key) else {
             return;
         };
         let shell = {
@@ -477,7 +511,7 @@ impl WalkRunner {
         };
         let Some(shell) = shell else { return };
         // Never hold the published index lock across git I/O.
-        shell.prewarm_cochange();
+        shell.prewarm_cochange_readable(Some(policy));
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -491,13 +525,19 @@ impl WalkRunner {
             return;
         };
         let Some(root) = real.to_str() else { return };
+        let Some(cwd) = walk.cwd.to_str() else { return };
+        let Ok(policy) = effective_policy(&walk.asked, cwd, &real) else {
+            return;
+        };
+        let policy = Arc::new(policy);
+        let key = PoolKey::new(&real, &policy);
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.shutdown.load(Ordering::Acquire) || state.in_flight.contains_key(&real) {
+            if self.shutdown.load(Ordering::Acquire) || state.in_flight.contains_key(&key) {
                 return;
             }
             state.recent.retain(|_, t| t.elapsed() < self.debounce);
-            if state.recent.contains_key(&real) {
+            if state.recent.contains_key(&key) {
                 return;
             }
             let Some(pos) = state
@@ -508,8 +548,8 @@ impl WalkRunner {
                 return; // Invalidated while resolving; a new request may already use the same cwd.
             };
             let flight = state.pending.remove(pos).expect("pending walk").flight;
-            state.in_flight.insert(real.clone(), flight);
-            walk.real = Some(real.clone());
+            state.in_flight.insert(key.clone(), flight);
+            walk.target = Some((key.clone(), Arc::clone(&policy)));
         }
         let cancelled =
             || walk.token.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire);
@@ -522,7 +562,7 @@ impl WalkRunner {
         if !(self.eligible)(&real, &dir) || cancelled() {
             return;
         }
-        if self.pool.lookup_ready(&real).is_some() {
+        if self.pool.lookup_ready(key.clone()).is_some() {
             walk.completed = true;
             return;
         }
@@ -534,19 +574,20 @@ impl WalkRunner {
         }
         let reopen = built.parse_cache().is_some_and(|cache| {
             cache
-                .load_manifest(&content_hash_hex(root.as_bytes()))
+                .load_manifest(&manifest_id(root, Some(key.partition())))
                 .is_some()
         }) || crate::disk::shard_store::shared_shard_store().is_some_and(|store| {
             store
                 .repo_lineage_id(root)
+                .map(|id| partitioned_lineage(id, Some(key.partition())))
                 .is_some_and(|id| !store.repo_shards(&id).is_empty())
         });
-        let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir);
+        let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir, Some(&policy));
         let disk = disk.with_skip_cold_stat_digest(!reopen);
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let mut built = built.with_index_limits(self.max_files, max_bytes);
         self.dirty.store(true, Ordering::Release);
-        let result = built.index_workspace_with_cancel(&disk, None, &cancelled);
+        let result = built.index_workspace_with_cancel(&disk, Some(&policy), &cancelled);
         drop(disk);
         // A capped walk is still expensive and earns the same cooldown, but is never published.
         if let Ok(stats) = result
@@ -555,7 +596,7 @@ impl WalkRunner {
             if stats.capped {
                 drop(built);
             } else {
-                self.pool.publish_prewarmed(&real, root, built, &cancelled);
+                self.pool.publish_prewarmed(key, root, built, &cancelled);
                 walk.published = true;
             }
             walk.completed = !cancelled();
@@ -695,20 +736,16 @@ pub(crate) fn shutdown_if_started() {
 }
 
 /// Unified non-blocking entry point used by both startup [`crate::disk::shared_code_search`] and `CreateSession(cwd)`.
-pub(crate) fn enqueue_prewarm_when_enabled(cwd: &str, code_search_enabled: impl Fn() -> bool) {
+pub(crate) fn enqueue_prewarm_when_enabled(
+    cwd: &str,
+    policy: SandboxReadPolicyWire,
+    code_search_enabled: impl Fn() -> bool,
+) {
     if !prewarm_enabled() || !code_search_enabled() || !is_serve_process() {
         return;
     }
     ensure_idle_reaper(crate::disk::new_code_search);
-    let _ = session_prewarmer().enqueue(cwd, true);
-}
-
-/// Non-blocking `CreateSession(cwd)` observer that enqueues background `code_search` cache pre-warming for
-/// eligible project roots when running as `toshi-agent serve` (zero filesystem I/O on the RPC thread).
-pub fn session_cwd_prewarm_hook_with(
-    code_search_enabled: fn() -> bool,
-) -> Arc<dyn Fn(&str) + Send + Sync> {
-    Arc::new(move |cwd| enqueue_prewarm_when_enabled(cwd, code_search_enabled))
+    let _ = session_prewarmer().enqueue_scoped(cwd, policy);
 }
 
 #[cfg(test)]
@@ -813,10 +850,12 @@ mod cochange_prewarm_tests {
         prewarmer.wait_idle();
         assert_eq!(history.logs.load(Ordering::Relaxed), 1);
         let search = prewarmer.runner.pool.lookup_ready(&repo.0).unwrap();
-        let peers = search
-            .read()
-            .unwrap()
-            .also_changed_with("a.rs", 5, |_| true);
+        let peers = search.read().unwrap().also_changed_readable(
+            "a.rs",
+            5,
+            Some(&ReadPolicy::default()),
+            |_| true,
+        );
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].path, "b.rs");
         assert_eq!(history.logs.load(Ordering::Relaxed), 1);
@@ -847,10 +886,12 @@ mod cochange_prewarm_tests {
         prewarmer.wait_idle();
         assert!(writable, "git history blocked an index writer");
         assert_eq!(history.logs.load(Ordering::Relaxed), 1);
-        let peers = search
-            .read()
-            .unwrap()
-            .also_changed_with("a.rs", 5, |_| true);
+        let peers = search.read().unwrap().also_changed_readable(
+            "a.rs",
+            5,
+            Some(&ReadPolicy::default()),
+            |_| true,
+        );
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].path, "b.rs");
         assert_eq!(
@@ -878,7 +919,9 @@ mod cochange_prewarm_tests {
         resume.send(()).unwrap();
         prewarmer.wait_idle();
         prewarmer.shutdown();
-        prewarmer.runner.prewarm_cochange(&repo.0);
+        prewarmer
+            .runner
+            .prewarm_cochange(&repo.0, &ReadPolicy::default());
         assert_eq!(history.heads.load(Ordering::Relaxed), 0);
         assert_eq!(history.logs.load(Ordering::Relaxed), 0);
     }
@@ -892,7 +935,9 @@ mod cochange_prewarm_tests {
             let writer = search.write().unwrap();
             let (done, wait) = mpsc::channel();
             scope.spawn(move || {
-                prewarmer.runner.prewarm_cochange(&repo.0);
+                prewarmer
+                    .runner
+                    .prewarm_cochange(&repo.0, &ReadPolicy::default());
                 let _ = done.send(());
             });
             let result = wait.recv_timeout(Duration::from_secs(5));

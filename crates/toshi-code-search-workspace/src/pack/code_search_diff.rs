@@ -3,10 +3,8 @@
 use std::collections::HashSet;
 
 use super::trace::{TRACE_MAX_BYTES, impact};
-use super::{
-    CodeSearchArgs, DiffKind, DiffSource, Scope, WorkspaceCodeSearch, format, is_not_found,
-    shown_path,
-};
+use super::{CodeSearchArgs, DiffKind, DiffSource, Scope, WorkspaceCodeSearch, is_not_found, lock};
+use crate::pack::provenance::{Answer, PathRole};
 
 pub(super) fn resolve_diff(
     search: &WorkspaceCodeSearch,
@@ -15,10 +13,12 @@ pub(super) fn resolve_diff(
 ) -> Result<String, String> {
     let text = match &scope.diff_source {
         DiffSource::Fetched(text) => text.clone(),
-        DiffSource::Unresolved => search
-            .git_history
-            .as_ref()
-            .and_then(|g| g.unified_diff_spec(search.workspace_root(), &kind.to_spec())),
+        DiffSource::Unresolved => search.git_history.as_ref().and_then(|g| {
+            let root = search.workspace_root();
+            g.unified_diff_readable(root, &kind.to_spec(), &|rel| {
+                lock::history_path_readable(root, rel, scope.policy)
+            })
+        }),
     };
     match text {
         None => Err(match kind {
@@ -132,28 +132,16 @@ pub(super) fn refresh_candidate_paths(
     paths
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn format_structured_diff(
+pub(crate) fn structured_diff(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     kind: DiffKind<'_>,
     under: &str,
     scope: &Scope<'_>,
-) -> String {
-    format_structured_diff_outcome(search, args, kind, under, scope).0
-}
-
-pub(crate) fn format_structured_diff_outcome(
-    search: &WorkspaceCodeSearch,
-    args: &CodeSearchArgs,
-    kind: DiffKind<'_>,
-    under: &str,
-    scope: &Scope<'_>,
-) -> (String, bool) {
+) -> Answer {
     let text = match resolve_diff(search, kind, scope) {
         Ok(text) => text,
-        Err(msg) => return (format::sanitize_owned(msg), false),
+        Err(msg) => return Answer::plain(msg),
     };
     let (mut confirmed, deleted) = changed_files(search, &text, scope);
     scope.confirm(search, confirmed.iter().map(String::as_str));
@@ -183,48 +171,57 @@ pub(crate) fn format_structured_diff_outcome(
     let no_changes = || format!("No in-scope {label} changes found.");
     let total = confirmed.len();
     if total == 0 {
-        return (no_changes(), false);
+        return Answer::plain(no_changes());
     }
 
     let removed = if impact::looks_like_unified_diff(&text) {
-        impact::format_removed_symbols(search, &text, under, scope)
+        impact::removed_symbols(search, &text, under, scope)
     } else {
-        String::new()
+        Answer::default()
     };
     let limit = args.display_limit();
-    let mut out = format!("diff ({label}): {total} changed file(s)\n");
+    // Room for the header and the notice, whichever counts they end up holding.
+    let room = TRACE_MAX_BYTES.saturating_sub(256 + label.len());
+    let mut body = removed;
+    body.cut_to_lines(room);
+    let mut dropped = 0;
+    for (at, path) in confirmed.iter().take(limit).enumerate() {
+        let lead = if body.is_empty() { "" } else { "\n" };
+        let section = if let Some(impact) = impact::file_impact(search, path, under, scope) {
+            let mut section = Answer::plain(lead);
+            section.append(impact);
+            section
+        } else if not_in_worktree.contains(path) {
+            let (line, provenance) = scope.capture(|| {
+                let shown = scope.shown(PathRole::Primary, under, path);
+                format!("{shown} (not in current worktree)\n")
+            });
+            Answer::of(line, provenance)
+        } else {
+            continue;
+        };
+        // A file's section is shown whole or not at all, and the header counts those left out.
+        let fits = body.is_empty() || body.len() + section.len() <= room;
+        if !fits || !body.try_append(section) {
+            dropped = total.min(limit) - at;
+            body.truncated = true;
+            break;
+        }
+    }
+    if body.is_empty() {
+        return Answer::plain(no_changes());
+    }
+    body.cut_to_lines(room);
+    let mut out = Answer::plain(format!("diff ({label}): {total} changed file(s)\n"));
     if total > limit {
         out.push_str(&format!("{} file(s) omitted by limit\n", total - limit));
     }
-    let header_len = out.len();
-    out.push_str(&removed);
-    for path in confirmed.iter().take(limit) {
-        if let Some(section) = impact::format_file_impact(search, path, under, scope) {
-            if out.len() > header_len {
-                out.push('\n');
-            }
-            out.push_str(&section);
-        } else if not_in_worktree.contains(path) {
-            out.push_str(&format!(
-                "{} (not in current worktree)\n",
-                shown_path(under, path)
-            ));
-        }
+    if dropped > 0 {
+        out.push_str(&format!("{dropped} file(s) omitted by budget\n"));
     }
-    if out.len() == header_len {
-        return (no_changes(), false);
+    out.append(body);
+    if out.truncated {
+        out.push_str(&format!("... (truncated at {TRACE_MAX_BYTES} bytes)\n"));
     }
-    let mut truncated = false;
-    if out.len() > TRACE_MAX_BYTES {
-        let trailer = format!("... (truncated at {TRACE_MAX_BYTES} bytes)\n");
-        let room = TRACE_MAX_BYTES - trailer.len();
-        let end = out.as_bytes()[..room]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |i| i + 1);
-        out.truncate(end);
-        out.push_str(&trailer);
-        truncated = true;
-    }
-    (format::sanitize_owned(out), truncated)
+    out
 }

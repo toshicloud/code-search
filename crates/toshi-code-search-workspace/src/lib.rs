@@ -14,7 +14,10 @@ pub mod test_reports;
 pub use error::{FsError, FsErrorKind};
 pub use outline::render_ast_outline;
 pub use pack::code_search_spec::{ToolCall, ToolCallRequest};
-pub use pack::sandbox_fs::{MatchMode, ReadPolicy, check_read, policy_read_digest};
+pub use pack::sandbox_fs::{
+    MatchMode, PolicyRoots, ReadPolicy, check_read, policy_may_withhold_below, policy_partition,
+    policy_read_digest,
+};
 pub use toshi_code_search::shard_store;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -215,16 +215,21 @@ fn tight_budget_trims_deepest_levels_before_d1_and_d2() {
         };
         let depth_bytes: usize = block
             .depth2
-            .split_inclusive('\n')
+            .iter()
+            .map(|(line, _)| line)
             .filter(|line| !line.contains("_d4:") && (keep == 3 || !line.contains("_d3:")))
-            .map(str::len)
+            .map(String::len)
             .sum();
-        let room = block.head.len()
-            + block.footer.len()
-            + block.caller_check.len()
-            + block.verify.len()
+        let room = block.head.text.len()
+            + block
+                .footer
+                .iter()
+                .map(|(line, _)| line.len())
+                .sum::<usize>()
+            + block.caller_check.text.len()
+            + block.verify.text.len()
             + depth_bytes;
-        let (text, _) = block.fit(room);
+        let text = block.fit(room).0.text;
         assert_eq!(text.len(), room, "{text}");
         for label in ["callers", "callees"] {
             assert!(

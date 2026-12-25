@@ -27,10 +27,14 @@ use super::{
     clip, shown_path,
 };
 use crate::code_search::{
-    GraphCaps, MAX_SCIP_BYTES, SearchHit, SymbolDef, SymbolGraph, SymbolLocation,
+    GraphCaps, MAX_SCIP_BYTES, SearchHit, SymbolDef, SymbolGraph, SymbolKind, SymbolLocation,
     WorkspaceCodeSearch,
 };
+use crate::pack::provenance::{
+    Answer, MAX_REFERENCED_PATHS, PathRole, Provenance, Recorder, RenderedBlock, distinct_paths,
+};
 use crate::test_reports::{self, Ecosystem, TestReportCache, TestReportIndex, VerifyTarget};
+use toshi_code_search::engine::is_denied_secret_path;
 
 #[path = "code_search_trace/depth.rs"]
 mod depth;
@@ -49,11 +53,12 @@ use frontier::{
 #[path = "code_search_trace/impact.rs"]
 pub(super) mod impact;
 use impact::{
-    Block, Detail, callers_line_len, def_hit, format_file_impact, format_removed_symbols,
-    impls_line, looks_like_unified_diff,
+    Block, Detail, callers_line_len, def_hit, file_impact, impls_line, looks_like_unified_diff,
+    removed_symbols,
 };
 #[path = "code_search_trace/rank.rs"]
 mod rank;
+use rank::footer_lines;
 pub(crate) use rank::{display_symbol_name, footer, graph_of, ranked, symbol_body, top_body};
 #[path = "code_search_trace/routes.rs"]
 mod routes;
@@ -123,6 +128,8 @@ pub(crate) struct Scope<'a> {
     /// Every indexed path the scope admits, listed once per answer.
     admitted_paths: OnceCell<Vec<String>>,
     trace_meta: RefCell<TraceMeta>,
+    /// The files the block being rendered names.
+    recorder: Recorder,
 }
 
 impl<'a> Scope<'a> {
@@ -145,7 +152,37 @@ impl<'a> Scope<'a> {
             allowed_cache: RefCell::default(),
             admitted_paths: OnceCell::new(),
             trace_meta: RefCell::default(),
+            recorder: Recorder::default(),
         }
+    }
+
+    /// `rel` as the answer shows it, recorded as named by the block being rendered. Every file an answer names is
+    /// written through here or noted beside its text.
+    pub(crate) fn shown(&self, role: PathRole, under: &str, rel: &str) -> String {
+        self.recorder.note(role, rel);
+        shown_path(under, rel)
+    }
+
+    pub(crate) fn note(&self, role: PathRole, rel: &str) {
+        self.recorder.note(role, rel);
+    }
+
+    pub(crate) fn absorb(&self, provenance: Provenance) {
+        self.recorder.absorb(provenance);
+    }
+
+    /// What `render` makes, and every file it named.
+    pub(crate) fn capture<T>(&self, render: impl FnOnce() -> T) -> (T, Provenance) {
+        self.recorder.capture(render)
+    }
+
+    /// [`Scope::capture`] for a block rendered across several statements; each open is closed once.
+    pub(crate) fn open_block(&self) {
+        self.recorder.open();
+    }
+
+    pub(crate) fn close_block(&self) -> Provenance {
+        self.recorder.close()
     }
 
     pub(crate) fn with_glob(mut self, glob: Option<&'a CompiledGlobFilter>) -> Self {
@@ -252,7 +289,7 @@ impl<'a> Scope<'a> {
         if let Some(known) = self.allowed_cache.borrow().get(rel).copied() {
             return known;
         }
-        let allowed = search.validate_path(rel, self.policy).is_ok();
+        let allowed = !is_denied_secret_path(rel) && search.validate_path(rel, self.policy).is_ok();
         self.allowed_cache
             .borrow_mut()
             .insert(rel.to_owned(), allowed);
@@ -266,25 +303,29 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn maybe_ingest_scip(search: &WorkspaceCodeSearch, scope: &Scope<'_>) {
-    let Ok(path) = search.validate_path("index.scip", scope.policy) else {
-        return;
+/// The workspace's compiler index, whose edges a trace takes in where there is one.
+const SCIP_INDEX: &str = "index.scip";
+
+/// Whether the index holds the edges of the [`SCIP_INDEX`] on disk now.
+fn maybe_ingest_scip(search: &WorkspaceCodeSearch, scope: &Scope<'_>) -> bool {
+    let Ok(path) = search.validate_path(SCIP_INDEX, scope.policy) else {
+        return false;
     };
     let Ok(Some(stat)) = scope.fs.stat(&path) else {
-        return;
+        return false;
     };
     if stat.path != path || stat.dir || stat.size > MAX_SCIP_BYTES as u64 {
-        return;
+        return false;
     }
     let policy = scope.policy.map(|p| (&p.read_denies, &p.read_exceptions));
     let key = match scope.glob {
         Some(glob) => serde_json::to_vec(&(scope.prefix, scope.gone, policy, glob.cache_key())),
         None => serde_json::to_vec(&(scope.prefix, scope.gone, policy)),
     };
-    let Ok(key) = key else { return };
+    let Ok(key) = key else { return false };
     let scope_key = toshi_code_search::sha256::sha256_hex(&key);
     if search.scip_already_ingested(&stat.digest, &scope_key) {
-        return;
+        return true;
     }
     if let Ok(contents) = scope.fs.read(&path)
         && contents.digest == stat.digest
@@ -292,7 +333,9 @@ fn maybe_ingest_scip(search: &WorkspaceCodeSearch, scope: &Scope<'_>) {
         search.ingest_scip_bytes(&contents.bytes, &stat.digest, &scope_key, |p| {
             scope.allows(search, p)
         });
+        return true;
     }
+    false
 }
 
 /// `mode: "trace"`'s answer: each hit's matched definition as `path:start-end [kind name]`, then its lines whole
@@ -315,6 +358,7 @@ pub(crate) fn format_trace(
     format_trace_with_options(search, hits, query, under, scope, TraceOptions::default())
 }
 
+#[cfg(test)]
 pub(crate) fn format_trace_with_options(
     search: &WorkspaceCodeSearch,
     hits: &[SearchHit],
@@ -323,30 +367,43 @@ pub(crate) fn format_trace_with_options(
     scope: &Scope<'_>,
     options: TraceOptions,
 ) -> String {
-    maybe_ingest_scip(search, scope);
-    let out = if let Some(to) = scope.trace_meta.borrow().route_to.clone() {
-        routes::format_route(search, query, &to, under, scope)
+    let mut out = trace_answer(search, hits, query, under, scope, options, TRACE_MAX_BYTES);
+    out.sanitize(super::format::sanitize_owned);
+    out.text()
+}
+
+/// [`format_trace`] as blocks, one per definition, in at most `max_bytes` where its parts can be trimmed to it.
+pub(crate) fn trace_answer(
+    search: &WorkspaceCodeSearch,
+    hits: &[SearchHit],
+    query: &str,
+    under: &str,
+    scope: &Scope<'_>,
+    options: TraceOptions,
+    max_bytes: usize,
+) -> Answer {
+    let compiler_edges = maybe_ingest_scip(search, scope);
+    let mut out = if let Some(to) = scope.trace_meta.borrow().route_to.clone() {
+        let (route, provenance) =
+            scope.capture(|| routes::format_route(search, query, &to, under, scope));
+        Answer::of(route, provenance)
     } else if looks_like_unified_diff(query) {
-        format_removed_symbols(search, query, under, scope)
-    } else if let Some(impact) = format_file_impact(search, query, under, scope) {
+        removed_symbols(search, query, under, scope)
+    } else if let Some(impact) = file_impact(search, query, under, scope) {
         impact
     } else {
         let meta = scope.trace_meta.borrow().clone();
         if let Some(limit) = meta.downgrade_to_search {
             if hits.is_empty() {
-                String::new()
+                Answer::default()
             } else {
                 let args = CodeSearchArgs {
                     query: query.to_owned(),
                     limit: u64::try_from(limit).ok(),
                     ..CodeSearchArgs::default()
                 };
-                let ranked = super::format_ranked(search, &args, hits, under, scope);
-                if ranked.is_empty() {
-                    String::new()
-                } else {
-                    fit_trace_bytes(format!("{DOWNGRADE_NOTE}\n\n{ranked}"))
-                }
+                let ranked = super::format::render_ranked(search, &args, hits, under, scope);
+                introduced(&format!("{DOWNGRADE_NOTE}\n\n"), ranked)
             }
         } else {
             let mut notes = String::new();
@@ -366,7 +423,7 @@ pub(crate) fn format_trace_with_options(
                 query,
                 under,
                 scope,
-                TRACE_MAX_BYTES,
+                max_bytes,
                 TraceContext {
                     notes: &notes,
                     meta: &meta,
@@ -388,19 +445,34 @@ pub(crate) fn format_trace_with_options(
             }
         }
     };
-    let out = if out.is_empty()
+    if out.is_empty()
         && scope.trace_meta.borrow().route_to.is_none()
         && !looks_like_unified_diff(query)
     {
-        super::skeleton::enoent::trace_no_match(search, query, under, scope).unwrap_or_default()
-    } else {
-        out
-    };
-    super::format::sanitize_owned(out)
+        let (hint, provenance) =
+            scope.capture(|| super::skeleton::enoent::trace_no_match(search, query, under, scope));
+        out = Answer::of(hint.unwrap_or_default(), provenance);
+    }
+    if compiler_edges && let Some(first) = out.blocks.first_mut() {
+        first.provenance.note(PathRole::Metadata, SCIP_INDEX);
+    }
+    out
+}
+
+/// `answer` after `note`, in at most [`TRACE_MAX_BYTES`]; empty where the answer is.
+fn introduced(note: &str, answer: Answer) -> Answer {
+    if answer.is_empty() {
+        return answer;
+    }
+    let mut out = Answer::plain(note);
+    out.append(answer);
+    out.cut_to_lines(TRACE_MAX_BYTES);
+    out
 }
 
 /// The definitions in defs rendered as a trace answer within max_bytes (never past TRACE_MAX_BYTES), or
 /// empty where nothing renders: no lexical fallback, which is format_trace's alone.
+#[cfg(test)]
 pub(crate) fn format_trace_defs(
     search: &WorkspaceCodeSearch,
     defs: &[SearchHit],
@@ -409,7 +481,21 @@ pub(crate) fn format_trace_defs(
     scope: &Scope<'_>,
     max_bytes: usize,
 ) -> String {
-    super::format::sanitize_owned(render_trace_defs(
+    let mut out = trace_defs_answer(search, defs, query, under, scope, max_bytes);
+    out.sanitize(super::format::sanitize_owned);
+    out.text()
+}
+
+/// [`format_trace_defs`] as blocks.
+pub(crate) fn trace_defs_answer(
+    search: &WorkspaceCodeSearch,
+    defs: &[SearchHit],
+    query: &str,
+    under: &str,
+    scope: &Scope<'_>,
+    max_bytes: usize,
+) -> Answer {
+    render_trace_defs(
         search,
         defs,
         query,
@@ -423,7 +509,7 @@ pub(crate) fn format_trace_defs(
             caller_check_cap: SEARCH_CALLER_CHECK_CONFIRM_CAP,
             options: TraceOptions::default(),
         },
-    ))
+    )
 }
 
 struct TraceContext<'a> {
@@ -442,7 +528,7 @@ fn render_trace_defs(
     scope: &Scope<'_>,
     max_bytes: usize,
     context: TraceContext<'_>,
-) -> String {
+) -> Answer {
     let TraceContext {
         notes,
         meta,
@@ -484,14 +570,16 @@ fn render_trace_defs(
     } else {
         total_defs
     };
-    let namesake = super::format::disambig::format_namesake_table(
-        search,
-        hits,
-        &confirmed,
-        display_total,
-        under,
-        scope,
-    );
+    let (namesake, namesake_paths) = scope.capture(|| {
+        super::format::disambig::format_namesake_table(
+            search,
+            hits,
+            &confirmed,
+            display_total,
+            under,
+            scope,
+        )
+    });
     let mut trailer = notes.to_owned();
     if !meta.single_query_defs.is_empty() && total_defs > hits.len() {
         let overflow_dirs = rank::overflow_group_dirs(
@@ -536,8 +624,13 @@ fn render_trace_defs(
     let budget = max_bytes.saturating_sub(
         trailer.len() + if count > 1 { TRACE_TRAILER_BYTES } else { 0 } + prefix.len() + prefix_sep,
     );
-    let (mut text, mut targets) = (String::new(), Vec::new());
+    let (mut text, mut targets) = (Answer::default(), Vec::new());
     let mut rendered_any_def = false;
+    // The namesake table shares the answer's path budget with the definitions after it.
+    let fits = |text: &Answer, more: &Provenance| {
+        let held = text.blocks.iter().map(|block| &block.provenance);
+        distinct_paths(held.chain([&namesake_paths, more])) <= MAX_REFERENCED_PATHS
+    };
     for (at, (hit, symbol)) in defs.into_iter().enumerate() {
         let remaining = count - at;
         let avail = budget.saturating_sub(text.len());
@@ -546,11 +639,19 @@ fn render_trace_defs(
         let block_room = max_room.saturating_sub(sep);
         let fit = view.block_within(hit, symbol, rendered_any_def.then_some(block_room));
         let fitted = match fit {
-            BlockFit::Ready(block) if count == 1 => Some(block.fit(max_room)),
+            BlockFit::Ready(block) if count == 1 => {
+                let whole = block.len();
+                let (block, graph) = block.fit(max_room);
+                // Trimmed to its caller's cap, not to the shape every trace has.
+                text.truncated |= max_bytes < TRACE_MAX_BYTES && block.text.len() < whole;
+                Some((block, graph))
+            }
             BlockFit::Ready(block) => {
+                let whole = block.len();
                 let fair_cap = (avail / remaining).max(MIN_MULTI_DEF_BYTES).min(block_room);
                 let (rendered, graph) = block.fit_shared(fair_cap, block_room, !rendered_any_def);
-                if !rendered_any_def || sep + rendered.len() <= max_room {
+                text.truncated |= max_bytes < TRACE_MAX_BYTES && rendered.text.len() < whole;
+                if !rendered_any_def || sep + rendered.text.len() <= max_room {
                     Some((rendered, graph))
                 } else {
                     None
@@ -558,8 +659,15 @@ fn render_trace_defs(
             }
             BlockFit::Missing => continue,
             BlockFit::OverBudget => None,
-        };
+        }
+        .filter(|(block, _)| fits(&text, &block.provenance));
         let Some((block, graph)) = fitted else {
+            text.truncated = true;
+            let mut provenance = Provenance::default();
+            provenance.note(PathRole::Primary, &hit.path);
+            if !fits(&text, &provenance) {
+                break;
+            }
             let kind = format!("{:?}", symbol.kind).to_lowercase();
             let (shown, start, end) = (
                 shown_path(under, &hit.path),
@@ -568,40 +676,49 @@ fn render_trace_defs(
             );
             let sym_label = display_symbol_name(search, &hit.path, symbol);
             let head = format!("{shown}:{start}-{end} [{kind} {sym_label}]");
-            if rendered_any_def || prefix.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&format!("{}{STUB_NOTE}", clip(&head, LINE_BYTES)));
+            let lead = if rendered_any_def || prefix.is_empty() {
+                "\n"
+            } else {
+                ""
+            };
+            text.push(
+                format!("{lead}{}{STUB_NOTE}", clip(&head, LINE_BYTES)),
+                provenance,
+            );
             rendered_any_def = true;
             continue;
         };
+        let mut block = block;
+        block.provenance.seed = super::format::seed_of(search, &hit.path, symbol);
         if rendered_any_def {
-            text.push('\n');
+            block.text.insert(0, '\n');
         }
-        text.push_str(&block);
+        text.push(block.text, block.provenance);
         rendered_any_def = true;
         test_targets(&graph, &mut targets);
     }
     if !rendered_any_def {
-        return String::new();
+        return Answer::default();
     }
     if count > 1 && options.direction != TraceDirection::Callees {
-        let verify = verify_commands(search, &targets, scope);
+        let (verify, provenance) = scope.capture(|| verify_commands(search, &targets, scope));
         if !verify.is_empty()
+            && fits(&text, &provenance)
             && prefix.len() + prefix_sep + text.len() + 1 + verify.len() + trailer.len()
                 <= max_bytes
         {
-            text.push('\n');
-            text.push_str(&verify);
+            text.push(format!("\n{verify}"), provenance);
         }
     }
-    text.push_str(&trailer);
-    let out = if prefix.is_empty() {
-        text
-    } else {
-        format!("{prefix}\n{text}")
-    };
-    fit_trace_bytes_at(out, max_bytes)
+    // A block of its own: what it counts is only true below every definition it follows.
+    text.push(trailer, Provenance::default());
+    let mut out = Answer::default();
+    if !prefix.is_empty() {
+        out.push(format!("{prefix}\n"), namesake_paths.clone());
+    }
+    out.append(text);
+    out.cut_to_lines(max_bytes);
+    out
 }
 
 /// The best definitions of tokens for an auto-locate answer: at most DEFS_PER_TOKEN per token, every
@@ -684,9 +801,9 @@ fn lexical_fallback(
     limit: usize,
     under: &str,
     scope: &Scope<'_>,
-) -> String {
+) -> Answer {
     if is_excluded_indexed_file(search, query, under, scope) {
-        return String::new();
+        return Answer::default();
     }
     let mut fallback_hits = super::glob::kept_hits(
         search,
@@ -698,28 +815,25 @@ fn lexical_fallback(
         scope.glob,
     );
     if fallback_hits.is_empty() {
-        return String::new();
+        return Answer::default();
     }
     scope.confirm(search, fallback_hits.iter().map(|hit| hit.path.as_str()));
     fallback_hits.retain(|hit| scope.allows(search, &hit.path) && scope.read_back_ok(&hit.path));
     if fallback_hits.is_empty() {
-        return String::new();
+        return Answer::default();
     }
     let args = CodeSearchArgs {
         query: query.to_owned(),
         limit: u64::try_from(limit).ok(),
         ..CodeSearchArgs::default()
     };
-    let ranked = super::format_ranked(search, &args, &fallback_hits, under, scope);
-    if ranked.is_empty() {
-        return String::new();
-    }
+    let ranked = super::format::render_ranked(search, &args, &fallback_hits, under, scope);
     let single_line: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
     let shown_query = clip(&single_line, LINE_BYTES / 2);
     let header = format!(
         "No exact symbol definitions for {shown_query}; showing ranked lexical matches (fallback):"
     );
-    fit_trace_bytes(format!("{header}\n\n{ranked}"))
+    introduced(&format!("{header}\n\n"), ranked)
 }
 
 /// `text` capped to [`TRACE_MAX_BYTES`] bytes.
@@ -760,6 +874,9 @@ struct DefView<'s, 'a> {
     options: TraceOptions,
 }
 
+/// How a `caller_check:` headline writes the path of a site.
+type ShowPath<'a> = &'a dyn Fn(&str) -> String;
+
 enum BlockFit {
     Ready(Box<Block>),
     OverBudget,
@@ -786,11 +903,15 @@ impl DefView<'_, '_> {
         };
         let kind = format!("{:?}", symbol.kind).to_lowercase();
         let sym_label = display_symbol_name(search, &hit.path, symbol);
-        let mut head = format!(
-            "{}:{start}-{end} [{kind} {sym_label}]\n",
-            shown_path(under, &hit.path)
-        );
-        head.push_str(&impls_line(search, symbol, under, scope));
+        let head: RenderedBlock = scope
+            .capture(|| {
+                let shown = scope.shown(PathRole::Primary, under, &hit.path);
+                format!(
+                    "{shown}:{start}-{end} [{kind} {sym_label}]\n{}",
+                    impls_line(search, symbol, under, scope)
+                )
+            })
+            .into();
         let body = format!("{body}\n");
         let graph = graph_of(
             search,
@@ -799,8 +920,8 @@ impl DefView<'_, '_> {
             depth::graph_caps(self.options.direction),
             scope,
         );
-        let footer = footer(search, &graph, under, scope);
-        if max_room.is_some_and(|room| head.len() + callers_line_len(&footer) >= room) {
+        let footer = footer_lines(search, SymbolKind::Function, &graph, under, scope);
+        if max_room.is_some_and(|room| head.text.len() + callers_line_len(&footer) >= room) {
             return BlockFit::OverBudget;
         }
         let explicit_depth = self.options.depth.is_some()
@@ -816,10 +937,16 @@ impl DefView<'_, '_> {
                 self.options,
             )
         } else {
-            String::new()
+            Vec::new()
         };
         let callees_only = self.options.direction == TraceDirection::Callees;
         let cap = self.caller_check_cap;
+        let headline = |line: &dyn Fn(ShowPath<'_>) -> String| {
+            scope.capture(|| {
+                let shown = |p: &str| scope.shown(PathRole::Evidence, under, p);
+                format!("{}\n", line(&shown))
+            })
+        };
         let (caller_check, packed, frontier_details) = match self.detail {
             _ if callees_only => Default::default(),
             Detail::Full => {
@@ -831,12 +958,14 @@ impl DefView<'_, '_> {
                         search, scope, &hit.path, symbol, &graph, cap,
                     ),
                 };
-                let headline = format!("{}\n", multi.format_line(|p| shown_path(under, p)));
+                let headline = headline(&|shown| multi.format_line(shown));
                 let frontier_rep = multi.frontier_report();
-                let structured =
-                    build_structured_frontier(search, scope, frontier_rep, &graph, under);
-                let details = format_frontier_section(&structured, MAX_FRONTIER_BYTES_FULL);
-                let budget = CALLER_CHECK_RESERVE_BYTES.saturating_sub(headline.len());
+                let details = scope.capture(|| {
+                    let structured =
+                        build_structured_frontier(search, scope, frontier_rep, &graph, under);
+                    format_frontier_section(&structured, MAX_FRONTIER_BYTES_FULL)
+                });
+                let budget = CALLER_CHECK_RESERVE_BYTES.saturating_sub(headline.0.len());
                 let packed = pack_trace_snippets(
                     search,
                     scope,
@@ -856,9 +985,12 @@ impl DefView<'_, '_> {
                         search, scope, &hit.path, symbol, &graph, cap,
                     ),
                 };
-                let headline = format!("{}\n", report.format_line(|p| shown_path(under, p)));
-                let structured = build_structured_frontier(search, scope, &report, &graph, under);
-                let details = format_frontier_section(&structured, MAX_FRONTIER_BYTES_MEDIUM);
+                let headline = headline(&|shown| report.format_line(shown));
+                let details = scope.capture(|| {
+                    let structured =
+                        build_structured_frontier(search, scope, &report, &graph, under);
+                    format_frontier_section(&structured, MAX_FRONTIER_BYTES_MEDIUM)
+                });
                 let packed = pack_trace_snippets(
                     search,
                     scope,
@@ -870,33 +1002,35 @@ impl DefView<'_, '_> {
                 (headline, packed, details)
             }
             Detail::Outline => {
-                let headline = match cap {
+                let headline = scope.capture(|| match cap {
                     MAX_CONFIRM_FILES => {
                         caller_check_line(search, scope, &hit.path, symbol, &graph, under)
                     }
                     _ => caller_check_line_with_cap(
                         search, scope, &hit.path, symbol, &graph, under, cap,
                     ),
-                };
-                (headline, Default::default(), String::new())
+                });
+                (headline, Default::default(), Default::default())
             }
         };
         let verify = if !callees_only && self.detail == Detail::Full {
-            verify_lines(search, &graph, scope)
+            scope.capture(|| verify_lines(search, &graph, scope))
         } else {
-            String::new()
+            Default::default()
         };
         BlockFit::Ready(Box::new(Block {
             head,
             body,
             footer,
             depth2,
-            compact_sites: packed.compact_sites,
-            context_snippets: packed.context_snippets,
-            open_snippets_only: packed.open_snippets_only,
-            caller_check,
-            frontier_details,
-            verify,
+            compact_sites: (packed.compact_sites, packed.compact_paths).into(),
+            context_snippets: (packed.context_snippets, packed.context_paths).into(),
+            open_snippets_only: packed
+                .open_snippets_only
+                .map(|open| (open, packed.open_paths).into()),
+            caller_check: caller_check.into(),
+            frontier_details: frontier_details.into(),
+            verify: verify.into(),
             graph,
         }))
     }
@@ -1000,6 +1134,25 @@ fn verify_commands(
     let commands =
         test_reports::build_verify_commands(&memo_fs, scope.policy, root, index, targets);
     let lines = test_reports::format_verify_lines(&commands, MAX_VERIFY_COMMANDS);
+    if !lines.is_empty() {
+        for target in commands
+            .iter()
+            .take(MAX_VERIFY_COMMANDS)
+            .flat_map(|command| &command.targets)
+        {
+            scope.note(PathRole::Evidence, &target.rel_path);
+        }
+        // The reports that ordered the commands and the manifests that named their runners.
+        for report in index.reports() {
+            scope.note(PathRole::Metadata, &report.report_path);
+        }
+        let reads = memo_fs.reads.borrow();
+        for (at, _) in reads.iter().filter(|(_, read)| read.is_ok()) {
+            if let Some(rel) = path::below(root, at) {
+                scope.note(PathRole::Metadata, rel);
+            }
+        }
+    }
     lines
         .iter()
         .map(|line| format!("{}\n", clip(line, LINE_BYTES)))

@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 use crate::workspace::parse_cache::{content_hash, content_hash_hex};
+use crate::workspace::{ReadPolicy, check_read};
 
 use crate::disk::code_search_prewarm::open_dir_nofollow;
 use crate::disk::{OPEN_FILE, OPEN_FOLDER, open_at};
@@ -140,14 +141,30 @@ fn read_git_dirs(root: &Path, root_fd: &OwnedFd, file_type: libc::mode_t) -> Opt
 impl GitIndexSnapshot {
     /// Load `<gitdir>/index` for `root` without taking any lock or writing to `.git/`.
     /// Returns `None` if not a git repo, if the index uses split-index (`link`), or on any parse/security refusal.
+    #[cfg(test)]
     pub(crate) fn load(root: &Path) -> Option<Self> {
+        Self::load_readable(root, None)
+    }
+
+    /// [`GitIndexSnapshot::load`] for a caller under `policy`: `None` where it refuses the index under any of its
+    /// names, told before anything is opened, and no `.gitattributes` it refuses is read.
+    pub(crate) fn load_readable(root: &Path, policy: Option<&ReadPolicy>) -> Option<Self> {
         let real_root = std::fs::canonicalize(root).ok()?;
         let (dirs, worktree) = find_worktree(&real_root)?;
         let subdir = real_root.strip_prefix(worktree).ok()?.to_str()?;
+        // As the worktree names it, as its git folder does, and where it really is.
+        let index = dirs.gitdir.join("index");
+        let real_index = index.canonicalize().ok();
+        for name in [Some(worktree.join(".git/index")), Some(index), real_index]
+            .iter()
+            .flatten()
+        {
+            check_read(policy, &name.to_string_lossy()).ok()?;
+        }
         let gitdir_fd = open_dir_nofollow(&dirs.gitdir).ok()?;
         let commondir_fd = open_dir_nofollow(&dirs.commondir).ok()?;
         // Disable shared OID->SHA256 shortcut if smudge/CRLF/encoding filters are configured in repo/worktree.
-        if has_working_tree_filters(&real_root, worktree, &gitdir_fd, &commondir_fd) {
+        if has_working_tree_filters(&real_root, worktree, &gitdir_fd, &commondir_fd, policy) {
             return None;
         }
         let oid_len = detect_oid_len(&commondir_fd);
@@ -464,6 +481,7 @@ fn has_working_tree_filters(
     worktree: &Path,
     gitdir_fd: &OwnedFd,
     commondir_fd: &OwnedFd,
+    policy: Option<&ReadPolicy>,
 ) -> bool {
     let check_file =
         |dir: &OwnedFd, name: &str, pred: fn(&str) -> bool| match read_optional_regular_text(
@@ -491,6 +509,10 @@ fn has_working_tree_filters(
         }
     }
     for dir in root.ancestors() {
+        // Refused, it isn't read and its filters can't be ruled out: digests then come from the files themselves.
+        if check_read(policy, &dir.join(".gitattributes").to_string_lossy()).is_err() {
+            return true;
+        }
         let Ok(fd) = open_dir_nofollow(dir) else {
             return true;
         };
@@ -1104,6 +1126,22 @@ mod tests {
         assert_eq!(snapshot.entry_count(), 1);
         let st = fstat_fd(&File::open(source).unwrap()).unwrap();
         assert!(snapshot.clean_oid("src/lib.rs", &st).is_some());
+        let under = |entry: String| {
+            let policy = ReadPolicy {
+                read_denies: vec![entry],
+                ..Default::default()
+            };
+            GitIndexSnapshot::load_readable(&sub, Some(&policy))
+        };
+        let at = repo.0.to_str().unwrap();
+        for denied in [
+            format!("{at}/.git/index"),
+            format!("{at}/.git/**"),
+            "**/.git/**".to_owned(),
+        ] {
+            assert!(under(denied.clone()).is_none(), "{denied}");
+        }
+        assert!(under(format!("{at}/private/**")).is_some());
         std::fs::write(repo.0.join(".gitattributes"), "*.rs filter=lfs\n").unwrap();
         assert!(GitIndexSnapshot::load(&sub).is_none());
     }
@@ -1189,6 +1227,17 @@ mod tests {
         let snap = GitIndexSnapshot::load(&linked_wt).expect("real linked worktree index parses");
         assert_eq!(snap.repo_id, main_dirs.repo_id);
         assert_eq!(snap.entry_count(), 1);
+        // Refused as the linked worktree names its index or as the git folder that holds it does.
+        for denied in [linked_wt.join(".git"), linked_dirs.gitdir.join("index")] {
+            let policy = ReadPolicy {
+                read_denies: vec![denied.to_str().unwrap().to_owned()],
+                ..Default::default()
+            };
+            assert!(
+                GitIndexSnapshot::load_readable(&linked_wt, Some(&policy)).is_none(),
+                "{denied:?}"
+            );
+        }
         // `info/attributes` with working-tree-encoding disables the shared OID shortcut across worktrees.
         let info_dir = main_dirs.commondir.join("info");
         std::fs::create_dir_all(&info_dir).unwrap();

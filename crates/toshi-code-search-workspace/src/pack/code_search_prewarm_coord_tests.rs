@@ -69,7 +69,7 @@ impl Coordinator {
 }
 
 impl PrewarmCoordinator for Coordinator {
-    fn lookup_ready(&self, root: &str) -> Option<Index> {
+    fn lookup_ready(&self, root: &str, _: Option<&ReadPolicy>) -> Option<Index> {
         assert_eq!(root, "/w");
         self.lookups.fetch_add(1, Ordering::Relaxed);
         match &self.publication {
@@ -78,7 +78,12 @@ impl PrewarmCoordinator for Coordinator {
         }
     }
 
-    fn wait_or_cancel_in_flight(&self, root: &str, cancel: &dyn Fn() -> bool) -> Option<Index> {
+    fn wait_or_cancel_in_flight(
+        &self,
+        root: &str,
+        _: Option<&ReadPolicy>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<Index> {
         assert_eq!(root, "/w");
         assert!(!cancel());
         self.waits.fetch_add(1, Ordering::Relaxed);
@@ -109,12 +114,17 @@ fn edit_invalidates_the_ready_pool_before_searching_a_new_file() {
             self.0.lock().unwrap().take();
         }
 
-        fn lookup_ready(&self, root: &str) -> Option<Index> {
+        fn lookup_ready(&self, root: &str, _: Option<&ReadPolicy>) -> Option<Index> {
             assert_eq!(root, "/repo");
             self.0.lock().unwrap().clone()
         }
 
-        fn wait_or_cancel_in_flight(&self, _: &str, _: &dyn Fn() -> bool) -> Option<Index> {
+        fn wait_or_cancel_in_flight(
+            &self,
+            _: &str,
+            _: Option<&ReadPolicy>,
+            _: &dyn Fn() -> bool,
+        ) -> Option<Index> {
             None
         }
     }

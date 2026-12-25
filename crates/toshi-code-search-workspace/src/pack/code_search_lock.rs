@@ -25,6 +25,7 @@ use crate::code_search::{
     FlightTarget, PreparedEdit, SearchHit, WorkspaceCodeSearch, edited_target,
 };
 use crate::git_history::{DiffSpec, GitHistoryProvider};
+use toshi_code_search::engine::is_denied_secret_path;
 
 /// How many times one answer ranks again because the index changed between its ranking and its answer or its
 /// refresh, before it answers from an index of the folder made through `fs` for the call alone.
@@ -62,6 +63,7 @@ pub(super) struct Selection {
     pub(super) glob: Option<CompiledGlobFilter>,
     diff_spec: Option<DiffSpec>,
     history: Option<Arc<dyn GitHistoryProvider>>,
+    policy: Option<ReadPolicy>,
     last_diff: RefCell<Option<(String, DiffSource)>>,
 }
 
@@ -71,6 +73,7 @@ impl Selection {
         search: &RwLock<WorkspaceCodeSearch>,
         workspace: &str,
         folder: &str,
+        policy: Option<&ReadPolicy>,
     ) -> Result<(Self, Option<String>), FsError> {
         let glob = args
             .glob
@@ -91,6 +94,7 @@ impl Selection {
             glob,
             diff_spec,
             history,
+            policy: policy.cloned(),
             last_diff: RefCell::default(),
         };
         Ok((selection, shared))
@@ -124,15 +128,21 @@ impl Selection {
         {
             return source.clone();
         }
-        let source = DiffSource::Fetched(
-            self.history
-                .as_ref()
-                .and_then(|g| g.unified_diff_spec(root, spec)),
-        );
+        let source = DiffSource::Fetched(self.history.as_ref().and_then(|g| {
+            g.unified_diff_readable(root, spec, &|rel| {
+                history_path_readable(root, rel, self.policy.as_ref())
+            })
+        }));
         self.last_diff
             .replace(Some((root.to_owned(), source.clone())));
         source
     }
+}
+
+/// Whether a diff of `root` may name the root-relative `rel`: never a secret file, nor one `policy` refuses.
+pub(super) fn history_path_readable(root: &str, rel: &str, policy: Option<&ReadPolicy>) -> bool {
+    !is_denied_secret_path(rel)
+        && sandbox_fs::check_read(policy, &format!("{}/{rel}", root.trim_end_matches('/'))).is_ok()
 }
 
 /// How [`answer_from`] holds an index: the folder its paths are shown below (`""` for none), whether a cold walk of
@@ -635,10 +645,12 @@ pub(super) fn prepare_refresh(
                 Ok(()) => edited_target(fs, root, &at, policy),
                 Err(error) => EditedTarget::Unknown(error.to_string()),
             };
-            Drift::Text(
-                prep.prepare(&at, String::from_utf8_lossy(&bytes).into_owned()),
-                target,
-            )
+            // Only a file still in place and readable is parsed, or its parse cached; any other is dropped unread.
+            let text = match target {
+                EditedTarget::Here => String::from_utf8_lossy(&bytes).into_owned(),
+                _ => String::new(),
+            };
+            Drift::Text(prep.prepare(&at, text), target)
         })
         .collect()
 }

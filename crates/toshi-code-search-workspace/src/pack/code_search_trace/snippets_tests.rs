@@ -434,19 +434,19 @@ fn two_phase_block_fit_sheds_snippets_before_compact_sites_and_gradual_packing_a
         Block {
         head: "src/lib.rs:1-3 [function target_op]\n".into(),
         body: "1: pub fn target_op() {}\n".into(),
-        footer: "callers: src/small1.rs:2 s1\n".into(),
-        depth2: String::new(),
+        footer: vec![("callers: src/small1.rs:2 s1\n".into(), Default::default())],
+        depth2: Vec::new(),
         compact_sites: "  src/small1.rs:2 | target_op()\n  src/small2.rs:2 | target_op()\n".into(),
         context_snippets: "open_frontier_context:\n  [function_value/value_ref] src/v.rs:2\n    2| target_op\ncaller_context:\n  src/small1.rs:2 s1\n    1| pub fn s1() {\n  > 2|     target_op();\n    3| }\n".into(),
         open_snippets_only: Some("open_frontier_context:\n  [function_value/value_ref] src/v.rs:2\n    2| target_op\n".into()),
         caller_check: "caller_check: partial (d1; open frontier: function_value; sites: src/v.rs:2)\n".into(),
         frontier_details: "open_frontier (1 group; certified: 2 callers, 0 tests):\n  [function_value] value_ref (1): src/v.rs:2\n".into(),
-        verify: String::new(),
+        verify: Default::default(),
         graph: SymbolGraph::default(),
     }
     };
     let step1_room = mk_block().len() - 40;
-    let (step1, _) = mk_block().fit(step1_room);
+    let step1 = mk_block().fit(step1_room).0.text;
     assert!(
         step1.contains("open_frontier_context:"),
         "open snippets survive step 1:\n{step1}"
@@ -461,7 +461,7 @@ fn two_phase_block_fit_sheds_snippets_before_compact_sites_and_gradual_packing_a
     );
 
     let step2_room = step1.len() - 40;
-    let (step2, _) = mk_block().fit(step2_room);
+    let step2 = mk_block().fit(step2_room).0.text;
     assert!(
         !step2.contains("open_frontier_context:"),
         "open snippets shed in step 2:\n{step2}"

@@ -119,7 +119,6 @@ fn only_the_root_ignore_file_is_readable_outside_the_lease() {
         requested_root: root.to_owned(),
         real_root: root.to_owned(),
         search_root: &prefix,
-        reads: RefCell::default(),
     };
     for file in [".gitignore", "sub/keep.rs"] {
         checked.read(repo.join(file).to_str().unwrap()).unwrap();

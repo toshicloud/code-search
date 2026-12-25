@@ -37,6 +37,7 @@ pub use caller_check::multilevel::{
     CallerResolve, CallerTarget, LevelOpen, MultiLevelCallerCheck, is_docs_path, run_multilevel,
 };
 pub use caller_check::{CallerCheckReport, FrontierReason, FrontierSite};
+pub use ingest_guard::is_denied_secret_path;
 use compiler_edges::CompilerEdgeStore;
 pub use compiler_edges::{CompilerEdge, CompilerEdgeKind, EdgeSource};
 pub use scip_import::{MAX_SCIP_BYTES, ScipError};

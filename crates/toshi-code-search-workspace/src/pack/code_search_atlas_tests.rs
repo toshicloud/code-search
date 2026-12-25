@@ -150,7 +150,7 @@ fn broad_unicode_workspace_is_bounded_and_sanitized() {
     assert!(out.contains("子目录") && !out.contains('\u{202e}'));
     assert!(out.len() <= ATLAS_MAX_BYTES && out.ends_with('\n'));
     let mut long = "行文\n".repeat(700);
-    cut_to_lines(&mut long, ATLAS_MAX_BYTES);
+    super::super::cut_to_lines(&mut long, ATLAS_MAX_BYTES);
     assert!(long.len() <= ATLAS_MAX_BYTES && long.ends_with('\n'));
 }
 

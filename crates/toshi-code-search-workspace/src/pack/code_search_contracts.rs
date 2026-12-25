@@ -4,7 +4,8 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
-use super::{Scope, SearchHit, WorkspaceCodeSearch, clip, sanitize_owned, shown_path};
+use super::{Scope, SearchHit, WorkspaceCodeSearch, clip, sanitize_owned};
+use crate::pack::provenance::PathRole;
 
 macro_rules! re {
     ($pattern:literal) => {{
@@ -428,11 +429,7 @@ pub(super) fn format_query_contracts(
                     .entry(fact.kind)
                     .or_insert_with(|| (Vec::new(), Vec::new()));
                 let places = if fact.role == Defines { defs } else { reads };
-                places.push(format!(
-                    "{}:{}",
-                    clip(&shown_path(under, &fact.path), 140),
-                    fact.line
-                ));
+                places.push((fact.path, fact.line));
             }
         }
     }
@@ -444,10 +441,15 @@ pub(super) fn format_query_contracts(
         out.push_str(&format!("  {} {}\n", kind.label(), clip(key, 200)));
         for (role, places) in [("defines", defs), ("reads", reads)] {
             if !places.is_empty() {
-                out.push_str(&format!(
-                    "    {role}: {}\n",
-                    places.into_iter().take(3).collect::<Vec<_>>().join(", ")
-                ));
+                let shown: Vec<String> = places
+                    .into_iter()
+                    .take(3)
+                    .map(|(path, line)| {
+                        let at = scope.shown(PathRole::Evidence, under, &path);
+                        format!("{}:{line}", clip(&at, 140))
+                    })
+                    .collect();
+                out.push_str(&format!("    {role}: {}\n", shown.join(", ")));
             }
         }
     }

@@ -1,3 +1,4 @@
+use super::provenance::RenderedBlock;
 use crate::FsError;
 use serde_json::Value;
 
@@ -21,6 +22,8 @@ pub struct Done {
     pub sandbox: Option<String>,
     /// URI of untrusted external content; when `Some`, every emitted `Part` is stamped `source.untrusted = true`.
     pub untrusted_source_uri: Option<String>,
+    /// `text` as the blocks it was rendered in, each with every file it names; empty for a run that keeps none.
+    pub blocks: Vec<RenderedBlock>,
 }
 
 /// A file's bytes as a media part: an image or a PDF.

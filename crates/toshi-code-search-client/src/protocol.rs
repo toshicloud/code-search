@@ -1,5 +1,6 @@
 //! Standalone serde wire types and bounded newline-delimited JSON-RPC framing.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -66,8 +67,13 @@ impl RpcResponse {
                 "incompatible code search server: missing referenced_paths".into(),
             ));
         }
-        serde_json::from_value(value)
-            .map_err(|err| ClientError::Internal(format!("invalid code search reply: {err}")))
+        let reply: SearchReply = serde_json::from_value(value)
+            .map_err(|err| ClientError::Internal(format!("invalid code search reply: {err}")))?;
+        // Fail closed: text whose files can't all be told can't be authorized.
+        reply.verify_provenance().map_err(|why| {
+            ClientError::Internal(format!("incompatible code search server: {why}"))
+        })?;
+        Ok(reply)
     }
 
     pub(crate) fn into_git_snapshot_reply(self) -> Result<GitSnapshotReply, ClientError> {
@@ -113,7 +119,19 @@ pub struct SearchRequest {
     /// Session identifier used to scope warm state on the server.
     #[serde(default)]
     pub session_id: String,
-    /// Optional sandbox read policy restricting visible files.
+    /// The session's effective read exclusions, applied before any file is read or indexed. Entries may be absolute,
+    /// `~/`-rooted, workspace-relative or `**/` globs. Sessions share a warm index only under the same policy; `None`
+    /// names no policy, which is not leave to read everything, and is answered from an index of this session's own.
+    #[serde(default)]
+    pub sandbox: Option<SandboxReadPolicy>,
+}
+
+/// Parameters for a `prewarm` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmRequest {
+    /// Workspace directory to index in the background.
+    pub cwd: String,
+    /// The policy the walk runs under: the one later searches will carry. The server walks nothing without one.
     #[serde(default)]
     pub sandbox: Option<SandboxReadPolicy>,
 }
@@ -152,6 +170,106 @@ pub struct SearchReply {
     /// Structured hit seeds for follow-up navigation.
     #[serde(default)]
     pub hits: Vec<HitSeed>,
+    /// Which files each part of `text` names, recorded by the server as it rendered that part.
+    #[serde(default)]
+    pub provenance: SearchProvenance,
+}
+
+/// Version of [`SearchProvenance`] this client understands.
+pub const PROVENANCE_VERSION: u32 = 1;
+
+/// Structured provenance of a [`SearchReply`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchProvenance {
+    /// Format version, [`PROVENANCE_VERSION`].
+    #[serde(default)]
+    pub version: u32,
+    /// Whether the server vouches that every file named in the text is listed.
+    #[serde(default)]
+    pub complete: bool,
+    /// The blocks in order; their byte ranges cover the text without a gap.
+    #[serde(default)]
+    pub blocks: Vec<ProvenanceBlock>,
+}
+
+/// One block of a [`SearchReply`]'s text and the workspace-relative files it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceBlock {
+    /// Byte offset in the text where the block starts.
+    pub start: usize,
+    /// Byte offset just past its end.
+    pub end: usize,
+    /// Files the block shows.
+    #[serde(default)]
+    pub primary: Vec<String>,
+    /// Callers, callees, tests and intermediate hops.
+    #[serde(default)]
+    pub via: Vec<String>,
+    /// Files cited beside what it shows.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Manifests, reports and compiler indexes read to rank or explain it.
+    #[serde(default)]
+    pub metadata: Vec<String>,
+    /// The definition it shows, for follow-up navigation.
+    #[serde(default)]
+    pub hit: Option<HitSeed>,
+}
+
+impl ProvenanceBlock {
+    /// Every file the block names, under each role it has.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.primary
+            .iter()
+            .chain(&self.via)
+            .chain(&self.evidence)
+            .chain(&self.metadata)
+            .map(String::as_str)
+            .chain(self.hit.iter().map(|hit| hit.path.as_str()))
+    }
+}
+
+impl SearchReply {
+    /// `Ok` where the reply proves which files its text names: provenance of a known version that the server marks
+    /// complete, whose blocks cover the whole text and whose files are exactly `referenced_paths`.
+    /// [`crate::CodeSearchClient::search`] has already checked this for every reply it returns.
+    pub fn verify_provenance(&self) -> Result<(), String> {
+        let provenance = &self.provenance;
+        if provenance.version == 0 || !provenance.complete {
+            return Err("missing structured provenance".into());
+        }
+        if provenance.version != PROVENANCE_VERSION {
+            return Err(format!(
+                "provenance version {}; expected {PROVENANCE_VERSION}",
+                provenance.version
+            ));
+        }
+        let mut covered = 0;
+        for block in &provenance.blocks {
+            if block.start != covered || self.text.get(block.start..block.end).is_none() {
+                return Err("provenance blocks do not cover the text".into());
+            }
+            covered = block.end;
+        }
+        if covered != self.text.len() {
+            return Err("provenance blocks do not cover the text".into());
+        }
+        let named: BTreeSet<&str> = provenance
+            .blocks
+            .iter()
+            .flat_map(ProvenanceBlock::paths)
+            .collect();
+        let listed: BTreeSet<&str> = self.referenced_paths.iter().map(String::as_str).collect();
+        if named != listed
+            || self
+                .hits
+                .iter()
+                .any(|hit| !listed.contains(hit.path.as_str()))
+        {
+            return Err("referenced_paths differ from the provenance".into());
+        }
+        Ok(())
+    }
 }
 
 /// Parameters for an `outline` request.

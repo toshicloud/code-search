@@ -23,6 +23,7 @@ use crate::code_search::{
     CallerCheckReport, FrontierReason, GraphEdge, SymbolDef, SymbolGraph, SymbolKind,
     TransitiveCallerEdge, WorkspaceCodeSearch,
 };
+use crate::pack::provenance::{PathRole, Provenance};
 
 /// Maximum compact confirmed caller lines reserved in Phase 1 per detail tier.
 const MAX_COMPACT_CALLERS_FULL: usize = 15;
@@ -45,16 +46,17 @@ const MAX_OPEN_SNIPPETS_BYTES_MEDIUM: usize = 500;
 pub(super) fn format_thin_d2_sites(
     confirmed: &[(&TransitiveCallerEdge, String)],
     under: &str,
-) -> String {
-    let mut rows = String::new();
+    scope: &Scope<'_>,
+) -> Vec<(String, Provenance)> {
+    let mut rows = Vec::new();
     for (edge, text) in confirmed.iter().filter(|(edge, _)| !edge.is_test).take(3) {
         let suffix = format!(" // via {}", edge.via_callee);
         let clipped = clip(text.trim(), LINE_BYTES.saturating_sub(suffix.len()).max(32));
-        rows.push_str(&format!(
-            "  {}:{} | {clipped}{suffix}\n",
-            shown_path(under, &edge.path),
-            edge.line
-        ));
+        rows.push(scope.capture(|| {
+            scope.note(PathRole::Via, &edge.via_path);
+            let shown = scope.shown(PathRole::Via, under, &edge.path);
+            format!("  {shown}:{} | {clipped}{suffix}\n", edge.line)
+        }));
     }
     rows
 }
@@ -96,6 +98,10 @@ pub(super) struct PackedSnippets {
     pub(super) context_snippets: String,
     /// Step-down fallback containing ONLY open-frontier snippets (when both open & confirmed exist).
     pub(super) open_snippets_only: Option<String>,
+    /// The files each part above names.
+    pub(super) compact_paths: Provenance,
+    pub(super) context_paths: Provenance,
+    pub(super) open_paths: Provenance,
 }
 
 /// Narrowest symbol in `search.symbols_in(path)` whose `start_line..=end_line` contains `line`,
@@ -135,6 +141,7 @@ pub(super) fn pack_trace_snippets(
 
     // Phase 1: reserve 100% of compact confirmed caller lines first (deduped by path + line).
     let mut compact_sites = String::new();
+    let mut compact_paths = Provenance::default();
     let mut kept_callers: Vec<&GraphEdge> = Vec::new();
     let mut seen_callers: HashSet<(&str, usize)> = HashSet::new();
     let mut budget_dropped_compact = false;
@@ -167,6 +174,7 @@ pub(super) fn pack_trace_snippets(
             break;
         }
         compact_sites.push_str(&row);
+        compact_paths.note(PathRole::Via, &edge.path);
         kept_callers.push(edge);
     }
 
@@ -176,19 +184,21 @@ pub(super) fn pack_trace_snippets(
     if budget_dropped_compact || remaining == 0 {
         return PackedSnippets {
             compact_sites,
-            context_snippets: String::new(),
-            open_snippets_only: None,
+            compact_paths,
+            ..PackedSnippets::default()
         };
     }
 
     // Phase 2a: open-frontier & `FunctionValue` (`value_ref`) snippets FIRST.
     let open_budget = remaining.min(limits.open_snippet_cap);
-    let open_snippets = render_open_frontier_snippets(search, scope, report, under, open_budget);
+    let (open_snippets, open_paths) =
+        scope.capture(|| render_open_frontier_snippets(search, scope, report, under, open_budget));
 
     // Phase 2b: confirmed caller snippets SECOND, packed gradually across tiers.
     let confirmed_budget = remaining.saturating_sub(open_snippets.len());
-    let confirmed_snippets =
-        render_confirmed_caller_snippets(search, scope, &kept_callers, under, confirmed_budget);
+    let (confirmed_snippets, confirmed_paths) = scope.capture(|| {
+        render_confirmed_caller_snippets(search, scope, &kept_callers, under, confirmed_budget)
+    });
 
     let open_snippets_only = if !open_snippets.is_empty() && !confirmed_snippets.is_empty() {
         Some(open_snippets.clone())
@@ -197,11 +207,16 @@ pub(super) fn pack_trace_snippets(
     };
     let mut context_snippets = open_snippets;
     context_snippets.push_str(&confirmed_snippets);
+    let mut context_paths = open_paths.clone();
+    context_paths.absorb(confirmed_paths);
 
     PackedSnippets {
         compact_sites,
         context_snippets,
         open_snippets_only,
+        compact_paths,
+        context_paths,
+        open_paths,
     }
 }
 
@@ -281,6 +296,7 @@ fn render_open_frontier_snippets(
             continue;
         };
         if body.len() + block.len() <= body_budget {
+            scope.note(PathRole::Evidence, cluster.path);
             body.push_str(&block);
         }
     }
@@ -346,6 +362,7 @@ fn format_open_cluster(
 }
 
 struct CallerTiers {
+    path: String,
     wide: String,
     tight: String,
 }
@@ -375,7 +392,13 @@ fn render_confirmed_caller_snippets(
 
     let body_budget = budget - HEADER.len();
     let sum_wide: usize = built.iter().map(|t| t.wide.len()).sum();
+    let note_all = || {
+        for item in &built {
+            scope.note(PathRole::Via, &item.path);
+        }
+    };
     if sum_wide <= body_budget {
+        note_all();
         let mut out = String::with_capacity(HEADER.len() + sum_wide);
         out.push_str(HEADER);
         for item in &built {
@@ -387,6 +410,7 @@ fn render_confirmed_caller_snippets(
     let sum_tight: usize = built.iter().map(|t| t.tight.len()).sum();
     if sum_tight <= body_budget {
         // All callers fit at Tier B; smoothly upgrade leading callers to Tier A while room remains.
+        note_all();
         let mut use_wide = vec![false; built.len()];
         let mut used = sum_tight;
         for (idx, item) in built.iter().enumerate() {
@@ -413,6 +437,7 @@ fn render_confirmed_caller_snippets(
     let mut body = String::new();
     for item in &built {
         if body.len() + item.tight.len() <= body_budget {
+            scope.note(PathRole::Via, &item.path);
             body.push_str(&item.tight);
         }
     }
@@ -492,7 +517,11 @@ fn build_caller_tiers(
         &[edge.line],
     );
 
-    Some(CallerTiers { wide, tight })
+    Some(CallerTiers {
+        path: edge.path.clone(),
+        wide,
+        tight,
+    })
 }
 
 /// Append numbered source lines for `start..=end` (1-based inclusive), optionally preceded by

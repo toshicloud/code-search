@@ -6,9 +6,10 @@ use std::fmt::Write;
 use super::super::format::sanitize_owned;
 use super::{
     GraphCaps, LINE_BYTES, Scope, SymbolLocation as Loc, TRACE_MAX_BYTES, WorkspaceCodeSearch,
-    clip, display_symbol_name, fit_trace_bytes, shown_path, symbol_body,
+    clip, display_symbol_name, fit_trace_bytes, symbol_body,
 };
 use crate::code_search::{AstFileAnalysis, SymbolKind, analyze_file};
+use crate::pack::provenance::PathRole;
 
 const MAX_ROUTE_DEPTH: usize = 10;
 const MAX_ROUTE_NODES: usize = 512;
@@ -319,6 +320,14 @@ pub(super) fn format_route(
     } else {
         to
     };
+    // A hint that is repeated names the files that confirm it, whether or not a route then shows them.
+    for (query, confirmed) in [(from, &sources), (to, &targets)] {
+        if split_hint(query).0.is_some() {
+            for loc in confirmed {
+                scope.note(PathRole::Via, &loc.path);
+            }
+        }
+    }
     let mut out = format!(
         "route: {} -> {} ",
         clip(from, LINE_BYTES),
@@ -328,7 +337,7 @@ pub(super) fn format_route(
         let name = display_symbol_name(search, &loc.path, &loc.def);
         format!(
             "{name} ({}:{})",
-            shown_path(under, &loc.path),
+            scope.shown(PathRole::Via, under, &loc.path),
             loc.def.start_line
         )
     };
@@ -373,7 +382,7 @@ pub(super) fn format_route(
             for (i, pair) in route.windows(2).enumerate() {
                 let (a, b) = (&pair[0], &pair[1]);
                 let (line, text) = call_site(search, scope, a, b);
-                let path = shown_path(under, &a.path);
+                let path = scope.shown(PathRole::Via, under, &a.path);
                 let _ = writeln!(
                     out,
                     "{}. {} -> {} [via call at {path}:{line}]\n   {line}: {text}",
@@ -384,7 +393,7 @@ pub(super) fn format_route(
             }
             for loc in route.iter().step_by(last.max(1)) {
                 let name = display_symbol_name(search, &loc.path, &loc.def);
-                let path = shown_path(under, &loc.path);
+                let path = scope.shown(PathRole::Primary, under, &loc.path);
                 let _ = writeln!(
                     out,
                     "{name} ({path}:{}-{})",
@@ -500,6 +509,39 @@ mod tests {
         );
         assert!(trace(src, "missing", "a").contains("source not found"));
         assert!(trace(src, "a", "missing").contains("target not found"));
+    }
+
+    #[test]
+    fn a_repeated_hint_names_its_file_even_where_the_other_endpoint_is_missing() {
+        let fs = MemFs::new(&[
+            ("/w/src/lib.rs", "fn existing() {}\n"),
+            ("/w/src/far.rs", "fn far() {}\n"),
+        ]);
+        let mut search = WorkspaceCodeSearch::new("/w").unwrap();
+        search.index_workspace(&fs, None).unwrap();
+        let scope = Scope::new(None, &[], None, &fs);
+        let named = |from: &str, to: &str| {
+            let (text, provenance) = scope.capture(|| format_route(&search, from, to, "", &scope));
+            let mut paths: Vec<String> = provenance.paths().map(str::to_owned).collect();
+            paths.sort();
+            paths.dedup();
+            (text, paths)
+        };
+        for (from, to) in [
+            ("src/lib.rs::existing", "missing"),
+            ("missing", "src/lib.rs::existing"),
+            ("lib.rs::existing", "src/gone.rs::missing"),
+        ] {
+            let (text, paths) = named(from, to);
+            assert!(
+                text.contains("lib.rs::existing") && text.contains("not found"),
+                "{text}"
+            );
+            assert_eq!(paths, ["src/lib.rs"], "{text}");
+        }
+        // Nothing of the file is repeated for a bare name.
+        let (text, paths) = named("existing", "missing");
+        assert!(paths.is_empty() && !text.contains("lib.rs"), "{text}");
     }
 
     #[test]

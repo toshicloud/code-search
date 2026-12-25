@@ -2,7 +2,8 @@
 use std::cmp::Reverse;
 
 use super::super::glob::GlobFilter;
-use super::{CodeSearchArgs, Scope, WorkspaceCodeSearch, format};
+use super::{CodeSearchArgs, Scope, WorkspaceCodeSearch};
+use crate::pack::provenance::PathRole;
 
 #[cfg(test)]
 #[path = "code_search_enoent_tests.rs"]
@@ -141,7 +142,7 @@ fn nearest_paths_hint(
     let shown: Vec<_> = paths
         .filter(|p| eval.allows(search, p) && (scope.read_back_ok(p) || scratch.read_back_ok(p)))
         .take(MAX_HINTS)
-        .map(|p| format::shown_path(under, p))
+        .map(|p| scope.shown(PathRole::Evidence, under, p))
         .collect();
     (!shown.is_empty()).then(|| format!("nearest indexed paths: {}", shown.join(", ")))
 }

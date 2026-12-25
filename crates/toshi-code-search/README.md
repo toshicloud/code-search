@@ -23,8 +23,9 @@ trigram, SCIP, and immutable-shard code search engine.
 - **Immutable `TSHCS001` binary shards**: sectioned, little-endian, SHA-256-verified
   base shards with optional deflated content or external verified content backing and
   an overlay delta layer (`seal_to_shard_in`, `reopen_shard`).
-- **Ingest-time sanitization guard**: denies secret/credential paths (such as `.env`,
-  private keys, and credential rc files while keeping safe `.env.example` templates),
+- **Ingest-time sanitization guard**: denies secret/credential paths (dotenv files such as
+  `.env`, `.env.*`, `foo.env` and `foo.env.local`, private keys, and credential rc files,
+  while keeping `.env.example`, `.env.sample` and `.env.template` templates),
   skips minified/pathological AST inputs, and strips invisible Unicode format and bidi
   control characters before tokenization.
 

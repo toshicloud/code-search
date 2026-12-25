@@ -9,6 +9,7 @@ use crate::ReadPolicy;
 pub use crate::pack::code_search_spec::*;
 
 use super::fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found};
+use super::provenance::Answer;
 use super::{Done, Failure, Outcome, path, tool};
 use crate::code_search::{
     CodeSearchCache, FlightTarget, SearchHit, WorkspaceCodeSearch, is_walk_cancelled,
@@ -58,10 +59,10 @@ mod stacktrace;
 mod trace;
 #[cfg(test)]
 pub(crate) use format::bounded;
-pub(crate) use format::{bounded_to, clip, format_ranked, shown_path};
+use format::{answer_hits, no_hits};
+pub(crate) use format::{bounded_to, clip, shown_path};
 #[cfg(test)]
-use format::format_hits;
-use format::{format_code_search_outcome, format_hits_outcome, no_hits};
+pub(crate) use format::{format_hits, format_ranked};
 
 /// Optional hook to enrich `code_search` call edges with compiler/LSP edges.
 pub type CallEdgeEnricher<'a> = &'a dyn Fn(&RwLock<WorkspaceCodeSearch>, &str, &[SearchHit]);
@@ -246,33 +247,31 @@ pub fn run_code_search_with_cancel(
     };
     // A folder outside the workspace holds none of its files: nothing there is read, by any index.
     if !within(&workspace, &folder) {
-        let (text, truncated) = format::cap_answer(args, no_hits(&args.query), false);
-        return Ok(Done {
-            text,
-            truncated,
-            ..Done::default()
-        });
+        let mut answer = Answer::plain(no_hits(&args.query));
+        answer.enforce(args.max_bytes);
+        return Ok(done(answer));
     }
     let has_prefix = args
         .path_prefix
         .as_deref()
         .is_some_and(|raw| !raw.is_empty());
     let (mut selection, shared) =
-        lock::Selection::prepare(args, search, &workspace, &folder).map_err(Failure::Host)?;
+        lock::Selection::prepare(args, search, &workspace, &folder, policy)
+            .map_err(Failure::Host)?;
     // Publication at startup fills the existing handle. Never hold its read lock while waiting.
     let mut pooled = None;
     if let Some(coord) = cache.prewarm_coordinator() {
         if let Some(root) = shared.as_deref() {
             if !lock::read(search).is_workspace_indexed() {
-                let _ = coord.wait_or_cancel_in_flight(root, is_cancelled);
+                let _ = coord.wait_or_cancel_in_flight(root, policy, is_cancelled);
                 if is_cancelled() {
                     return Err(Failure::Host(FsError::cancelled()));
                 }
             }
         } else if cache.warm_covering(session, policy, &workspace).is_none() {
             pooled = coord
-                .lookup_ready(&workspace)
-                .or_else(|| coord.wait_or_cancel_in_flight(&workspace, is_cancelled));
+                .lookup_ready(&workspace, policy)
+                .or_else(|| coord.wait_or_cancel_in_flight(&workspace, policy, is_cancelled));
             if is_cancelled() {
                 return Err(Failure::Host(FsError::cancelled()));
             }
@@ -432,12 +431,7 @@ fn walked_alone(
     } else {
         path::below(base, workspace).unwrap_or(workspace)
     };
-    let (text, truncated) = format_hits_outcome(&scoped, args, &hits, under, &scope);
-    Ok(Done {
-        text,
-        truncated,
-        ..Done::default()
-    })
+    Ok(done(answer_hits(&scoped, args, &hits, under, &scope)))
 }
 
 /// How many times one answer asks the ranking again past hits `fs` finds nothing at before it gives up on the
@@ -453,17 +447,19 @@ fn answered(
     under: &str,
     scope: &Scope<'_>,
 ) -> Done {
-    let (text, truncated) = if under.is_empty() {
-        format_code_search_outcome(search, args, hits, scope)
-    } else {
-        format_hits_outcome(search, args, hits, under, scope)
-    };
+    done(answer_hits(search, args, hits, under, scope))
+}
+
+/// `answer` as the run's result: its text, and the blocks that say which files each part of it names.
+fn done(answer: Answer) -> Done {
     Done {
-        text,
-        truncated,
+        text: answer.text(),
+        truncated: answer.truncated,
+        blocks: answer.blocks,
         ..Done::default()
     }
 }
+
 /// What reading an index's hits back through a session's backend found ([`confirmed`]).
 pub(crate) enum Confirmed {
     /// Every hit read back as indexed, or was refused: those that read back, in order.

@@ -34,4 +34,28 @@ The `protocol` module defines the request and response types for `search`, `outl
 `prewarm`, `invalidate`, `cancel` and `shutdown`. Run the service only for a trusted
 caller: it reads local files under the permissions of its process.
 
+## Read policy
+
+`search`, `prewarm` and `git_snapshot` take `sandbox`, the asking session's
+`read_denies` and `read_exceptions`. Entries are absolute paths, `~/`-rooted paths,
+workspace-relative paths or `**/` globs, and hold under the workspace's spelled and
+resolved names. A denied file is refused before it is read, parsed, cached or shown to
+`git diff`, and an answer is the same as if the file did not exist.
+
+- Indexes, manifests and on-disk shards are kept apart by policy, so only sessions with the
+  same policy share one.
+- Without `sandbox`, `prewarm` walks nothing (`{"ok":true,"skipped":"no_policy"}`) and
+  `search` answers from an index private to its session.
+- `caller_check` stays `partial` wherever a deny could hide a caller, whether or not a
+  file is there. Narrow with `path_prefix` to a folder no deny reaches to certify it.
+- Dotenv files, private keys and credential files are never read, under any policy. Only
+  `.env.example`, `.env.sample`, `.env.template` and `<name>.env.` with those endings are.
+
+## Provenance
+
+A `search` reply lists in `provenance.blocks` the byte range of each part of `text` and
+every file that part names, and in `referenced_paths` their union, at most 64 files. Past
+that, or past `max_bytes`, whole blocks are dropped and `truncated` is set; a file is never
+left out for text that is kept.
+
 Dual-licensed under Apache-2.0 or MIT.

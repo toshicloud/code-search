@@ -345,6 +345,13 @@ fn a_removed_symbol_whose_sites_pass_the_confirm_cap_is_never_called_cleanly_rem
         site_reads, 128,
         "at most 128 sites' files are read back, shared round-robin"
     );
+    let scope = Scope::new(None, &[], None, &fs);
+    let answer = super::impact::removed_symbols(&search, &diff, "", &scope);
+    for label in ["  cleanly removed: ", "  unchecked (confirm cap): "] {
+        let block = answer.blocks.iter().find(|b| b.text.starts_with(label));
+        let paths: Vec<&str> = block.expect(label).provenance.paths().collect();
+        assert_eq!(paths, ["legacy.py"], "{label}");
+    }
 }
 
 // --- impls ---------------------------------------------------------------------------------------------------------
