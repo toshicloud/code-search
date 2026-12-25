@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::doc_class::DocClass;
 use super::graph::{CallGraph, base_symbol_defs};
 use super::intern::{DocId, ResolvedTerm, TermId};
 use super::scoring::{self, QueryPlan, QueryScores, TEST_ATTENUATION, find_matched_symbols};
@@ -190,6 +191,13 @@ impl<'a> DocRef<'a> {
         }
     }
 
+    pub(super) fn class(self) -> DocClass {
+        match self {
+            Self::Delta(doc) => doc.class,
+            Self::Base(..) => self.record().map(|r| r.class).unwrap_or_default(),
+        }
+    }
+
     fn total_lines(self) -> usize {
         match self {
             Self::Delta(doc) => doc.total_lines,
@@ -339,8 +347,23 @@ impl CodeSearchIndex {
 
     /// [`CodeSearchIndex::search`] over only the files `allow_path` admits: a rejected file is dropped before the
     /// ranking is cut to `limit`, and only the hits kept have their symbols and snippet made. A file defining a
-    /// symbol the query names whole is ranked up (`exact_def_multiplier`).
+    /// symbol the query names whole is ranked up (`exact_def_multiplier`), and generated code and fixtures the query
+    /// doesn't ask for are ranked down ([`Self::search_scoped`]).
     pub fn search_filtered(&self, query: &str, limit: usize, allow_path: impl Fn(&str) -> bool) -> Vec<SearchHit> {
+        self.search_scoped(query, limit, DocClass::default(), allow_path)
+    }
+
+    /// [`CodeSearchIndex::search_filtered`] for a caller whose scope already asks for `asked`
+    /// ([`DocClass::asked_by_scope`]). Generated code and fixtures keep their full score where that scope or the
+    /// query asks for them, or where a file is the only admitted place a symbol the query names whole is defined; a
+    /// rejected file never decides it.
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        asked: DocClass,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<SearchHit> {
         if limit == 0 || self.is_empty() {
             return Vec::new();
         }
@@ -357,6 +380,10 @@ impl CodeSearchIndex {
             *score > 0.0 && score.is_finite() && self.key_doc(key).is_some_and(|doc| allow_path(doc.path()))
         });
         let view = self.graph_view();
+        let asked = asked.or(DocClass::asked_by_query(query, wants_tests));
+        // The symbols the query names whole that hand-written code defines, and the lower-ranked docs defining any.
+        let mut handwritten: HashSet<String> = HashSet::new();
+        let mut copies: Vec<(DocKey, f64, HashSet<String>)> = Vec::new();
         for (key, score) in &mut scores {
             if let Some(doc) = self.key_doc(*key) {
                 let named = &plan.named_words;
@@ -368,6 +395,23 @@ impl CodeSearchIndex {
                     }
                 };
                 *score *= exact * plan.score_coverage_multiplier(masks.get(key).copied().unwrap_or(0));
+                let class = doc.class();
+                let weight = class.weight(asked);
+                let exact_names = || self.exact_names(doc, named);
+                if weight < 1.0 {
+                    copies.push((*key, weight, if exact > 1.0 { exact_names() } else { HashSet::new() }));
+                } else if exact > 1.0 && class.is_handwritten() {
+                    handwritten.extend(exact_names());
+                }
+            }
+        }
+        let mut demoted: HashSet<DocKey> = HashSet::new();
+        for (key, weight, names) in copies {
+            if names.is_subset(&handwritten)
+                && let Some(score) = scores.get_mut(&key)
+            {
+                *score *= weight;
+                demoted.insert(key);
             }
         }
         let mut ranked: Vec<(DocKey, f64)> = scores.into_iter().collect();
@@ -413,9 +457,20 @@ impl CodeSearchIndex {
                 snippet_end_line,
                 total_lines: doc.total_lines(),
                 is_test_file,
+                demoted: demoted.contains(&key),
             });
         }
         hits
+    }
+
+    /// The names of `doc`'s definitions that are one of `named`, lowercased: those `exact_def_multiplier` ranks up.
+    fn exact_names(&self, doc: DocRef<'_>, named: &HashSet<String>) -> HashSet<String> {
+        self.symbols_in(doc.path())
+            .iter()
+            .filter(|s| s.kind != SymbolKind::Impl && s.name.len() >= 3)
+            .map(|s| s.name.to_ascii_lowercase())
+            .filter(|name| named.contains(name))
+            .collect()
     }
 
     /// The BM25 sums of an index with no base: each field scored over the delta alone.
@@ -751,6 +806,7 @@ impl CodeSearchIndex {
                 field_lens: [doc.prod_symbol_len, doc.test_symbol_len, doc.path_len, doc.doc_header_len, doc.body_len],
                 is_test_file: doc.is_test_file,
                 body_truncated: doc.body_truncated,
+                class: doc.class,
                 fallback_symbols: &doc.fallback_symbols,
                 fallback_symbol_is_test: &doc.fallback_symbol_is_test,
             });
@@ -770,6 +826,7 @@ impl CodeSearchIndex {
                 field_lens: copy.record.field_lens,
                 is_test_file: copy.record.is_test_file,
                 body_truncated: copy.record.body_truncated,
+                class: copy.record.class,
                 fallback_symbols: &copy.symbols,
                 fallback_symbol_is_test: &copy.tests,
             });

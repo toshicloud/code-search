@@ -26,6 +26,7 @@ fn call(name: &str, receiver: Option<&str>, line: usize) -> RefSite {
         line,
         is_call: true,
         is_in_test: false,
+        is_implements: false,
     }
 }
 

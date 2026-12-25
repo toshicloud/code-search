@@ -18,7 +18,7 @@ fn run_census(files: &[(&str, &str)], target_file: &str, target_sym: &str) -> Ca
         .unwrap_or_else(|| panic!("symbol {target_sym} in {target_file}: {symbols:?}"));
     let reported = index.symbol_graph(target_file, symbol, GraphCaps::TRACE, |_| true);
     let allowed: HashSet<&str> = files.iter().map(|(p, _)| *p).collect();
-    census(index.graph_view(), target_file, symbol, &reported, &allowed, files.iter().copied())
+    census(index.graph_view(), None, target_file, symbol, &reported, &allowed, files.iter().copied())
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn unlisted_sfc_caller_stays_open_at_exact_crlf_line() {
     let empty_reported = SymbolGraph::default();
     let allowed = HashSet::from(["src/api.ts", "src/App.vue"]);
     let report = census(
-        index.graph_view(),
+        index.graph_view(), None,
         "src/api.ts",
         symbol,
         &empty_reported,
@@ -245,7 +245,7 @@ fn pre_binding_defaults_and_astro_jsx_loops_certify_and_catch_unlisted_callers()
     let sym = &idx.symbols_in("src/lib.ts")[0];
     let allowed = HashSet::from(["src/lib.ts", "src/Pre.vue"]);
     let pre_missed = census(
-        idx.graph_view(),
+        idx.graph_view(), None,
         "src/lib.ts",
         sym,
         &SymbolGraph::default(),
@@ -273,7 +273,7 @@ fn pre_binding_defaults_and_astro_jsx_loops_certify_and_catch_unlisted_callers()
     let sym = &bind_idx.symbols_in("src/lib.ts")[0];
     let allowed = HashSet::from(["src/lib.ts", "src/Each.svelte", "src/Slot.vue"]);
     let bind_missed = census(
-        bind_idx.graph_view(),
+        bind_idx.graph_view(), None,
         "src/lib.ts",
         sym,
         &SymbolGraph::default(),

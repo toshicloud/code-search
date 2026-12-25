@@ -20,11 +20,26 @@ use super::is_plain_name;
 pub(super) struct KnownTypeCache<'a> {
     method_containers: &'a HashSet<&'a str>,
     type_names: RefCell<HashMap<String, bool>>,
+    inheriting: RefCell<HashMap<String, bool>>,
 }
 
 impl<'a> KnownTypeCache<'a> {
     pub(super) fn new(method_containers: &'a HashSet<&'a str>) -> Self {
-        Self { method_containers, type_names: RefCell::default() }
+        Self { method_containers, type_names: RefCell::default(), inheriting: RefCell::default() }
+    }
+
+    /// Whether the type `name` takes the audited method from `container`, above it: it defines none itself.
+    pub(super) fn inherits(&self, graph: &GraphView<'_>, allowed: &HashSet<&str>, name: &str, container: &str) -> bool {
+        if self.method_containers.contains(name) {
+            return false;
+        }
+        let mut inheriting = self.inheriting.borrow_mut();
+        if let Some(&known) = inheriting.get(name) {
+            return known;
+        }
+        let known = graph.supertype_names(None, name, &|p| allowed.contains(p)).may_include(container);
+        inheriting.insert(name.to_owned(), known);
+        known
     }
 
     pub(super) fn is_known_type(&self, graph: &GraphView<'_>, allowed: &HashSet<&str>, name: &str) -> bool {

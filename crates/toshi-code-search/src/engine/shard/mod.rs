@@ -4,7 +4,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `9` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `10` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   The high id bit marks a raw length (`u64`) followed by the deflated section.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -65,8 +65,8 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v9 permits digest-verified workspace files in place of embedded document text.
-pub(crate) const VERSION: u32 = 9;
+/// v10 marks the reference sites that declare a supertype, and each generated or fixture document.
+pub(crate) const VERSION: u32 = 10;
 const SEC_FLAG_DEFLATED: u32 = 1 << 31;
 const MAX_SECTION_RAW_BYTES: usize = 256 * 1024 * 1024;
 
@@ -119,8 +119,10 @@ pub(crate) const FLAG_CONTENT_DEFLATED: u32 = 1 << 2;
 pub(crate) const FLAG_HAS_SHA256: u32 = 1 << 3;
 pub(crate) const FLAG_HAS_SHA256_ASCII: u32 = 1 << 4;
 const FLAG_CONTENT_EXTERNAL: u32 = 1 << 5;
+const FLAG_IS_GENERATED: u32 = 1 << 6;
+const FLAG_IS_FIXTURE: u32 = 1 << 7;
 const KNOWN_FLAGS: u32 = FLAG_IS_TEST_FILE | FLAG_BODY_TRUNCATED | FLAG_CONTENT_DEFLATED
-    | FLAG_HAS_SHA256 | FLAG_HAS_SHA256_ASCII | FLAG_CONTENT_EXTERNAL;
+    | FLAG_HAS_SHA256 | FLAG_HAS_SHA256_ASCII | FLAG_CONTENT_EXTERNAL | FLAG_IS_GENERATED | FLAG_IS_FIXTURE;
 
 /// One [`SEC_FALLBACK_SYMS`] record.
 const SYM_RECORD_LEN: usize = 4 + 4 + 1 + 1 + 2 + 8 + 8;
@@ -152,7 +154,6 @@ const GRAPH_HEADER_LEN: usize = 16 * GRAPH_PARTS;
 /// A by-name index entry: `(sym_id, byte_start)` over its rows.
 const GRAPH_INDEX_LEN: usize = 8;
 const GRAPH_SKIP_STRIDE: usize = 16;
-const GRAPH_LINE_MASK: u32 = 0x3fff_ffff;
 /// A ref's `enclosing_idx` naming no symbol.
 const NO_ENCLOSING: u32 = u32::MAX;
 

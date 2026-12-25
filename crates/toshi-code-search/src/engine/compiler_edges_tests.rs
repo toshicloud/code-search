@@ -26,17 +26,16 @@ fn root() -> SymbolDef {
 }
 
 #[test]
-fn dedup_upgrades_confidence_and_indexes_recovered_caller() {
+fn dedup_keeps_the_best_confidence_and_indexes_recovered_caller() {
     let mut store = CompilerEdgeStore::default();
     let mut site = call("a.rs", "run", 7, "b.rs", "fetch");
     site.caller_symbol = None;
     site.confidence = 1;
     assert_eq!(store.insert_edges([site.clone(), site.clone()]), 1);
-    assert_eq!(store.incoming("b.rs", "fetch")[0].confidence, 95);
+    assert_eq!(store.incoming("b.rs", "fetch")[0].confidence, 1);
     assert!(store.outgoing("a.rs", "run").is_empty());
     site.caller_symbol = Some("run".into());
     site.confidence = 255;
-    site.source = EdgeSource::Scip;
     assert_eq!(store.insert_edges([site.clone()]), 0);
     site.confidence = 96;
     assert_eq!(store.insert_edges([site.clone()]), 0);
@@ -48,6 +47,30 @@ fn dedup_upgrades_confidence_and_indexes_recovered_caller() {
         assert_eq!(store.insert_edges([call(path, "x", 1, "b.rs", "y"), call("a.rs", "x", 1, path, "y")]), 0);
     }
     assert_eq!(store.len(), 2);
+}
+
+#[test]
+fn each_source_keeps_its_own_confidence_and_provenance_for_one_site() {
+    let edge = |source, confidence| CompilerEdge { source, confidence, ..call("a.rs", "run", 7, "b.rs", "fetch") };
+    let (scip, lsp) = (edge(EdgeSource::Scip, 80), edge(EdgeSource::Lsp, 95));
+    for order in [[scip.clone(), lsp.clone()], [lsp.clone(), scip.clone()]] {
+        let mut store = CompilerEdgeStore::default();
+        assert_eq!(store.insert_edges(order), 2, "one per source, neither taking over the other");
+        let mut held: Vec<_> = store.incoming("b.rs", "fetch").iter().map(|e| (e.source as u8, e.confidence)).collect();
+        held.sort_unstable();
+        assert_eq!(held, [(EdgeSource::Lsp as u8, 95), (EdgeSource::Scip as u8, 80)]);
+        let mut copy = CompilerEdgeStore::decode(&store.encode().unwrap()).unwrap();
+        assert_eq!(copy.incoming("b.rs", "fetch").len(), 2, "sealed and read back apart");
+        copy.clear_source(EdgeSource::Scip);
+        assert_eq!(copy.incoming("b.rs", "fetch"), [&lsp], "a replaced index takes only its own edges");
+    }
+    // Both sources of one site are still one caller, at the better confidence.
+    let index = CodeSearchIndex::new();
+    let to_root = |e| CompilerEdge { callee_path: "root.rs".into(), callee_symbol: "target".into(), ..e };
+    index.record_compiler_edges([scip, lsp].map(to_root));
+    let graph = index.symbol_graph("root.rs", &root(), GraphCaps::TRACE, |_| true);
+    assert_eq!(graph.callers.iter().map(|e| (e.line, e.confidence)).collect::<Vec<_>>(), [(7, 95)]);
+    assert_eq!(index.transitive_callers("root.rs", &root(), 2, 10, |_| true).callers.len(), 1);
 }
 
 #[test]

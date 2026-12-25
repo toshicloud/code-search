@@ -60,7 +60,7 @@ fn check_full_census(index: &CodeSearchIndex, files: &BTreeMap<&str, &str>) {
     for name in ["audit_record", "id", "café"] {
         let symbol = symbols.iter().find(|s| s.name == name).expect("definition");
         let full = super::census(
-            index.graph_view(), "lib.rs", symbol, &reported, &allowed,
+            index.graph_view(), None, "lib.rs", symbol, &reported, &allowed,
             allowed.iter().map(|&path| (path, files[path])),
         );
         let actual = index.caller_check("lib.rs", symbol, &reported, |p| allowed.contains(p));
@@ -110,7 +110,7 @@ fn caller_check_follows_a_default_reexport_to_a_function_value_on_a_sealed_shard
     let symbol = symbols.iter().find(|s| s.name == "target").expect("definition");
     let reported = super::SymbolGraph::default();
     let allowed = files.iter().map(|&(p, _)| p).collect();
-    let full = super::census(index.graph_view(), path, symbol, &reported, &allowed, files);
+    let full = super::census(index.graph_view(), None, path, symbol, &reported, &allowed, files);
     let report = index.caller_check(path, symbol, &reported, |_| true);
     assert_eq!(report, full);
     assert!(!report.complete, "{report:?}");

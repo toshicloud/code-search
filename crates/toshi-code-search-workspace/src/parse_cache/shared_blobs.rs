@@ -14,8 +14,8 @@ use crate::code_search::{
 };
 
 /// The version of what a parse holds and how it is keyed; a blob of another version is never read.
-/// v4 refreshes cached parses alongside the shard format that includes compiler edges.
-pub const PARSE_SCHEMA_VERSION: u32 = 4;
+/// v5 marks the references that declare a supertype (`impl Trait for Type`, `implements`, `extends`).
+pub const PARSE_SCHEMA_VERSION: u32 = 5;
 
 /// What one parse is stored under. The parse reads two things of the path besides the bytes (whether the file is
 /// test code, and whether a C file is a header), so those are part of the key: the same bytes at `src/a.rs` and
@@ -119,7 +119,8 @@ impl ParsedFileBlob {
                 u8::from(site.is_call)
                     | (u8::from(site.is_in_test) << 1)
                     | (u8::from(site.receiver.is_some()) << 2)
-                    | (u8::from(site.enclosing_symbol.is_some()) << 3),
+                    | (u8::from(site.enclosing_symbol.is_some()) << 3)
+                    | (u8::from(site.is_implements) << 4),
             );
             if let Some(receiver) = &site.receiver {
                 put_str(&mut out, receiver);
@@ -172,11 +173,12 @@ impl ParsedFileBlob {
         })?;
         let refs = input.items(3, |r| {
             let target_name = r.string()?;
-            let flags = r.flags(0b1111)?;
+            let flags = r.flags(0b1_1111)?;
             Some(RefSite {
                 target_name,
                 is_call: flags & 1 != 0,
                 is_in_test: flags & 2 != 0,
+                is_implements: flags & 16 != 0,
                 receiver: if flags & 4 != 0 {
                     Some(r.string()?)
                 } else {
@@ -735,13 +737,14 @@ mod tests {
             is_reexport: true,
             line: 128,
         }];
-        let refs = (0..16)
+        let refs = (0..32)
             .map(|bits| RefSite {
                 target_name: "alias".into(),
                 receiver: (bits & 4 != 0).then(|| "self".into()),
                 enclosing_symbol: (bits & 8 != 0).then_some(0),
                 is_call: bits & 1 != 0,
                 is_in_test: bits & 2 != 0,
+                is_implements: bits & 16 != 0,
                 line: usize::MAX,
             })
             .collect();

@@ -40,6 +40,7 @@ pub(crate) fn ranked(
         snippet_end_line: 1,
         total_lines: 0,
         is_test_file: false,
+        demoted: false,
     };
     if matches!(args.mode(), Ok(SearchMode::Skeleton)) {
         return skeleton::refresh_candidate_paths(search, args, scope)

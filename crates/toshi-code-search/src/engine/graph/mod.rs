@@ -23,6 +23,7 @@ use super::symbols::{SymbolDef, SymbolKind};
 mod callees;
 mod depth2;
 mod file_impact;
+mod implements;
 mod module;
 mod overlay;
 mod pool;
@@ -30,11 +31,16 @@ mod removed_symbols;
 mod routes;
 mod score_cache;
 mod table;
+mod test_reach;
 mod ts_paths;
 #[cfg(test)]
 mod compact_tests;
 #[cfg(test)]
+mod implements_tests;
+#[cfg(test)]
 mod mod_qual_tests;
+#[cfg(test)]
+mod reaching_tests;
 #[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
@@ -50,7 +56,9 @@ use module::{
 };
 pub(crate) use overlay::{GraphView, base_symbol_defs};
 use overlay::{FileH, GraphRef, SymRec};
-pub(crate) use pool::{CompactImport, CompactRef, CompactSymbol, FileGraphEntry, GlobalRefSite, SymId, SymPool};
+pub(crate) use pool::{
+    CompactImport, CompactRef, CompactSymbol, FileGraphEntry, GlobalRefSite, REF_LINE_BITS, REF_LINE_MASK, SymId, SymPool,
+};
 use pool::{OneOrMany, to_u32};
 use score_cache::{PreparedTarget, ScoreCache};
 use table::{FileId, FileTable, drop_keys, is_test_file, is_test_file_path, rank_sites, sort_edges};
@@ -63,12 +71,15 @@ pub use depth2::{
     MAX_TRANSITIVE_DEPTH, TRANSITIVE_CALLERS_NOTE, TransitiveCallerEdge, TransitiveCallersReport, verify_call_line_fresh,
 };
 pub use file_impact::{DependentFile, FileImpactReport};
+pub(crate) use implements::SupertypeNames;
+pub use implements::{Implementer, TraitDispatch};
 pub use removed_symbols::{
     DEFAULT_MAX_SITES_PER_SYMBOL, FileDiff, RemovedSymbolImpact, RemovedSymbolsReport, SurvivingSite,
     SurvivingSiteKind,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use routes::{MAX_ROUTE_DEPTH, MAX_ROUTE_NODES, RouteHop, RouteOutcome, RouteReport};
+pub use test_reach::{ReachingTest, ReachingTests, StoppedHub, TestHop};
 /// A definition found by name, with its file, enclosing container and test flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolLocation {

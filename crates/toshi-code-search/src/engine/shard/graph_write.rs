@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use super::super::graph::{REF_LINE_BITS, REF_LINE_MASK};
 use super::super::symbols::SymbolKind;
 use super::write::{terms_section, to_u32};
 use super::*;
@@ -47,7 +48,8 @@ pub(crate) struct GraphRefInput<'a> {
     pub(crate) receiver: Option<&'a str>,
     /// The innermost enclosing symbol, an index into the same file's symbols.
     pub(crate) enclosing_idx: Option<u32>,
-    /// Bit 31 `is_call`, bit 30 `is_in_test`, bits `0..30` the line, as the call graph packs them.
+    /// Bit 31 `is_call`, bit 30 `is_in_test`, bit 29 `is_implements`, bits `0..29` the line, as the call graph
+    /// packs them.
     pub(crate) line_and_flags: u32,
 }
 
@@ -237,9 +239,9 @@ fn write_refs<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, file: &ShardGraphFileInput
         if enclosing != prev_enc {
             push_varint(out, r.enclosing_idx.map_or(0, |idx| idx + 1));
         }
-        let line = r.line_and_flags & GRAPH_LINE_MASK;
+        let line = r.line_and_flags & REF_LINE_MASK;
         let delta = zigzag_encode(i64::from(line) - i64::from(prev_line));
-        push_varint_u64(out, (delta << 2) | u64::from(r.line_and_flags >> 30));
+        push_varint_u64(out, (delta << 3) | u64::from(r.line_and_flags >> REF_LINE_BITS));
         (prev_line, prev_enc) = (line, enclosing);
     }
     Ok(())

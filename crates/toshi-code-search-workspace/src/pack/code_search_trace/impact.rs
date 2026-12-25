@@ -4,20 +4,20 @@
 //! Every path named is one [`Scope::allows`] and whose file reads back through the asking session's backend as
 //! indexed ([`Scope::confirm`]); a path that doesn't is neither named nor counted in any total.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::iter::once;
 
 use super::super::super::fs::is_not_found;
 use super::super::{LINE_BYTES, clip};
-use super::{Scope, TOP_HIT_BODY_BYTES, ecosystem_of, verify_commands};
+use super::{Scope, TOP_HIT_BODY_BYTES, VerifyTests};
 use crate::code_search::{
-    CochangePeer, DEFAULT_MAX_SITES_PER_SYMBOL, FileDiff, MAX_ALSO_CHANGED, RemovedSymbolsReport,
-    SearchHit, SurvivingSiteKind, SymbolDef, SymbolGraph, SymbolKind, SymbolLocation,
-    WorkspaceCodeSearch,
+    CochangePeer, DEFAULT_MAX_SITES_PER_SYMBOL, FileDiff, GraphCaps, Implementer, MAX_ALSO_CHANGED,
+    RemovedSymbolsReport, SearchHit, SurvivingSiteKind, SymbolDef, SymbolGraph, SymbolKind,
+    SymbolLocation, WorkspaceCodeSearch,
 };
 use crate::pack::provenance::{
     Answer, MAX_REFERENCED_PATHS, PathRole, Provenance, RenderedBlock, distinct_paths,
 };
-use crate::test_reports::VerifyTarget;
 
 /// Most dependents [`format_file_impact`] asks the index for, and most defined symbols it names.
 const FILE_IMPACT_CAP: usize = 15;
@@ -30,6 +30,8 @@ const MAX_IMPACT_CONFIRM: usize = 60;
 /// Most surviving sites per removed symbol [`removed_symbols`] asks for, and most of their files it reads back.
 const MAX_REMOVED_CONFIRM_SITES_PER_SYMBOL: usize = 48;
 const MAX_REMOVED_CONFIRM_PATHS: usize = 128;
+/// Most definitions of one file, changed ones where a diff says which, whose callers are followed to find tests.
+const MAX_VERIFIED_SYMBOLS: usize = 16;
 pub(super) fn def_hit(found: SymbolLocation) -> SearchHit {
     SearchHit {
         path: found.path,
@@ -39,6 +41,7 @@ pub(super) fn def_hit(found: SymbolLocation) -> SearchHit {
         snippet_end_line: found.def.end_line,
         total_lines: 0,
         is_test_file: found.is_test,
+        demoted: false,
         matched_symbols: vec![found.def],
     }
 }
@@ -112,6 +115,10 @@ pub(super) struct Block {
     pub(super) frontier_details: RenderedBlock,
     /// Verify-command lines, dropped only where the block would name too many files.
     pub(super) verify: RenderedBlock,
+    /// How indirect and nearby tests reach it, dropped where the block would name too many files.
+    pub(super) indirect_tests: RenderedBlock,
+    /// The hubs its tests were not looked for past: the first to go there, as each names all that call it.
+    pub(super) stopped_hubs: RenderedBlock,
     pub(super) graph: SymbolGraph,
 }
 
@@ -141,6 +148,8 @@ impl Block {
             &self.caller_check,
             &self.frontier_details,
             &self.verify,
+            &self.indirect_tests,
+            &self.stopped_hubs,
             &self.compact_sites,
             &self.context_snippets,
         ]
@@ -170,6 +179,8 @@ impl Block {
         push(self.caller_check);
         push(self.frontier_details);
         push(self.verify);
+        push(self.indirect_tests);
+        push(self.stopped_hubs);
         push((self.body, Provenance::default()).into());
         push(self.compact_sites);
         push(self.context_snippets);
@@ -201,6 +212,12 @@ impl Block {
     }
 
     fn trim_to(&mut self, room: usize, keep_callers: bool) {
+        if self.too_many_paths() {
+            self.stopped_hubs = RenderedBlock::default();
+        }
+        if self.too_many_paths() {
+            self.indirect_tests = RenderedBlock::default();
+        }
         if self.over(room)
             && let Some(open_only) = self.open_snippets_only.take()
         {
@@ -247,17 +264,35 @@ const MAX_TRACE_TOKENS: usize = 6;
 /// Most files [`impls_line`] names, and most methods it names per `impl` block.
 const MAX_IMPL_FILES: usize = 8;
 const MAX_IMPL_METHODS: usize = 6;
+/// A trait with at least this many implementing types is a polymorphic boundary: naming a few of them, or who calls
+/// through it, would say nothing of the rest.
+const POLYMORPHIC_BOUNDARY: usize = 8;
+/// Most implementing types whose files are read back, how many at a time, and most traits one method is reached
+/// through that are shown.
+const MAX_CONFIRM_IMPLEMENTERS: usize = 60;
+const CONFIRM_BATCH: usize = 16;
+const MAX_DISPATCH_TRAITS: usize = 3;
 
 /// `impls: path:start-end (method, ...), ...` for the struct, enum or trait `symbol`: the `impl` blocks of its
 /// name in at most [`MAX_IMPL_FILES`] files `scope` admits whose file reads back through its backend as indexed,
 /// each with the first [`MAX_IMPL_METHODS`] functions inside it. One line of at most [`LINE_BYTES`], empty where
 /// there is none or `symbol` is no type.
+///
+/// For the trait or interface `symbol`, declared in `path`, the types that implement it instead
+/// ([`implementers_line`]).
 pub(super) fn impls_line(
     search: &WorkspaceCodeSearch,
+    path: &str,
     symbol: &SymbolDef,
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
+    if matches!(symbol.kind, SymbolKind::Trait | SymbolKind::Interface) {
+        let line = implementers_line(search, path, symbol, under, scope);
+        if !line.is_empty() {
+            return line;
+        }
+    }
     if !matches!(
         symbol.kind,
         SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
@@ -302,6 +337,199 @@ pub(super) fn impls_line(
         "{}\n",
         clip(&format!("impls: {}", items.join(", ")), LINE_BYTES)
     )
+}
+
+/// The first of `found` whose files read back, at most one past [`POLYMORPHIC_BOUNDARY`]: all it takes to tell a
+/// boundary, and that there is more to it. Whatever is said of how many there are names all of their files.
+fn readable_implementers(
+    search: &WorkspaceCodeSearch,
+    scope: &Scope<'_>,
+    mut found: Vec<Implementer>,
+) -> Vec<Implementer> {
+    found.truncate(MAX_CONFIRM_IMPLEMENTERS);
+    let mut readable = Vec::new();
+    for batch in found.chunks(CONFIRM_BATCH) {
+        scope.confirm(search, batch.iter().map(|i| i.path.as_str()));
+        readable.extend(
+            batch
+                .iter()
+                .filter(|i| scope.read_back_ok(&i.path))
+                .cloned(),
+        );
+        if readable.len() > POLYMORPHIC_BOUNDARY {
+            readable.truncate(POLYMORPHIC_BOUNDARY + 1);
+            break;
+        }
+    }
+    readable
+}
+
+/// How many types a polymorphic boundary has, `8` or `8+`; `None` where `readable` are too few to be one.
+fn boundary_count(readable: &[Implementer]) -> Option<String> {
+    let floor = if readable.len() > POLYMORPHIC_BOUNDARY {
+        "+"
+    } else {
+        ""
+    };
+    (readable.len() >= POLYMORPHIC_BOUNDARY).then(|| format!("{POLYMORPHIC_BOUNDARY}{floor}"))
+}
+
+/// Records every one of `readable`, for a line that counts them or names some.
+fn note_implementers(scope: &Scope<'_>, readable: &[Implementer]) {
+    for implementer in readable {
+        scope.note(PathRole::Evidence, &implementer.path);
+    }
+}
+
+/// `impls: Type path:start-end (method, ...), ...` for the trait or interface `symbol`, or, for
+/// [`POLYMORPHIC_BOUNDARY`] and more, how many there are and the first few. Empty where none is known.
+fn implementers_line(
+    search: &WorkspaceCodeSearch,
+    path: &str,
+    symbol: &SymbolDef,
+    under: &str,
+    scope: &Scope<'_>,
+) -> String {
+    let found = search.implementers(&symbol.name, path, |rel| scope.allows(search, rel));
+    let found = readable_implementers(search, scope, found);
+    if found.is_empty() {
+        return String::new();
+    }
+    let boundary = boundary_count(&found);
+    let (label, shown) = match &boundary {
+        Some(count) => (
+            format!("impls: polymorphic boundary, {count} types: "),
+            DISPATCH_SAMPLE,
+        ),
+        None => ("impls: ".to_owned(), found.len()),
+    };
+    let items: Vec<(String, Provenance)> = found
+        .iter()
+        .take(shown)
+        .map(|i| {
+            scope.capture(|| {
+                let at = scope.shown(PathRole::Evidence, under, &i.path);
+                let head = format!("{} {at}:{}-{}", i.type_name, i.start_line, i.end_line);
+                let symbols = search.symbols_in(&i.path);
+                let methods: Vec<&str> = symbols
+                    .iter()
+                    .filter(|def| {
+                        def.kind == SymbolKind::Function
+                            && (i.start_line..=i.end_line).contains(&def.start_line)
+                    })
+                    .map(|def| def.name.as_str())
+                    .take(MAX_IMPL_METHODS)
+                    .collect();
+                if boundary.is_some() || methods.is_empty() {
+                    head
+                } else {
+                    format!("{head} ({})", methods.join(", "))
+                }
+            })
+        })
+        .collect();
+    note_implementers(scope, &found);
+    if found.len() > POLYMORPHIC_BOUNDARY {
+        // How many more there are isn't known. The few shown always fit, so none of them is counted as left out.
+        let limit = (DISPATCH_SAMPLE + 1) * LINE_BYTES;
+        let (line, _) = bounded_list(&label, &items, 0, limit);
+        return format!("{}, ...\n", line.trim_end());
+    }
+    bounded_list(&label, &items, found.len() - shown, 2 * LINE_BYTES).0
+}
+
+/// How many implementing types a polymorphic boundary names.
+const DISPATCH_SAMPLE: usize = 3;
+
+/// For a method that implements a trait's or interface's, a `dispatch:` line for each: the method a call may reach it
+/// through and who calls that, then the other types the same call may reach. They are possible callers, never counted
+/// among the proven ones. A trait with [`POLYMORPHIC_BOUNDARY`] and more types gets one line saying so. Empty for any
+/// other symbol, and for a trait nearly every type has (`Clone`, `Display`, ...).
+pub(super) fn dispatch_lines(
+    search: &WorkspaceCodeSearch,
+    path: &str,
+    symbol: &SymbolDef,
+    under: &str,
+    scope: &Scope<'_>,
+) -> Vec<(String, Provenance)> {
+    let caps = GraphCaps {
+        callees: 0,
+        ..GraphCaps::SEARCH
+    };
+    // A trait's file, or one on the way to it, that doesn't read back is asked past as if it were not indexed: what it
+    // alone ties the method to is gone, and what another way reaches is still found. Each round rules out one file or
+    // more, so there is a last.
+    let seams = loop {
+        let seams = search.trait_dispatch(path, symbol, caps, |rel| {
+            scope.allows(search, rel) && !scope.refused(rel)
+        });
+        let ways = || seams.iter().flat_map(|s| once(&s.path).chain(&s.via_paths));
+        scope.confirm(search, ways().map(String::as_str));
+        if ways().all(|rel| scope.read_back_ok(rel)) {
+            break seams;
+        }
+    };
+    let mut lines = Vec::new();
+    for mut seam in seams.into_iter().take(MAX_DISPATCH_TRAITS) {
+        let implementers = readable_implementers(search, scope, seam.implementers);
+        let (target, declared) = scope.capture(|| {
+            for via in &seam.via_paths {
+                scope.note(PathRole::Via, via);
+            }
+            note_implementers(scope, &implementers);
+            let at = scope.shown(PathRole::Via, under, &seam.path);
+            let line = seam.method.start_line;
+            format!("{}::{} ({at}:{line})", seam.trait_name, symbol.name)
+        });
+        if let Some(count) = boundary_count(&implementers) {
+            let line = format!(
+                "dispatch: polymorphic boundary {target}: a call through it may reach any of {count} types"
+            );
+            lines.push((format!("{}\n", clip(&line, LINE_BYTES)), declared));
+            continue;
+        }
+        scope.read_back(search, &mut seam.graph);
+        let callers: Vec<(String, Provenance)> = seam
+            .graph
+            .callers
+            .iter()
+            .chain(&seam.graph.tests)
+            .map(|edge| {
+                scope.capture(|| {
+                    let at = scope.shown(PathRole::Via, under, &edge.path);
+                    let name = edge.symbol.as_deref().map(|name| format!(" {name}"));
+                    format!("{at}:{}{}", edge.line, name.unwrap_or_default())
+                })
+            })
+            .collect();
+        let (mut line, mut provenance) = if callers.is_empty() {
+            (
+                format!("dispatch: possible via {target}\n"),
+                Provenance::default(),
+            )
+        } else {
+            let label = format!("dispatch: possible via {target} from ");
+            bounded_list(&label, &callers, 0, 2 * LINE_BYTES)
+        };
+        provenance.absorb(declared);
+        let others: Vec<(String, Provenance)> = implementers
+            .iter()
+            .filter(|i| i.path != path || !(i.start_line..=i.end_line).contains(&symbol.start_line))
+            .map(|i| {
+                scope.capture(|| {
+                    let at = scope.shown(PathRole::Evidence, under, &i.path);
+                    format!("{} ({at}:{})", i.type_name, i.start_line)
+                })
+            })
+            .collect();
+        if !others.is_empty() {
+            let (more, paths) = bounded_list("  or reaches instead: ", &others, 0, LINE_BYTES);
+            line.push_str(&more);
+            provenance.absorb(paths);
+        }
+        lines.push((line, provenance));
+    }
+    lines
 }
 
 /// `label` and `items` joined by `, ` on one line of at most `limit` bytes: each item cut to [`LINE_BYTES`], the
@@ -470,13 +698,77 @@ pub(in crate::pack::code_search) fn format_file_impact(
     file_impact(search, query, under, scope).map(|answer| answer.text())
 }
 
-/// [`format_file_impact`] as blocks: the file and its symbols, its dependents, its tests, and what changes with it.
+/// [`format_file_impact`] as blocks: the file and its symbols, its dependents, its tests, what changes with it, and what
+/// verifies it.
 pub(in crate::pack::code_search) fn file_impact(
     search: &WorkspaceCodeSearch,
     query: &str,
     under: &str,
     scope: &Scope<'_>,
 ) -> Option<Answer> {
+    let FileImpact {
+        rel,
+        mut answer,
+        related_tests,
+    } = file_impact_of(search, query, under, scope)?;
+    for verify in verify_file(search, &rel, &related_tests, None, under, scope) {
+        add_related(&mut answer, verify);
+    }
+    Some(answer)
+}
+
+/// A file's blast radius, before what verifies it.
+pub(in crate::pack::code_search) struct FileImpact {
+    pub(in crate::pack::code_search) rel: String,
+    pub(in crate::pack::code_search) answer: Answer,
+    pub(in crate::pack::code_search) related_tests: Vec<String>,
+}
+
+/// Appends a line and the files it names, or says that they would be too many.
+fn add_related(answer: &mut Answer, (text, provenance): (String, Provenance)) {
+    if !text.is_empty() && !answer.try_append(Answer::of(text, provenance)) {
+        answer.push_str("... (more related files than one answer names)\n");
+    }
+}
+
+/// The verify commands of the file at `rel`, whose own tests are `related_tests`, then the lines that say how its other
+/// tests reach it, through the callers of `changed`, the symbols a diff changes in it, else of the functions it defines,
+/// then the hubs that stopped the search. Each is empty where there is nothing to say.
+pub(in crate::pack::code_search) fn verify_file(
+    search: &WorkspaceCodeSearch,
+    rel: &str,
+    related_tests: &[String],
+    changed: Option<&[SymbolDef]>,
+    under: &str,
+    scope: &Scope<'_>,
+) -> [(String, Provenance); 3] {
+    let mut tests = VerifyTests::default();
+    for test in related_tests {
+        tests.add(test, None, 1, Vec::new());
+    }
+    let defined = search.symbols_in(rel);
+    let verified: Vec<(String, SymbolDef)> = changed
+        .unwrap_or(&defined)
+        .iter()
+        .filter(|def| def.kind == SymbolKind::Function)
+        .take(MAX_VERIFIED_SYMBOLS)
+        .map(|def| (rel.to_owned(), def.clone()))
+        .collect();
+    let [evidence, hubs] = tests.reach(search, &verified, &[rel], under, scope);
+    [
+        scope.capture(|| tests.commands(search, scope)),
+        evidence,
+        hubs,
+    ]
+}
+
+/// [`file_impact`] without what verifies the file, for a caller that shows several and must fit them all first.
+pub(in crate::pack::code_search) fn file_impact_of(
+    search: &WorkspaceCodeSearch,
+    query: &str,
+    under: &str,
+    scope: &Scope<'_>,
+) -> Option<FileImpact> {
     let rel = resolve_indexed_file(search, query, under, scope)?;
     scope.confirm(search, [rel.as_str()]);
     if !scope.read_back_ok(&rel) {
@@ -524,11 +816,6 @@ pub(in crate::pack::code_search) fn file_impact(
         text.push_str(&bounded_list("symbols: ", &unplaced(names), hidden, LIST_BYTES).0);
     }
     let mut answer = Answer::of(text, provenance);
-    let add = |answer: &mut Answer, (text, provenance): (String, Provenance)| {
-        if !answer.try_append(Answer::of(text, provenance)) {
-            answer.push_str("... (more related files than one answer names)\n");
-        }
-    };
     if !impact.dependent_files.is_empty() {
         let items: Vec<(String, Provenance)> = impact
             .dependent_files
@@ -548,7 +835,7 @@ pub(in crate::pack::code_search) fn file_impact(
             })
             .collect();
         let hidden = total.saturating_sub(items.len());
-        add(
+        add_related(
             &mut answer,
             bounded_list("dependents: ", &items, hidden, LIST_BYTES),
         );
@@ -559,29 +846,16 @@ pub(in crate::pack::code_search) fn file_impact(
             .iter()
             .map(|test| scope.capture(|| scope.shown(PathRole::Via, under, test)))
             .collect();
-        add(&mut answer, bounded_list("tests: ", &tests, 0, LIST_BYTES));
-        let mut targets: Vec<VerifyTarget> = Vec::new();
-        for test in &impact.related_tests {
-            if let Some(ecosystem) = ecosystem_of(test) {
-                let target = VerifyTarget {
-                    ecosystem,
-                    rel_path: test.clone(),
-                    test_name: None,
-                };
-                if !targets.contains(&target) {
-                    targets.push(target);
-                }
-            }
-        }
-        let verify = scope.capture(|| verify_commands(search, &targets, scope));
-        if !verify.0.is_empty() {
-            add(&mut answer, verify);
-        }
+        add_related(&mut answer, bounded_list("tests: ", &tests, 0, LIST_BYTES));
     }
     if let Some(peers) = also_changed_line(search, &rel, under, scope) {
-        add(&mut answer, peers);
+        add_related(&mut answer, peers);
     }
-    Some(answer)
+    Some(FileImpact {
+        rel,
+        answer,
+        related_tests: impact.related_tests,
+    })
 }
 
 /// Whether `query` is a unified diff: a `--- ` and a `+++ ` file header and an `@@ ` hunk header, each at a line's
@@ -828,6 +1102,85 @@ pub(in crate::pack::code_search) fn parse_unified_diff_to_file_diffs(
         }
     }
     diffs
+}
+
+/// The functions of the indexed text that the hunks of the unified diff `query` touch, by file, for the files `scope`
+/// admits. A hunk whose new side isn't what the index holds there (the diff is of other revisions) names none, since
+/// its line numbers would point at the wrong symbols.
+pub(in crate::pack::code_search) fn changed_symbols(
+    search: &WorkspaceCodeSearch,
+    query: &str,
+    scope: &Scope<'_>,
+) -> HashMap<String, Vec<SymbolDef>> {
+    let mut changed: HashMap<String, Vec<SymbolDef>> = HashMap::new();
+    let mut lines = query.lines().peekable();
+    let mut file: Option<String> = None;
+    while let Some(line) = lines.next() {
+        if line.starts_with("--- ")
+            && let Some(header) = lines.peek().and_then(|next| next.strip_prefix("+++ "))
+        {
+            file = diff_path(search, header, "b/").filter(|rel| scope.allows(search, rel));
+            lines.next();
+            continue;
+        }
+        if !line.starts_with("@@ ") {
+            continue;
+        }
+        let (mut old_left, mut new_left) = hunk_counts(line);
+        let mut at = hunk_starts(line).map_or(0, |(_, new)| new);
+        let (mut touched, mut held) = (Vec::new(), Vec::new());
+        while (old_left > 0 || new_left > 0)
+            && let Some(row) = lines.next_if(|row| {
+                matches!(
+                    row.as_bytes().first(),
+                    None | Some(b' ' | b'-' | b'+' | b'\\')
+                )
+            })
+        {
+            match row.as_bytes().first() {
+                Some(b'\\') => {}
+                Some(b'-') => {
+                    old_left = old_left.saturating_sub(1);
+                    touched.push(at);
+                }
+                mark => {
+                    if mark == Some(&b'+') {
+                        touched.push(at);
+                    } else {
+                        old_left = old_left.saturating_sub(1);
+                    }
+                    held.push((at, row.get(1..).unwrap_or("")));
+                    new_left = new_left.saturating_sub(1);
+                    at += 1;
+                }
+            }
+        }
+        let Some(rel) = &file else { continue };
+        let Some(content) = search.file_content(rel) else {
+            continue;
+        };
+        let text: Vec<&str> = content.lines().collect();
+        let holds =
+            |(at, row): &(usize, &str)| at.checked_sub(1).and_then(|i| text.get(i)) == Some(row);
+        if !held.iter().all(holds) {
+            continue;
+        }
+        let symbols = search.symbols_in(rel);
+        let known = changed.entry(rel.clone()).or_default();
+        for at in touched {
+            let innermost = symbols
+                .iter()
+                .filter(|def| {
+                    def.kind == SymbolKind::Function
+                        && (def.start_line..=def.end_line).contains(&at)
+                })
+                .min_by_key(|def| def.end_line - def.start_line);
+            if let Some(def) = innermost.filter(|def| !known.contains(def)) {
+                known.push(def.clone());
+            }
+        }
+    }
+    changed
 }
 
 /// The symbols the unified diff `query` removes and what still names them ([`removed_symbols_report`]):

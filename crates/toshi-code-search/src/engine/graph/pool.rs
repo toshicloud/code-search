@@ -22,6 +22,10 @@ pub(super) fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// The low bits of [`CompactRef::line_and_flags`] that hold the line; the three above are flags.
+pub(crate) const REF_LINE_BITS: u32 = 29;
+pub(crate) const REF_LINE_MASK: u32 = (1 << REF_LINE_BITS) - 1;
+
 /// Stores each distinct string once and names it by a [`SymId`].
 #[derive(Debug, Default)]
 pub(crate) struct SymPool {
@@ -228,12 +232,15 @@ impl SymPool {
             assert_ne!(v, u32::MAX, "enclosing index must not collide with the None sentinel");
             v
         }).unwrap_or(u32::MAX);
-        let mut line_and_flags = to_u32(r.line) & ((1u32 << 30) - 1);
+        let mut line_and_flags = to_u32(r.line) & REF_LINE_MASK;
         if r.is_call {
             line_and_flags |= 1u32 << 31;
         }
         if r.is_in_test {
             line_and_flags |= 1u32 << 30;
+        }
+        if r.is_implements {
+            line_and_flags |= 1u32 << 29;
         }
         CompactRef {
             target_name: self.intern(&r.target_name),
@@ -303,13 +310,13 @@ pub(crate) struct CompactRef {
     pub(crate) receiver: Option<SymId>,
     /// Index into the file's [`FileGraphEntry::symbols`] of the innermost enclosing symbol; `u32::MAX` is `None`.
     pub(crate) enclosing_idx: u32,
-    /// Bit 31 `is_call`, bit 30 `is_in_test`, bits `0..30` the line.
+    /// Bit 31 `is_call`, bit 30 `is_in_test`, bit 29 `is_implements`, bits `0..29` the line.
     pub(crate) line_and_flags: u32,
 }
 
 impl CompactRef {
     pub(crate) fn line(&self) -> usize {
-        (self.line_and_flags & ((1u32 << 30) - 1)) as usize
+        (self.line_and_flags & REF_LINE_MASK) as usize
     }
 
     pub(crate) fn enclosing(&self) -> Option<usize> {
@@ -322,6 +329,11 @@ impl CompactRef {
 
     pub(crate) fn is_in_test(&self) -> bool {
         (self.line_and_flags >> 30) & 1 == 1
+    }
+
+    /// The enclosing type declares the target as a supertype.
+    pub(crate) fn is_implements(&self) -> bool {
+        (self.line_and_flags >> 29) & 1 == 1
     }
 }
 

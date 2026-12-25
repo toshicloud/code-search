@@ -39,7 +39,9 @@ pub struct CompilerEdge {
     pub confidence: u8,
 }
 
-type EdgeKey = (String, usize, String, usize, String, CompilerEdgeKind);
+/// A site and the source that verified it: a site two sources verify is held once for each, so neither takes over the
+/// other's confidence, and dropping one source's edges leaves the other's.
+type EdgeKey = (String, usize, String, usize, String, CompilerEdgeKind, EdgeSource);
 type SymbolIndex = HashMap<(String, String), Vec<usize>>;
 
 #[derive(Default, Debug, Clone)]
@@ -77,7 +79,7 @@ impl CompilerEdgeStore {
             if !is_safe_rel_path(&edge.caller_path) || !is_safe_rel_path(&edge.callee_path) {
                 continue;
             }
-            edge.confidence = edge.confidence.clamp(95, 100);
+            edge.confidence = edge.confidence.clamp(1, 100);
             let key = (
                 edge.caller_path.clone(),
                 edge.caller_line,
@@ -85,13 +87,10 @@ impl CompilerEdgeStore {
                 edge.callee_line,
                 edge.callee_symbol.clone(),
                 edge.kind,
+                edge.source,
             );
             if let Some(&id) = self.unique.get(&key) {
                 let old = &mut self.edges[id];
-                // A site also verified by LSP must survive replacement of index.scip.
-                if edge.source == EdgeSource::Lsp {
-                    old.source = EdgeSource::Lsp;
-                }
                 old.confidence = old.confidence.max(edge.confidence);
                 if old.caller_symbol.is_none()
                     && let Some(symbol) = edge.caller_symbol
@@ -310,7 +309,48 @@ fn number(bytes: &mut &[u8]) -> Result<u32, &'static str> {
 
 type Lookup = for<'a> fn(&'a CompilerEdgeStore, &str, &str) -> Vec<&'a CompilerEdge>;
 
+/// The live call and macro edges `lookup` finds: what a caller or callee is told from.
 fn live_edges<'a>(
+    view: &GraphView<'a>,
+    delta: &'a CompilerEdgeStore,
+    path: &str,
+    name: &str,
+    lookup: Lookup,
+    allow_path: &impl Fn(&str) -> bool,
+) -> Vec<&'a CompilerEdge> {
+    let mut edges = live_edges_of_any_kind(view, delta, path, name, lookup, allow_path);
+    edges.retain(|e| e.kind != CompilerEdgeKind::Implements);
+    edges
+}
+
+/// The live `Implements` edges from `name` in `path` to what it implements. They are a relation of their own: no
+/// caller, callee or transitive walk ever takes one for a call.
+pub(crate) fn implements_of<'a>(
+    view: &GraphView<'a>,
+    delta: &'a CompilerEdgeStore,
+    path: &str,
+    name: &str,
+    allow_path: &impl Fn(&str) -> bool,
+) -> Vec<&'a CompilerEdge> {
+    let mut edges = live_edges_of_any_kind(view, delta, path, name, CompilerEdgeStore::outgoing, allow_path);
+    edges.retain(|e| e.kind == CompilerEdgeKind::Implements);
+    edges
+}
+
+/// The live `Implements` edges to `name` in `path` from what implements it ([`implements_of`]).
+pub(crate) fn implemented_by<'a>(
+    view: &GraphView<'a>,
+    delta: &'a CompilerEdgeStore,
+    path: &str,
+    name: &str,
+    allow_path: &impl Fn(&str) -> bool,
+) -> Vec<&'a CompilerEdge> {
+    let mut edges = live_edges_of_any_kind(view, delta, path, name, CompilerEdgeStore::incoming, allow_path);
+    edges.retain(|e| e.kind == CompilerEdgeKind::Implements);
+    edges
+}
+
+fn live_edges_of_any_kind<'a>(
     view: &GraphView<'a>,
     delta: &'a CompilerEdgeStore,
     path: &str,
@@ -328,8 +368,7 @@ fn live_edges<'a>(
                 .filter(|e| delta.admits_base(e) && live(&e.caller_path) && live(&e.callee_path)),
         );
     }
-    edges
-        .retain(|e| e.kind != CompilerEdgeKind::Implements && allow_path(&e.caller_path) && allow_path(&e.callee_path));
+    edges.retain(|e| allow_path(&e.caller_path) && allow_path(&e.callee_path));
     edges
 }
 

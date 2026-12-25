@@ -20,6 +20,7 @@ pub mod compiler_edges;
 #[cfg(test)]
 mod compiler_edges_tests;
 mod compress;
+mod doc_class;
 pub mod graph;
 pub(crate) mod ingest_guard;
 mod intern;
@@ -42,12 +43,14 @@ use compiler_edges::CompilerEdgeStore;
 pub use compiler_edges::{CompilerEdge, CompilerEdgeKind, EdgeSource};
 pub use scip_import::{MAX_SCIP_BYTES, ScipError};
 pub use graph::{
-    DEFAULT_MAX_SITES_PER_SYMBOL, DependentFile, FileDiff, FileImpactReport, GraphCaps, GraphEdge, RemovedSymbolImpact,
-    RemovedSymbolsReport, SurvivingSite, SurvivingSiteKind, SymbolGraph, SymbolLocation, TransitiveCallerEdge,
+    DEFAULT_MAX_SITES_PER_SYMBOL, DependentFile, FileDiff, FileImpactReport, GraphCaps, GraphEdge, Implementer,
+    ReachingTest, ReachingTests, RemovedSymbolImpact, RemovedSymbolsReport, StoppedHub, SurvivingSite,
+    SurvivingSiteKind, SymbolGraph, SymbolLocation, TestHop, TraitDispatch, TransitiveCallerEdge,
     TransitiveCallersReport, verify_call_line_fresh,
 };
 pub use shaping::{ConfidenceTier, DirGroupCount, ShapedSearch, classify_search};
 use compress::CompressedContent;
+pub use doc_class::DocClass;
 pub use prepare::{PreparedDoc, prepare_doc_with_sha256};
 use prepare::prepare_doc;
 use intern::{DocId, FieldIndex, TermId, TermInterner};
@@ -219,6 +222,8 @@ pub struct SearchHit {
     pub snippet_end_line: usize,
     pub total_lines: usize,
     pub is_test_file: bool,
+    /// Its file is generated or a fixture and the query asked for neither, so it was ranked down.
+    pub demoted: bool,
 }
 
 
@@ -269,6 +274,7 @@ struct IndexedDoc {
     body_len: usize,
     pub(super) total_lines: usize,
     pub(super) is_test_file: bool,
+    class: DocClass,
     pub(super) fallback_symbol_is_test: Box<[bool]>,
 }
 
@@ -512,6 +518,11 @@ impl CodeSearchIndex {
         self.graph.shrink_to_fit();
     }
 
+    /// Whether `path` is generated code or a fixture; neither where it is not indexed.
+    pub fn doc_class(&self, path: &str) -> DocClass {
+        self.find(path).map(DocRef::class).unwrap_or_default()
+    }
+
     /// The raw SHA-256 bytes of `path`'s indexed text, or `None` if it is not indexed (or no hex digest was kept).
     pub fn file_sha256_bytes(&self, path: &str) -> Option<[u8; 32]> {
         self.find(path).and_then(DocRef::sha256)
@@ -662,8 +673,8 @@ impl CodeSearchIndex {
 
     /// The lexical census of `symbol`, defined in `path`: complete when every mention of its name (or an import
     /// alias of it) in the files `allow_path` admits is its definition, an import, an edge of `reported`, another
-    /// definition or a call on another known container; otherwise the open frontier. A symbol no longer in `path`
-    /// is unverified, and a path `allow_path` rejects is never read, counted or named.
+    /// definition or a call on another known container that can't dispatch to it; otherwise the open frontier. A symbol
+    /// no longer in `path` is unverified, and a path `allow_path` rejects is never read, counted or named.
     pub fn caller_check(
         &self,
         path: &str,
@@ -684,7 +695,8 @@ impl CodeSearchIndex {
         let admitted: HashSet<&str> = self.live_docs().map(|(_, d)| d.path()).filter(|p| allow_path(p)).collect();
         // Only the files that can name the symbol are inflated; the census still counts and resolves over every admitted one.
         let texts = self.census_candidates(path, symbol, reported, &admitted);
-        caller_check::census(self.graph_view(), path, symbol, reported, &admitted, texts.iter().map(|d| (d.path.as_str(), &*d.text)))
+        let docs = texts.iter().map(|d| (d.path.as_str(), &*d.text));
+        caller_check::census(self.graph_view(), Some(&self.compiler_edges()), path, symbol, reported, &admitted, docs)
     }
 
     /// Every indexed path `allow_path` admits, sorted.

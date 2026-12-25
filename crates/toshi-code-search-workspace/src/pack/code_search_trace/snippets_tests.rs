@@ -442,6 +442,8 @@ fn two_phase_block_fit_sheds_snippets_before_compact_sites_and_gradual_packing_a
         caller_check: "caller_check: partial (d1; open frontier: function_value; sites: src/v.rs:2)\n".into(),
         frontier_details: "open_frontier (1 group; certified: 2 callers, 0 tests):\n  [function_value] value_ref (1): src/v.rs:2\n".into(),
         verify: Default::default(),
+        indirect_tests: Default::default(),
+        stopped_hubs: Default::default(),
         graph: SymbolGraph::default(),
     }
     };

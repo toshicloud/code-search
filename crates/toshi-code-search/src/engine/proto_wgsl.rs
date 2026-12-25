@@ -140,6 +140,7 @@ impl<'a> Index<'a> {
                 line,
                 is_call,
                 is_in_test: self.is_test,
+                is_implements: false,
             });
         }
     }

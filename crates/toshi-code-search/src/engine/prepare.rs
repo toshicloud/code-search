@@ -7,7 +7,7 @@ use crate::sha256::sha256_bytes;
 
 use super::compress::{self, CompressedContent, count_terms, field_terms};
 use super::shard::trigram::extract_doc_trigrams;
-use super::{IndexedDoc, PrecomputedTrigrams, SymbolDef, SymbolKind, ast, ingest_guard, scoring};
+use super::{DocClass, IndexedDoc, PrecomputedTrigrams, SymbolDef, SymbolKind, ast, ingest_guard, scoring};
 
 /// A file's index entry made without touching any [`super::CodeSearchIndex`], so the parse, tokens and hash can be made
 /// off any lock and committed by [`super::CodeSearchIndex::upsert_prepared`].
@@ -110,13 +110,14 @@ pub fn prepare_doc_with_sha256(
     let (path_terms, path_len) = field_terms(&path);
     let (doc_header_terms, doc_header_len) =
         field_terms(&scoring::extract_doc_header(&clean_content));
-    // A non-code bulk file posts no body terms, and stays a census candidate through `body_truncated`.
-    let (body_terms, body_len, body_truncated) = if compress::is_body_noise_path(&path) {
+    // A non-code bulk or minified file posts no body terms, and stays a census candidate through `body_truncated`.
+    let (body_terms, body_len, body_truncated) = if minified || compress::is_body_noise_path(&path) {
         (HashMap::new(), 0, true)
     } else {
         compress::body_terms(&clean_content)
     };
 
+    let class = DocClass::of(&path, &content);
     let total_lines = content.lines().count();
     let sha256_str = std::sync::OnceLock::new();
     let sha256 = match sha256_hex {
@@ -154,6 +155,7 @@ pub fn prepare_doc_with_sha256(
         body_len,
         total_lines,
         is_test_file,
+        class,
         fallback_symbol_is_test: Box::default(),
     };
     Some(PreparedDoc {

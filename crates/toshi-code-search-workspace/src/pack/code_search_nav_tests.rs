@@ -156,9 +156,15 @@ fn trace_and_tier_one_search_name_their_tests_verify_commands_failed_then_fastes
         &asked("tally_invoice", None, Some("trace")),
         None,
     );
-    assert!(
-        verify_block(&without).is_empty(),
-        "no report cache, no verify commands: {without}"
+    assert_eq!(
+        verify_block(&without),
+        [
+            "verify commands, ranked subset (not exhaustive): 3 of 3",
+            "1. pytest tests/test_broken.py [unknown]",
+            "2. pytest tests/test_fast.py [unknown]",
+            "3. pytest tests/test_slow.py [unknown]",
+        ],
+        "no report cache, no outcomes to rank by: {without}"
     );
 }
 

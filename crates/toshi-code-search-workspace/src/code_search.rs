@@ -18,10 +18,11 @@ pub use engine::graph::{
 pub use engine::{
     AstFileAnalysis, AstLang, CallerCheckReport, CallerResolve, CallerTarget, CompilerEdge,
     CompilerEdgeKind, ConfidenceTier, DEFAULT_MAX_SITES_PER_SYMBOL, DependentFile, DirGroupCount,
-    EdgeSource, FileDiff, FileImpactReport, FrontierReason, FrontierSite, GraphCaps, GraphEdge,
-    LevelOpen, MAX_SCIP_BYTES, MultiLevelCallerCheck, RemovedSymbolImpact, RemovedSymbolsReport,
-    SearchHit, ShapedSearch, SurvivingSite, SurvivingSiteKind, SymbolDef, SymbolGraph, SymbolKind,
-    SymbolLocation, TransitiveCallerEdge, TransitiveCallersReport, classify_search, is_docs_path,
+    DocClass, EdgeSource, FileDiff, FileImpactReport, FrontierReason, FrontierSite, GraphCaps,
+    GraphEdge, Implementer, LevelOpen, MAX_SCIP_BYTES, MultiLevelCallerCheck, ReachingTest,
+    ReachingTests, RemovedSymbolImpact, RemovedSymbolsReport, SearchHit, ShapedSearch, StoppedHub,
+    SurvivingSite, SurvivingSiteKind, SymbolDef, SymbolGraph, SymbolKind, SymbolLocation, TestHop,
+    TraitDispatch, TransitiveCallerEdge, TransitiveCallersReport, classify_search, is_docs_path,
     run_multilevel, verify_call_line_fresh,
 };
 pub use engine::{
@@ -768,11 +769,31 @@ impl WorkspaceCodeSearch {
         policy: Option<&ReadPolicy>,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<SearchHit> {
+        self.search_scoped_readable(query, limit, policy, DocClass::default(), allow_path)
+    }
+
+    /// [`WorkspaceCodeSearch::search_filtered_readable`] for a caller whose scope asks for the files of `asked`
+    /// ([`CodeSearchIndex::search_scoped`]).
+    pub fn search_scoped_readable(
+        &self,
+        query: &str,
+        limit: usize,
+        policy: Option<&ReadPolicy>,
+        asked: DocClass,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<SearchHit> {
         if self.gitignore_unreadable {
             return Vec::new();
         }
         let readable = self.readable_by(policy);
-        self.search_filtered(query, limit, |path| allow_path(path) && readable(path))
+        self.index.search_scoped(query, limit, asked, |path| {
+            allow_path(path) && readable(path)
+        })
+    }
+
+    /// Whether the indexed file at `rel` is generated code or a fixture.
+    pub fn doc_class(&self, rel: &str) -> DocClass {
+        self.index.doc_class(rel)
     }
 
     /// How many files are indexed.
@@ -844,6 +865,52 @@ impl WorkspaceCodeSearch {
             return Vec::new();
         }
         self.index.impl_files_for(name, max_files, allow_path)
+    }
+    /// The types that implement or extend the `name` declared in `rel`, in paths `allow` admits.
+    pub fn implementers(
+        &self,
+        name: &str,
+        rel: &str,
+        allow: impl Fn(&str) -> bool,
+    ) -> Vec<Implementer> {
+        if self.gitignore_unreadable {
+            return Vec::new();
+        }
+        self.index.implementers(name, Some(rel), allow)
+    }
+    /// The trait methods a call may reach `symbol` (defined in `rel`) through, with every path one `allow` admits.
+    pub fn trait_dispatch(
+        &self,
+        rel: &str,
+        symbol: &SymbolDef,
+        caps: GraphCaps,
+        allow: impl Fn(&str) -> bool,
+    ) -> Vec<TraitDispatch> {
+        if self.gitignore_unreadable {
+            return Vec::new();
+        }
+        self.index.trait_dispatch(rel, symbol, caps, allow)
+    }
+    /// The tests that reach any of `seeds` through at most three calls, nearest first, cut to `cap`; `confirm` says of
+    /// each path it is given whether its file still reads back.
+    pub fn reaching_tests(
+        &self,
+        seeds: &[(String, SymbolDef)],
+        cap: usize,
+        allow: impl Fn(&str) -> bool,
+        confirm: impl Fn(&[&str]) -> Vec<bool>,
+    ) -> ReachingTests {
+        if self.gitignore_unreadable {
+            return ReachingTests::default();
+        }
+        self.index.reaching_tests(seeds, cap, allow, confirm)
+    }
+    /// The test files that by name and place are `rel`'s own, cut to `cap`.
+    pub fn nearby_tests(&self, rel: &str, cap: usize, allow: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.gitignore_unreadable {
+            return Vec::new();
+        }
+        self.index.nearby_tests(rel, cap, allow)
     }
     /// The callers of `symbol` (defined in `rel`) up to `max_depth` (at most 10) hops out, paths admitted by `allow`, cut to `cap`.
     pub fn transitive_callers(
