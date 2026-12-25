@@ -29,18 +29,9 @@ pub(crate) const MINIFIED_MIN_BYTES: usize = 4_096;
 /// Average bytes per line above which a file `>= MINIFIED_MIN_BYTES` is treated as minified/generated.
 pub(crate) const MINIFIED_AVG_LINE_BYTES: usize = 500;
 
-/// Explicit safe `.env.*` template basenames (lowercase) that are allowed to be indexed.
-const SAFE_ENV_EXACT: &[&str] = &[
-    ".env.example",
-    ".env.sample",
-    ".env.template",
-    ".env.dist",
-    ".env.defaults",
-    ".env.schema",
-];
-
-/// Safe multi-part template suffixes for `.env.<env>.<suffix>` files (lowercase).
-const SAFE_ENV_SUFFIXES: &[&str] = &[".example", ".sample", ".template"];
+/// The only dotenv basename endings (lowercase) that may be indexed: `.env.example` and `<name>.env.example`, and
+/// the same for `sample` and `template`. Every other dotenv spelling, `.env.dist` included, may hold real values.
+const SAFE_ENV_ENDINGS: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
 /// Private key / certificate file extensions denied at ingest (lowercase).
 const DENIED_SECRET_EXTENSIONS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"];
@@ -57,20 +48,22 @@ const DENIED_CREDENTIAL_NAMES: &[&str] =
 ///
 /// Matches case-insensitively on the normalized basename after stripping invisible Unicode controls
 /// so filenames cannot evade matching via zero-width or bidi characters.
-pub(crate) fn is_denied_secret_path(rel_path: &str) -> bool {
+pub fn is_denied_secret_path(rel_path: &str) -> bool {
     let clean = strip_invisible_unicode(rel_path);
     let Some(raw_base) = clean.split(['/', '\\']).rfind(|seg| !seg.is_empty()) else {
         return false;
     };
     let base = raw_base.to_ascii_lowercase();
 
-    if base == ".env" {
-        return true;
-    }
-    if base.starts_with(".env.") {
-        let safe = SAFE_ENV_EXACT.contains(&base.as_str())
-            || SAFE_ENV_SUFFIXES.iter().any(|suffix| base.ends_with(suffix));
-        return !safe;
+    // `.env`, `.env.*`, `*.env` and `*.env.*`: a template ending is safe only as the whole dotenv part, so
+    // `.env.local.example` stays out while `foo.env.example` is taken.
+    if base.ends_with(".env") || base.contains(".env.") {
+        let template = SAFE_ENV_ENDINGS
+            .iter()
+            .any(|ending| base.strip_suffix(ending).is_some_and(|stem| !stem.contains(".env")));
+        if !template {
+            return true;
+        }
     }
     if DENIED_SECRET_EXTENSIONS.iter().any(|ext| base.ends_with(ext)) {
         return true;
@@ -140,6 +133,14 @@ mod tests {
             "sub/.env.production",
             "a\\b\\.env.staging",
             ".env.example.local",
+            ".env.dist",
+            ".env.defaults",
+            ".env.schema",
+            "foo.env",
+            "foo.env.local",
+            "deploy/FOO.Env.Prod",
+            "deploy/.env.production.example",
+            "foo\u{200B}.env",
             "certs/server.key",
             "certs/priv.PEM",
             "tls/bundle.p12",
@@ -152,6 +153,7 @@ mod tests {
             "keys/id_ed25519.old",
             "keys/id_ecdsa",
             "keys/id_ecdsa.priv",
+            "keys/id_rsa.env.example",
             ".npmrc",
             "nested/.netrc",
             "_netrc",
@@ -168,12 +170,10 @@ mod tests {
             ".env.example",
             ".env.sample",
             ".env.template",
-            ".env.dist",
-            ".env.defaults",
-            ".env.schema",
-            "deploy/.env.production.example",
-            "deploy/.env.staging.sample",
-            "deploy/.env.local.template",
+            "foo.env.example",
+            "deploy/foo.env.sample",
+            "deploy/foo.env.TEMPLATE",
+            "src/environment.rs",
             "keys/id_rsa.pub",
             "keys/id_ed25519.pub",
             "keys/id_ecdsa.pub",

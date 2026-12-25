@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 use crate::workspace::parse_cache::{content_hash, content_hash_hex};
+use crate::workspace::{ReadPolicy, check_read};
 
 use crate::disk::code_search_prewarm::open_dir_nofollow;
 use crate::disk::{OPEN_FILE, OPEN_FOLDER, open_at};
@@ -140,14 +141,20 @@ fn read_git_dirs(root: &Path, root_fd: &OwnedFd, file_type: libc::mode_t) -> Opt
 impl GitIndexSnapshot {
     /// Load `<gitdir>/index` for `root` without taking any lock or writing to `.git/`.
     /// Returns `None` if not a git repo, if the index uses split-index (`link`), or on any parse/security refusal.
+    #[cfg(test)]
     pub(crate) fn load(root: &Path) -> Option<Self> {
+        Self::load_readable(root, None)
+    }
+
+    /// [`GitIndexSnapshot::load`] reading no `.gitattributes` that `policy` refuses.
+    pub(crate) fn load_readable(root: &Path, policy: Option<&ReadPolicy>) -> Option<Self> {
         let real_root = std::fs::canonicalize(root).ok()?;
         let (dirs, worktree) = find_worktree(&real_root)?;
         let subdir = real_root.strip_prefix(worktree).ok()?.to_str()?;
         let gitdir_fd = open_dir_nofollow(&dirs.gitdir).ok()?;
         let commondir_fd = open_dir_nofollow(&dirs.commondir).ok()?;
         // Disable shared OID->SHA256 shortcut if smudge/CRLF/encoding filters are configured in repo/worktree.
-        if has_working_tree_filters(&real_root, worktree, &gitdir_fd, &commondir_fd) {
+        if has_working_tree_filters(&real_root, worktree, &gitdir_fd, &commondir_fd, policy) {
             return None;
         }
         let oid_len = detect_oid_len(&commondir_fd);
@@ -464,6 +471,7 @@ fn has_working_tree_filters(
     worktree: &Path,
     gitdir_fd: &OwnedFd,
     commondir_fd: &OwnedFd,
+    policy: Option<&ReadPolicy>,
 ) -> bool {
     let check_file =
         |dir: &OwnedFd, name: &str, pred: fn(&str) -> bool| match read_optional_regular_text(
@@ -491,6 +499,10 @@ fn has_working_tree_filters(
         }
     }
     for dir in root.ancestors() {
+        // Refused, it isn't read and its filters can't be ruled out: digests then come from the files themselves.
+        if check_read(policy, &dir.join(".gitattributes").to_string_lossy()).is_err() {
+            return true;
+        }
         let Ok(fd) = open_dir_nofollow(dir) else {
             return true;
         };

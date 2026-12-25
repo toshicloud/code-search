@@ -113,8 +113,97 @@ pub trait GitHistoryProvider: Send + Sync {
             DiffSpec::Ref(_) | DiffSpec::Range(_) => None,
         }
     }
+
+    /// [`GitHistoryProvider::recent_commits`] as if no path `allow` refuses had ever been committed: such a path adds
+    /// nothing to a commit's file count, and a commit of nothing else is left out.
+    fn recent_commits_readable(
+        &self,
+        workspace_root: &str,
+        max_commits: usize,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<CommitRecord>> {
+        let mut commits = self.recent_commits(workspace_root, max_commits)?;
+        retain_readable(&mut commits, allow);
+        Some(commits)
+    }
+
+    /// [`GitHistoryProvider::unified_diff_spec`] without the record of any path `allow` refuses. A provider that
+    /// bounds the diff's size overrides this to leave those paths out first, so they never displace a readable one.
+    fn unified_diff_readable(
+        &self,
+        workspace_root: &str,
+        spec: &DiffSpec,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.unified_diff_spec(workspace_root, spec)
+            .map(|diff| readable_diff(&diff, allow))
+    }
 }
 
+/// Drop every path `allow` refuses from `commits`, and every commit left with none that had some.
+pub fn retain_readable(commits: &mut Vec<CommitRecord>, allow: &dyn Fn(&str) -> bool) {
+    commits.retain_mut(|commit| {
+        let had_files = !commit.files.is_empty();
+        commit.files.retain(|path| allow(path));
+        !had_files || !commit.files.is_empty()
+    });
+}
+
+/// `diff` without each `diff --git` record that names a path `allow` refuses, or one it quotes and so can't be told.
+pub fn readable_diff(diff: &str, allow: &dyn Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(diff.len());
+    let mut rest = diff;
+    while !rest.is_empty() {
+        let end = rest
+            .match_indices("\ndiff --git ")
+            .next()
+            .map_or(rest.len(), |(at, _)| at + 1);
+        let (record, tail) = rest.split_at(end);
+        if !record.starts_with("diff --git ") || record_paths_allowed(record, allow) {
+            out.push_str(record);
+        }
+        rest = tail;
+    }
+    out
+}
+
+fn record_paths_allowed(record: &str, allow: &dyn Fn(&str) -> bool) -> bool {
+    let head = record.lines().next().unwrap_or_default();
+    let named = head.trim_start_matches("diff --git ");
+    if named.contains('"') {
+        return false;
+    }
+    // Without renames both sides are one path, so the header halves evenly even where the path holds ` b/`.
+    let half = named.len() / 2;
+    if named.as_bytes().get(half) == Some(&b' ')
+        && let (Some(old), Some(new)) = (
+            named[..half].strip_prefix("a/"),
+            named[half + 1..].strip_prefix("b/"),
+        )
+        && old == new
+    {
+        return allow(old);
+    }
+    let mut told = false;
+    for line in record.lines().take_while(|line| !line.starts_with("@@ ")) {
+        for (prefix, marker) in [
+            ("--- ", "a/"),
+            ("+++ ", "b/"),
+            ("rename from ", ""),
+            ("rename to ", ""),
+            ("copy from ", ""),
+            ("copy to ", ""),
+        ] {
+            if let Some(path) = line.strip_prefix(prefix).filter(|p| *p != "/dev/null") {
+                told = true;
+                if !allow(path.strip_prefix(marker).unwrap_or(path)) {
+                    return false;
+                }
+            }
+        }
+    }
+    told
+}
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::InMemoryGitHistory;
 

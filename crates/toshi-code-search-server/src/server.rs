@@ -1,27 +1,28 @@
 //! Four threads handle queued searches and outlines without blocking the dispatcher.
 //! Cancellation is registered before enqueueing, including for work not yet started.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::disk;
+use crate::disk::read_policy::effective_policy;
 use crate::workspace::FsError;
 use crate::workspace::FsErrorKind;
 use crate::workspace::{ReadPolicy, ToolCall};
 use crate::workspace::{
-    code_search::{CodeSearchCache, WorkspaceCodeSearch},
+    code_search::CodeSearchCache,
     pack::{
-        CODE_SEARCH, CodeSearchServices, Failure,
+        CODE_SEARCH, CodeSearchServices, Done, Failure,
         code_search::{
             CancellableFs, code_search_args, resolve_search_folder, run_code_search_with_cancel,
         },
         fs::{Contents, Fs, Stat},
+        provenance::Provenance,
         sandbox_fs,
     },
 };
@@ -30,13 +31,17 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     CancelParams, FrameRead, GitSnapshotParams, HitSeed, InvalidateParams, MAX_FRAME_BYTES,
-    OutlineParams, OutlineResult, PROTOCOL_VERSION, PrewarmParams, Request, Response,
-    SearchParams, SearchResult, read_line_capped, write_response,
+    OutlineParams, OutlineResult, PROTOCOL_VERSION, PROVENANCE_VERSION, PrewarmParams,
+    ProvenanceBlock, Request, Response, SearchParams, SearchProvenance, SearchResult,
+    read_line_capped, write_response,
 };
+use toshi_code_search::engine::is_denied_secret_path;
 
 const MAX_SEARCHES: usize = 4;
 const MAX_PENDING_SEARCHES: usize = 16;
 const MAX_OUTLINE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+/// The most hits a reply offers for follow-up by position.
+const MAX_HIT_SEEDS: usize = 3;
 const TICK: Duration = Duration::from_millis(200);
 
 enum Incoming {
@@ -189,8 +194,14 @@ impl Server {
             }),
             "prewarm" => {
                 let params: PrewarmParams = decode(id, params)?;
-                disk::session_cwd_prewarm_hook(|| true)(&params.cwd);
-                json!({"ok": true})
+                match params.sandbox {
+                    Some(policy) => {
+                        disk::prewarm(&params.cwd, policy);
+                        json!({"ok": true})
+                    }
+                    // What the coming session may read isn't known, so nothing is walked for it.
+                    None => json!({"ok": true, "skipped": "no_policy"}),
+                }
             }
             "invalidate" => {
                 let params = decode(id, params)?;
@@ -250,10 +261,16 @@ impl Server {
 }
 
 fn handle_git_snapshot(id: u64, params: GitSnapshotParams) -> Response {
-    let policy = params.sandbox.map(|p| ReadPolicy {
-        read_denies: p.read_denies,
-        read_exceptions: p.read_exceptions,
+    let policy = params.sandbox.map(|wire| {
+        // A folder that can't be resolved is reported by the snapshot itself.
+        let cwd = Path::new(&params.cwd);
+        let real = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+        effective_policy(&wire, &params.cwd, &real)
     });
+    let policy = match policy.transpose() {
+        Ok(policy) => policy,
+        Err(error) => return Response::error(id, "invalid_argument", error),
+    };
     match disk::git_snapshot::git_snapshot(&params.cwd, policy.as_ref()) {
         Ok(result) => Response::success(id, json!(result)),
         Err(disk::git_snapshot::SnapshotError::InvalidArgument(msg)) => {
@@ -435,7 +452,7 @@ fn invalidate(
             .collect()
     };
     let mut reset_done = whole_workspace;
-    if let Some(search) = disk::existing_shared_code_search(&real) {
+    for search in disk::existing_shared_code_searches(&real) {
         let mut index = search
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -468,9 +485,6 @@ struct SandboxCheckedFs<'a> {
     real_root: String,
     // The canonical prefix leased for this walk, not necessarily the pinned workspace.
     search_root: &'a Path,
-    // A cold subtree or a concurrent invalidation can leave the answer's files
-    // outside the retained index by the time the response is built.
-    reads: RefCell<Vec<String>>,
 }
 
 fn rebase(path: &str, from: &str, to: &str) -> Option<String> {
@@ -523,6 +537,17 @@ impl SandboxCheckedFs<'_> {
         {
             self.check_subtree(&real)?;
         }
+        // Before the stat, which reads the file for its digest.
+        if Path::new(real.as_ref())
+            .strip_prefix(&self.real_root)
+            .is_ok_and(|rel| is_denied_secret_path(&rel.to_string_lossy()))
+            && !self.disk.is_folder(&real)
+        {
+            return Err(FsError::new(
+                FsErrorKind::PolicyDenied,
+                format!("{path}: a secret file is never read"),
+            ));
+        }
         Ok(real)
     }
 
@@ -550,9 +575,7 @@ impl Fs for SandboxCheckedFs<'_> {
     }
 
     fn read(&self, path: &str) -> Result<Contents, FsError> {
-        let contents = self.disk.read(&self.file_path(path)?)?;
-        self.reads.borrow_mut().push(path.to_owned());
-        Ok(contents)
+        self.disk.read(&self.file_path(path)?)
     }
 
     fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
@@ -595,11 +618,6 @@ fn search(
         Ok((_, args)) => args,
         Err(error) => return Response::error(id, "invalid_argument", error.message),
     };
-    let sandbox = params.sandbox.map(|policy| ReadPolicy {
-        read_denies: policy.read_denies,
-        read_exceptions: policy.read_exceptions,
-    });
-    let policy = sandbox.as_ref();
     let cwd = params.cwd.as_deref();
     let root = match resolve_search_folder(args.path_prefix.as_deref(), cwd) {
         Ok(root) => root,
@@ -612,9 +630,6 @@ fn search(
     let Some(workspace) = cwd.filter(|cwd| !cwd.is_empty() && path.starts_with(cwd)) else {
         return Response::error(id, "invalid_argument", "expected a folder in the workspace");
     };
-    if let Err(error) = sandbox_fs::check_read(policy, &root) {
-        return Response::error(id, "permission_denied", error.message);
-    }
     // Pinning a prefix as a root must not turn a link below the workspace
     // into an independent walk of another directory.
     let io_error = |error: io::Error| {
@@ -629,6 +644,18 @@ fn search(
         Ok(base) => base,
         Err(error) => return io_error(error),
     };
+    let sandbox = match params
+        .sandbox
+        .map(|wire| effective_policy(&wire, workspace, &base))
+        .transpose()
+    {
+        Ok(sandbox) => sandbox,
+        Err(error) => return Response::error(id, "invalid_argument", error),
+    };
+    let policy = sandbox.as_ref();
+    if let Err(error) = sandbox_fs::check_read(policy, &root) {
+        return Response::error(id, "permission_denied", error.message);
+    }
     let real_root = match path.canonicalize() {
         Ok(target) => target,
         Err(error) => return io_error(error),
@@ -645,18 +672,19 @@ fn search(
     let Some(base_str) = base.to_str() else {
         return Response::error(id, "permission_denied", "non-UTF-8 workspace root");
     };
-    let disk = match disk::DiskFs::open(base_str) {
+    let disk = match disk::DiskFs::open_readable(base_str, policy) {
         Ok(disk) => disk,
         Err(error) => return io_error(error),
     };
-    // A sandboxed request must never start an unrestricted background walk.
+    // Only sessions reading under one and the same policy share an index. A request that names no policy hasn't said it
+    // may read everything, so it starts no background walk, joins none, and leaves nothing on disk for others.
     // Keep references workspace-relative even when only a subtree is walked.
-    let search = if policy.is_some() || root != workspace || root != real_root_str {
-        cache.workspace(&params.session_id, policy, workspace)
-    } else if let Some(index) = disk::shared_code_search(path, || true) {
-        Ok(index)
-    } else {
-        disk::new_code_search(&root).map(|index| Arc::new(RwLock::new(index)))
+    let shared = policy
+        .filter(|_| root == workspace && root == real_root_str)
+        .and_then(|policy| disk::shared_code_search(path, policy, || true));
+    let search = match shared {
+        Some(index) => Ok(index),
+        None => cache.workspace(&params.session_id, policy, workspace),
     };
     let search = match search {
         Ok(index) => index,
@@ -668,7 +696,6 @@ fn search(
         requested_root: workspace.to_owned(),
         real_root: base_str.to_owned(),
         search_root: &real_root,
-        reads: RefCell::default(),
     };
     freshness.sync_if_indexed(&search, &base, &checked.disk, policy);
     let fs = CancellableFs::new(&checked, &is_cancelled);
@@ -683,40 +710,7 @@ fn search(
     );
     freshness.capture_if_stale(&search, &base, policy);
     let result = match outcome {
-        Ok(done) => {
-            let hits = if policy.is_none() && !is_cancelled() {
-                seeds(&search, &args.query, &done.text)
-            } else {
-                Vec::new()
-            };
-            let mut paths: BTreeSet<_> = hits.iter().map(|hit| hit.path.clone()).collect();
-            let index = search
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            paths.extend(index.indexed_paths(|rel| done.text.contains(rel)));
-            drop(index);
-            for path in checked.reads.into_inner() {
-                if let Some(rel) = path
-                    .strip_prefix(workspace.trim_end_matches('/'))
-                    .and_then(|tail| tail.strip_prefix('/'))
-                    && done.text.contains(rel)
-                {
-                    paths.insert(rel.to_owned());
-                }
-            }
-            // Never send text whose full set of references cannot be authorized.
-            if paths.len() > 64 {
-                return Response::error(id, "unavailable", "too many referenced files");
-            }
-            SearchResult {
-                text: done.text,
-                truncated: done.truncated,
-                is_error: false,
-                error_code: None,
-                referenced_paths: paths.into_iter().collect(),
-                hits,
-            }
-        }
+        Ok(done) => rendered(done),
         Err(Failure::Host(error)) if error.kind == FsErrorKind::Cancelled => {
             return Response::error(id, "cancelled", error.message);
         }
@@ -734,53 +728,72 @@ fn search(
                     (code, error.message)
                 }
             };
-            SearchResult {
-                text,
-                truncated: false,
-                is_error: true,
-                error_code: Some(code.into()),
-                referenced_paths: vec![],
-                hits: vec![],
-            }
+            let mut result = rendered(Done {
+                blocks: vec![(text.clone(), Provenance::default()).into()],
+                ..Done::text(text)
+            });
+            result.is_error = true;
+            result.error_code = Some(code.into());
+            result
         }
     };
     Response::success(id, json!(result))
 }
 
-fn seeds(search: &RwLock<WorkspaceCodeSearch>, query: &str, answer: &str) -> Vec<HitSeed> {
-    let index = search
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    index
-        .search(query, 25)
-        .into_iter()
-        .filter_map(|hit| {
-            let symbol = hit.matched_symbols.first()?;
-            if !answer.contains(&hit.path) {
-                return None;
-            }
-            let line = symbol.start_line.saturating_sub(1);
-            let text = index.file_content_arc(&hit.path)?;
-            let column = text
-                .lines()
-                .nth(line)?
-                .split_once(&symbol.name)
-                .map_or(0, |(prefix, _)| prefix.encode_utf16().count());
-            Some(HitSeed {
-                path: hit.path,
-                symbol: Some(symbol.name.clone()),
-                line,
-                column,
-            })
-        })
-        .take(3)
-        .collect()
+/// The reply for an answer: everything in it that names a file comes from the blocks the text was rendered in.
+fn rendered(done: Done) -> SearchResult {
+    let mut paths = BTreeSet::new();
+    let mut hits = Vec::new();
+    let mut blocks = Vec::with_capacity(done.blocks.len());
+    let mut start = 0;
+    for block in done.blocks {
+        let provenance = block.provenance;
+        paths.extend(provenance.paths().map(str::to_owned));
+        let hit = provenance.seed.map(|seed| HitSeed {
+            path: seed.path,
+            symbol: seed.symbol,
+            line: seed.line,
+            column: seed.column,
+        });
+        if hits.len() < MAX_HIT_SEEDS
+            && let Some(hit) = &hit
+        {
+            hits.push(hit.clone());
+        }
+        let end = start + block.text.len();
+        blocks.push(ProvenanceBlock {
+            start,
+            end,
+            primary: provenance.primary.into_iter().collect(),
+            via: provenance.via.into_iter().collect(),
+            evidence: provenance.evidence.into_iter().collect(),
+            metadata: provenance.metadata.into_iter().collect(),
+            hit,
+        });
+        start = end;
+    }
+    debug_assert_eq!(start, done.text.len(), "the blocks are the text");
+    SearchResult {
+        provenance: SearchProvenance {
+            version: PROVENANCE_VERSION,
+            complete: start == done.text.len(),
+            blocks,
+        },
+        text: done.text,
+        truncated: done.truncated,
+        is_error: false,
+        error_code: None,
+        referenced_paths: paths.into_iter().collect(),
+        hits,
+    }
 }
 
 #[cfg(test)]
 mod correctness_tests;
 #[cfg(test)]
 mod path_prefix_tests;
+#[cfg(test)]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests {

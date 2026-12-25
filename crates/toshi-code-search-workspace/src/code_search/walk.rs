@@ -10,7 +10,7 @@ use crate::ReadPolicy;
 
 use super::denied_cache::prepare_walk_file_with_sha256;
 use super::engine::ast::clear_thread_parsers;
-use super::engine::{CodeSearchConfig, CodeSearchIndex};
+use super::engine::{CodeSearchConfig, CodeSearchIndex, is_denied_secret_path};
 use super::walk_ignore::{
     load_nested_gitignore, load_nested_ignore, load_root_git_exclude, load_root_ignore,
 };
@@ -209,6 +209,7 @@ impl WorkspaceCodeSearch {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<IndexStats, String> {
         let root = self.workspace_root.clone();
+        self.partition = sandbox_fs::policy_partition(policy);
         let (stats, _) = self.index_from(fs, policy, &root, true, is_cancelled)?;
         // A capped walk still counts as the workspace's index, so a search answers from the bounded index; only a
         // whole one is saved as a manifest.
@@ -219,7 +220,7 @@ impl WorkspaceCodeSearch {
             let has_lineage = self
                 .shard_store
                 .as_ref()
-                .and_then(|s| s.repo_lineage_id(&self.workspace_root))
+                .and_then(|s| self.lineage_id(s.as_ref()))
                 .is_some();
             if self.files.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
                 self.seal_base_shard();
@@ -308,6 +309,10 @@ impl WorkspaceCodeSearch {
                     return Ok((stats, false));
                 }
                 if !stat.dir {
+                    if is_denied_secret_path(&rel) {
+                        stats.skipped_denied += 1;
+                        return Ok((stats, false));
+                    }
                     if stat.size > self.max_file_bytes as u64 {
                         stats.skipped_oversized += 1;
                     } else if self.max_indexed_files == 0
@@ -481,7 +486,10 @@ impl WorkspaceCodeSearch {
                 let rel = self.relative(&at)?;
                 if self.ignored(&rel, entry.dir) || (entry.dir && is_junk_dir(&rel)) {
                     walk.stats.skipped_ignored += 1;
-                } else if sandbox_fs::check_read(walk.policy, &at).is_err() {
+                } else if sandbox_fs::check_read(walk.policy, &at).is_err()
+                    || (!entry.dir && is_denied_secret_path(&rel))
+                {
+                    // Before its stat, which may read the file for a digest.
                     walk.stats.skipped_denied += 1;
                 } else {
                     candidates.push(Candidate {

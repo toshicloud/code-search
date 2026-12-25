@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use toshi_code_search::sha256::sha256_hex;
+use toshi_code_search::shard_store::IndexShardStore;
 
-use super::WorkspaceCodeSearch;
-use crate::parse_cache::{content_hash_hex, is_valid_hex64};
+use super::{WorkspaceCodeSearch, manifest_id, partitioned_lineage};
+use crate::parse_cache::is_valid_hex64;
 
 /// The fewest files a whole walk of the workspace holds before it is sealed into a base shard.
 pub(super) const SHARD_MIN_FILES: usize = 64;
@@ -51,24 +52,32 @@ impl ReopenPlan {
 }
 
 impl WorkspaceCodeSearch {
+    /// The lineage this index's shards are recorded and found under: its repository's, within its policy partition.
+    pub(super) fn lineage_id(&self, store: &dyn IndexShardStore) -> Option<String> {
+        store
+            .repo_lineage_id(&self.workspace_root)
+            .map(|repo_id| partitioned_lineage(repo_id, self.partition.as_deref()))
+    }
+
     /// Build a [`ReopenPlan`] when a shard store is attached and at least one candidate shard key exists from either
     /// this workspace's saved manifest or its repository lineage (`repo_lineage_id` -> `repo_shards`).
     pub(super) fn start_reopen_plan(&self) -> Option<ReopenPlan> {
         let store = self.shard_store.as_ref()?;
         let mut keys = Vec::new();
-        if let Some(manifest) = self
-            .parse_cache
-            .as_ref()
-            .and_then(|c| c.load_manifest(&content_hash_hex(self.workspace_root.as_bytes())))
-            && let Some(hashes) = manifest
-                .files
-                .iter()
-                .map(|(rel, hex)| Some((rel.as_str(), hex32(hex)?)))
-                .collect::<Option<Vec<_>>>()
+        if let Some(manifest) = self.parse_cache.as_ref().and_then(|c| {
+            c.load_manifest(&manifest_id(
+                &self.workspace_root,
+                self.partition.as_deref(),
+            ))
+        }) && let Some(hashes) = manifest
+            .files
+            .iter()
+            .map(|(rel, hex)| Some((rel.as_str(), hex32(hex)?)))
+            .collect::<Option<Vec<_>>>()
         {
-            keys.push(shard_key(hashes.into_iter()));
+            keys.push(shard_key(self.partition.as_deref(), hashes.into_iter()));
         }
-        if let Some(repo_id) = store.repo_lineage_id(&self.workspace_root) {
+        if let Some(repo_id) = self.lineage_id(store.as_ref()) {
             for key in store.repo_shards(&repo_id) {
                 if !keys.contains(&key) {
                     keys.push(key);
@@ -110,7 +119,7 @@ impl WorkspaceCodeSearch {
         self.bump();
         if queued.is_empty()
             && self.index.is_sealed()
-            && let Some(repo_id) = store.repo_lineage_id(&self.workspace_root)
+            && let Some(repo_id) = self.lineage_id(store.as_ref())
         {
             store.record_repo_shard(&repo_id, &matched_key);
         }
@@ -124,26 +133,35 @@ impl WorkspaceCodeSearch {
             return;
         };
         let index = &self.index;
-        let key = shard_key(self.files.iter().map(|rel| {
-            (
-                rel.as_str(),
-                index.file_sha256_bytes(rel).unwrap_or([0u8; 32]),
-            )
-        }));
+        let key = shard_key(
+            self.partition.as_deref(),
+            self.files.iter().map(|rel| {
+                (
+                    rel.as_str(),
+                    index.file_sha256_bytes(rel).unwrap_or([0u8; 32]),
+                )
+            }),
+        );
         if self
             .index
             .seal_to_shard_in(store.as_ref(), &key, Some(&self.workspace_root))
-            && let Some(repo_id) = store.repo_lineage_id(&self.workspace_root)
+            && let Some(repo_id) = self.lineage_id(store.as_ref())
         {
             store.record_repo_shard(&repo_id, &key);
         }
     }
 }
 
-/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v2\0` (so a version 1 shard's key never
-/// names it) then, per path in order, its length (`u32` LE), its bytes and its text's raw SHA-256.
-pub(super) fn shard_key<'a>(files: impl Iterator<Item = (&'a str, [u8; 32])>) -> String {
-    let mut named = b"TSHCS001\0v2\0".to_vec();
+/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v3\0` (so an earlier version's key never
+/// names it), the policy partition it was walked under and a NUL, then, per path in order, its length (`u32` LE),
+/// its bytes and its text's raw SHA-256.
+pub(super) fn shard_key<'a>(
+    partition: Option<&str>,
+    files: impl Iterator<Item = (&'a str, [u8; 32])>,
+) -> String {
+    let mut named = b"TSHCS001\0v3\0".to_vec();
+    named.extend_from_slice(partition.unwrap_or_default().as_bytes());
+    named.push(0);
     for (rel, sha) in files {
         named.extend_from_slice(&(rel.len() as u32).to_le_bytes());
         named.extend_from_slice(rel.as_bytes());
@@ -170,8 +188,8 @@ mod tests {
     use super::*;
     use crate::code_search::engine::GraphCaps;
     use crate::pack::fs::{Contents, Fs, Stat, test_fs::MemFs};
-    use crate::parse_cache::{InMemoryParseBlobStore, ParseBlobStore};
-    use crate::shard_store::{InMemoryShardStore, IndexShardStore};
+    use crate::parse_cache::{InMemoryParseBlobStore, ParseBlobStore, content_hash_hex};
+    use crate::shard_store::InMemoryShardStore;
 
     struct DigestCountingFs {
         inner: MemFs,
@@ -338,6 +356,116 @@ mod tests {
             overlay_graph, fresh_graph,
             "CallGraph parity across BaseLayer tombstones + live delta"
         );
+    }
+
+    #[test]
+    fn a_shard_sealed_under_one_policy_is_never_mounted_under_another() {
+        let parse_store: Arc<dyn ParseBlobStore> = Arc::new(InMemoryParseBlobStore::new());
+        let mem_shards = Arc::new(InMemoryShardStore::new());
+        mem_shards.set_repo_lineage("/wt1", "c".repeat(64));
+        let shard_store: Arc<dyn IndexShardStore> = mem_shards.clone();
+        let mut files = repo_files("/wt1", 80);
+        files.push((
+            "/wt1/private/key.rs".into(),
+            "pub fn partitioned_secret() {}\n".into(),
+        ));
+        let deny = |entries: &[&str]| crate::ReadPolicy {
+            read_denies: entries.iter().map(|entry| (*entry).to_owned()).collect(),
+            ..Default::default()
+        };
+        let walk = |policy: Option<&crate::ReadPolicy>| {
+            let fs = DigestCountingFs::new(&files);
+            let mut index = WorkspaceCodeSearch::new("/wt1")
+                .unwrap()
+                .with_parse_cache(Arc::clone(&parse_store))
+                .with_shard_store(Arc::clone(&shard_store));
+            index.index_workspace(&fs, policy).unwrap();
+            let reads = fs.reads.borrow().clone();
+            (index, reads)
+        };
+        let (loose, strict) = (deny(&[]), deny(&["/wt1/private/**"]));
+        assert_eq!(walk(Some(&loose)).1.len(), 81, "cold");
+        assert_eq!(walk(Some(&loose)).1.len(), 0, "its own shard reopens");
+
+        // Almost every file matches the loose shard, and still none of it is mounted.
+        let (index, reads) = walk(Some(&strict));
+        assert_eq!(reads.len(), 80, "the strict policy walks for itself");
+        assert!(!reads.iter().any(|at| at.contains("private")));
+        assert!(!index.has_file("private/key.rs"));
+        assert!(index.search("partitioned_secret", 5).is_empty());
+        assert_eq!(walk(Some(&strict)).1.len(), 0, "then reopens its own");
+        // Naming no policy is a partition of its own too.
+        assert_eq!(walk(None).1.len(), 81);
+        assert_eq!(mem_shards.writes(), 3);
+    }
+
+    #[test]
+    fn a_secret_name_is_neither_stated_nor_read_nor_parsed() {
+        struct Watched(DigestCountingFs, RefCell<Vec<String>>);
+        impl Fs for Watched {
+            fn stat(&self, at: &str) -> Result<Option<Stat>, FsError> {
+                self.1.borrow_mut().push(at.to_owned());
+                self.0.stat(at)
+            }
+            fn read(&self, at: &str) -> Result<Contents, FsError> {
+                self.1.borrow_mut().push(at.to_owned());
+                self.0.read(at)
+            }
+            fn list(&self, at: &str) -> Result<Vec<Stat>, FsError> {
+                self.0.list(at)
+            }
+            fn write(&self, at: &str, bytes: &[u8], digest: &str) -> Result<String, FsError> {
+                self.0.write(at, bytes, digest)
+            }
+            fn delete(&self, at: &str, digest: &str) -> Result<(), FsError> {
+                self.0.delete(at, digest)
+            }
+        }
+        let secrets = ["foo.env", "foo.env.ts", ".env.dist", "keys/id_rsa"];
+        let mut files: Vec<(String, String)> = secrets
+            .iter()
+            .map(|name| {
+                (
+                    format!("/w/{name}"),
+                    "export function hush() {}\n".to_owned(),
+                )
+            })
+            .collect();
+        files.push(("/w/.env.example".into(), "HUSH=1\n".into()));
+        let fs = Watched(DigestCountingFs::new(&files), RefCell::default());
+        let mut index = WorkspaceCodeSearch::new("/w").unwrap();
+        index.index_workspace(&fs, None).unwrap();
+        for name in secrets {
+            index.index_subtree(&fs, None, name).unwrap();
+            assert_eq!(index.indexed_files(), 0, "{name}");
+        }
+        let read = fs.0.reads.borrow().clone();
+        assert!(
+            !read
+                .iter()
+                .any(|at| secrets.iter().any(|s| at.ends_with(s))),
+            "{read:?}"
+        );
+        let mut index = WorkspaceCodeSearch::new("/w").unwrap();
+        fs.1.borrow_mut().clear();
+        index.index_workspace(&fs, None).unwrap();
+        let touched = fs.1.borrow();
+        assert!(
+            !touched
+                .iter()
+                .any(|at| secrets.iter().any(|s| at.ends_with(s))),
+            "{touched:?}"
+        );
+        assert!(index.has_file(".env.example"));
+        // An edit of one isn't parsed on its way to being refused.
+        let store: Arc<dyn ParseBlobStore> = Arc::new(InMemoryParseBlobStore::new());
+        let index = WorkspaceCodeSearch::new("/w")
+            .unwrap()
+            .with_parse_cache(store);
+        let edit = index
+            .edit_prep()
+            .prepare("/w/foo.env.ts", "export function hush() {}\n");
+        assert_eq!(edit.parses(), 0);
     }
 
     #[test]

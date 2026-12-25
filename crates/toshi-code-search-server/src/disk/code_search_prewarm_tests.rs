@@ -9,7 +9,7 @@ use crate::workspace::FsError;
 use crate::workspace::code_search::{AstFileAnalysis, WorkspaceCodeSearch};
 use crate::workspace::pack::fs::{Contents, Fs, Stat};
 use crate::workspace::parse_cache::{
-    BlobKey, LayeredParseBlobStore, MerkleManifest, ParseBlobStore, content_hash_hex,
+    BlobKey, LayeredParseBlobStore, MerkleManifest, ParseBlobStore,
 };
 use crate::workspace::shard_store::IndexShardStore;
 
@@ -207,7 +207,15 @@ fn eligible_project_root_prewarms_shared_parse_and_shard_caches_without_blocking
     prewarmer.wait_idle();
 
     // Verify MerkleManifest and base shard were written to the shared stores.
-    let workspace_id = content_hash_hex(root.as_bytes());
+    // Under the partition of the policy the walk ran with, and no other.
+    let policy = ReadPolicy::default();
+    let partition = crate::workspace::policy_partition(Some(&policy));
+    assert!(
+        parse_store
+            .load_manifest(&manifest_id(&root, None))
+            .is_none()
+    );
+    let workspace_id = manifest_id(&root, partition.as_deref());
     let manifest = parse_store
         .load_manifest(&workspace_id)
         .expect("manifest saved by prewarm");
@@ -228,7 +236,9 @@ fn eligible_project_root_prewarms_shared_parse_and_shard_caches_without_blocking
         .unwrap()
         .with_parse_cache(Arc::clone(&parse_store))
         .with_shard_store(Arc::clone(&shard_store));
-    let stats_reopen = turn1_reopen.index_workspace(&digest_fs, None).unwrap();
+    let stats_reopen = turn1_reopen
+        .index_workspace(&digest_fs, Some(&policy))
+        .unwrap();
     assert_eq!(stats_reopen.indexed, 65);
     assert_eq!(
         digest_fs.reads.load(Ordering::Acquire),
@@ -1023,12 +1033,22 @@ mod pool_tests {
         prewarmer.wait_idle();
         let coord = BundlePrewarmCoordinator(Arc::clone(&prewarmer));
         for dir in &sessions {
-            let ready = coord.lookup_ready(dir.0.to_str().unwrap()).unwrap();
+            let ready = coord
+                .lookup_ready(dir.0.to_str().unwrap(), Some(&ReadPolicy::default()))
+                .unwrap();
             assert!(!Arc::ptr_eq(&ready, &initial));
             assert!(!ready.read().unwrap().search("session_symbol", 5).is_empty());
         }
-        assert!(coord.lookup_ready(root).is_none());
-        assert!(coord.lookup_ready("not-a-local-path://missing").is_none());
+        assert!(
+            coord
+                .lookup_ready(root, Some(&ReadPolicy::default()))
+                .is_none()
+        );
+        assert!(
+            coord
+                .lookup_ready("not-a-local-path://missing", Some(&ReadPolicy::default()))
+                .is_none()
+        );
     }
 
     fn paused_prewarm(root: &str) -> (Arc<SessionPrewarmer>, mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -1088,7 +1108,11 @@ mod pool_tests {
             );
             assert!(
                 coord
-                    .wait_or_cancel_in_flight(queued.0.to_str().unwrap(), &|| true)
+                    .wait_or_cancel_in_flight(
+                        queued.0.to_str().unwrap(),
+                        Some(&ReadPolicy::default()),
+                        &|| true
+                    )
                     .is_none()
             );
             std::thread::scope(|s| {
@@ -1097,32 +1121,52 @@ mod pool_tests {
                     s.spawn({
                         let coord = &coord;
                         move || {
-                            coord.wait_or_cancel_in_flight(root, &|| {
-                                waiting.send(()).unwrap();
-                                false
-                            })
+                            coord.wait_or_cancel_in_flight(
+                                root,
+                                Some(&ReadPolicy::default()),
+                                &|| {
+                                    waiting.send(()).unwrap();
+                                    false
+                                },
+                            )
                         }
                     })
                 });
                 if shared {
                     joined.recv_timeout(Duration::from_secs(3)).unwrap();
                 }
-                assert!(coord.wait_or_cancel_in_flight(root, &|| true).is_none());
+                assert!(
+                    coord
+                        .wait_or_cancel_in_flight(root, Some(&ReadPolicy::default()), &|| true)
+                        .is_none()
+                );
                 let state = prewarmer.runner.state.lock().unwrap();
                 assert_eq!(
-                    state.in_flight[&dir.0].cancel.load(Ordering::Acquire),
+                    state.in_flight[&PoolKey::from(&dir.0)]
+                        .cancel
+                        .load(Ordering::Acquire),
                     !shared
                 );
                 drop(state);
                 release.send(()).unwrap();
                 if let Some(other) = other {
                     let joined = other.join().unwrap().unwrap();
-                    assert!(Arc::ptr_eq(&joined, &coord.lookup_ready(root).unwrap()));
+                    assert!(Arc::ptr_eq(
+                        &joined,
+                        &coord
+                            .lookup_ready(root, Some(&ReadPolicy::default()))
+                            .unwrap()
+                    ));
                     assert!(!joined.read().unwrap().search("unique_needle", 5).is_empty());
                 }
             });
             prewarmer.wait_idle();
-            assert_eq!(coord.lookup_ready(root).is_some(), shared);
+            assert_eq!(
+                coord
+                    .lookup_ready(root, Some(&ReadPolicy::default()))
+                    .is_some(),
+                shared
+            );
             assert!(
                 start.try_recv().is_err(),
                 "cancelled queued root never walked"
@@ -1283,7 +1327,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .recent
-                    .contains_key(&dir.0)
+                    .contains_key(&PoolKey::from(&dir.0))
             );
             assert!(prewarmer.runner.pool.lookup(&dir.0).is_none());
         }

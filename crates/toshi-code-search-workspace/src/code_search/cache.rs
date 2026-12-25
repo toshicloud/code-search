@@ -32,14 +32,20 @@ pub trait PrewarmCoordinator: Send + Sync {
     /// `paths` after a successful Write, Edit or Patch.
     fn invalidate_paths(&self, _paths: &[&str]) {}
 
-    /// Resolve the root and return an already-indexed workspace, if ready.
-    fn lookup_ready(&self, canonical_root: &str) -> Option<Arc<RwLock<WorkspaceCodeSearch>>>;
+    /// Resolve the root and return an already-indexed workspace walked under exactly `policy`, if ready. `None` for
+    /// `policy` means the caller named no policy, not that it may read everything: a shared walk is never joined then.
+    fn lookup_ready(
+        &self,
+        canonical_root: &str,
+        policy: Option<&ReadPolicy>,
+    ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>>;
 
     /// Join a queued or active prewarm until publication or cancellation. A missing,
-    /// failed, capped or cancelled prewarm returns `None`.
+    /// failed, capped or cancelled prewarm, or one under another policy, returns `None`.
     fn wait_or_cancel_in_flight(
         &self,
         canonical_root: &str,
+        policy: Option<&ReadPolicy>,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>>;
 }

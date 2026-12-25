@@ -15,7 +15,7 @@ use crate::workspace::code_search::DEFAULT_MAX_FILE_BYTES;
 use crate::workspace::pack::fs::{Contents, Fs, Stat, is_not_found};
 use crate::workspace::parse_cache::{content_hash, content_hash_hex};
 use crate::workspace::shard_store::ContentBacking;
-use crate::workspace::{FsError, FsErrorKind};
+use crate::workspace::{FsError, FsErrorKind, ReadPolicy};
 
 use crate::disk::git_index::{GitIndexSnapshot, git_blob_oid_matches};
 use crate::disk::parse_cache::{CacheRoot, resolve_cache_root_from};
@@ -75,13 +75,24 @@ impl Drop for DiskFs {
 impl DiskFs {
     /// Pin the canonical workspace directory, refusing symlinks at every step of the open.
     pub fn open(root: &str) -> io::Result<Self> {
-        let real_root = std::fs::canonicalize(root)?;
-        let pinned = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?;
-        Ok(Self::from_pinned(root, real_root, pinned))
+        Self::open_readable(root, None)
     }
 
-    pub(crate) fn from_pinned(root: &str, real_root: PathBuf, pinned: OwnedFd) -> Self {
-        let git_index = GitIndexSnapshot::load(&real_root);
+    /// [`DiskFs::open`] for a caller under `policy`, which bounds the repository files consulted on opening. What the
+    /// caller then reads through this view is still its own to check.
+    pub fn open_readable(root: &str, policy: Option<&ReadPolicy>) -> io::Result<Self> {
+        let real_root = std::fs::canonicalize(root)?;
+        let pinned = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?;
+        Ok(Self::from_pinned(root, real_root, pinned, policy))
+    }
+
+    pub(crate) fn from_pinned(
+        root: &str,
+        real_root: PathBuf,
+        pinned: OwnedFd,
+        policy: Option<&ReadPolicy>,
+    ) -> Self {
+        let git_index = GitIndexSnapshot::load_readable(&real_root, policy);
         let cache_root = (!cfg!(test))
             .then(|| {
                 resolve_cache_root_from(
@@ -128,6 +139,7 @@ impl DiskFs {
             root,
             real_root.clone(),
             crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?,
+            None,
         ))
     }
 
@@ -207,6 +219,12 @@ impl DiskFs {
             return Ok(PinnedStat::Link(target));
         }
         Ok(PinnedStat::Entry(rel, st))
+    }
+
+    /// Whether a folder, not a link to one, is at `path`; no file is opened.
+    pub(crate) fn is_folder(&self, path: &str) -> bool {
+        matches!(self.lstat_pinned(path), Ok(PinnedStat::Entry(_, st))
+            if st.st_mode & libc::S_IFMT == libc::S_IFDIR)
     }
 
     /// Open the regular file at `path` by walking down from `self.pinned` one component at a time with `O_NOFOLLOW`,

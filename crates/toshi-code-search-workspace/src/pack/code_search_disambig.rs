@@ -4,11 +4,12 @@
 use std::collections::HashSet;
 
 use super::super::trace::Scope;
-use super::{CodeSearchArgs, LINE_BYTES, clip, shown_dir, shown_path};
+use super::{CodeSearchArgs, LINE_BYTES, clip, shown_dir};
 use crate::code_search::{
     ConfidenceTier, DirGroupCount, SearchHit, ShapedSearch, SymbolDef, SymbolKind, SymbolLocation,
     WorkspaceCodeSearch,
 };
+use crate::pack::provenance::PathRole;
 
 const MAX_SIG_BYTES: usize = 100;
 const MAX_CLUSTER_HITS: usize = 5;
@@ -112,12 +113,12 @@ fn container_of(
         .and_then(|loc| loc.container)
 }
 
-fn comparable_line(defs: &[SymbolLocation], under: &str) -> String {
+fn comparable_line(defs: &[SymbolLocation], under: &str, scope: &Scope<'_>) -> String {
     let parts = defs
         .iter()
         .take(MAX_CLUSTER_HITS)
         .map(|loc| {
-            let path = shown_path(under, &loc.path);
+            let path = scope.shown(PathRole::Evidence, under, &loc.path);
             let kind = short_kind(loc.def.kind);
             match &loc.container {
                 Some(container) => format!("{path} [{kind} {container}]"),
@@ -177,7 +178,8 @@ fn namesake_rows(
                 Some(container) => format!("{container}::{}", sym.name),
                 None => sym.name.clone(),
             };
-            let at = format!("{}:{}", shown_path(under, &loc.path), sym.start_line);
+            let shown = scope.shown(PathRole::Evidence, under, &loc.path);
+            let at = format!("{shown}:{}", sym.start_line);
             let sig = trimmed_signature(search, scope, &loc.path, sym.start_line);
             let line = if sig.is_empty() {
                 format!("  {}. {qual}  {at}", idx + 1)
@@ -218,7 +220,8 @@ fn hit_rows(
             Some(container) => format!("{container}::{}", sym.name),
             None => sym.name.clone(),
         };
-        let at = format!("{}:{}", shown_path(under, &hit.path), sym.start_line);
+        let shown = scope.shown(PathRole::Evidence, under, &hit.path);
+        let at = format!("{shown}:{}", sym.start_line);
         let sig = trimmed_signature(search, scope, &hit.path, sym.start_line);
         let line = if sig.is_empty() {
             format!("  {}. {qual}  {at}", rows.len() + 1)
@@ -251,7 +254,8 @@ fn render_namesake_table(
             None => kind.to_string(),
         };
         let sig = trimmed_signature(search, scope, path, sym.start_line);
-        let at = format!("{}:{}", shown_path(under, path), sym.start_line);
+        let shown = scope.shown(PathRole::Evidence, under, path);
+        let at = format!("{shown}:{}", sym.start_line);
         let line = if sig.is_empty() {
             format!("  {}. {at} [{label}]", idx + 1)
         } else {
@@ -409,14 +413,14 @@ pub(super) fn format_search_disambig(
         .format_few_discriminator(
             hits,
             &args.query,
-            |path| shown_path(under, path),
+            |path| scope.shown(PathRole::Evidence, under, path),
             lookup_container,
         )
         .map(|line| clip(&line, LINE_BYTES).to_string());
     let line1 = if let Some(line) = discriminator {
         line
     } else if !namesake.is_empty() {
-        clip(&comparable_line(&namesake, under), LINE_BYTES).to_string()
+        clip(&comparable_line(&namesake, under, scope), LINE_BYTES).to_string()
     } else {
         return None;
     };

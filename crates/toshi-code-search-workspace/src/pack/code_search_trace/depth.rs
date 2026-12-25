@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::impact::{also_changed_line, bounded_list, indexed_line};
 use super::snippets::format_thin_d2_sites;
-use super::{LINE_BYTES, Scope, TraceDirection, TraceOptions, shown_path};
+use super::{LINE_BYTES, Scope, TraceDirection, TraceOptions};
 use crate::code_search::{
     GraphCaps, GraphEdge, SymbolDef, SymbolGraph, WorkspaceCodeSearch, verify_call_line_fresh,
 };
+use crate::pack::provenance::{PathRole, Provenance};
 
 /// Maximum edges requested per level in either direction.
 const DEPTH2_CAP: usize = 12;
@@ -63,10 +64,10 @@ pub(super) fn depth_section(
     under: &str,
     scope: &Scope<'_>,
     options: TraceOptions,
-) -> String {
+) -> Vec<(String, Provenance)> {
     let depth = options.effective_depth();
-    let mut section = String::new();
-    let mut thin_sites = String::new();
+    let mut section = Vec::new();
+    let mut thin_sites = Vec::new();
     if depth >= 2 && options.direction != TraceDirection::Callees {
         let report = search.transitive_callers(path, symbol, depth, DEPTH2_CAP, |rel| {
             scope.allows(search, rel)
@@ -79,7 +80,7 @@ pub(super) fn depth_section(
             |edge| (edge.depth, &edge.path, edge.line, &edge.via_path),
         );
         let mut seen = HashSet::new();
-        let mut levels = BTreeMap::<u8, Vec<String>>::new();
+        let mut levels = BTreeMap::<u8, Vec<(String, Provenance)>>::new();
         let mut thin = Vec::new();
         for edge in confirmed {
             if !seen.insert((&edge.path, edge.line, &edge.via_callee)) {
@@ -91,11 +92,15 @@ pub(super) fn depth_section(
             if !verify_call_line_fresh(&text, &edge.via_callee) {
                 continue;
             }
-            let site = format!("{}:{}", shown_path(under, &edge.path), edge.line);
-            let item = match &edge.symbol {
-                Some(name) => format!("{site} {name} (via {})", edge.via_callee),
-                None => format!("{site} (via {})", edge.via_callee),
-            };
+            let item = scope.capture(|| {
+                scope.note(PathRole::Via, &edge.via_path);
+                let shown = scope.shown(PathRole::Via, under, &edge.path);
+                let site = format!("{shown}:{}", edge.line);
+                match &edge.symbol {
+                    Some(name) => format!("{site} {name} (via {})", edge.via_callee),
+                    None => format!("{site} (via {})", edge.via_callee),
+                }
+            });
             levels.entry(edge.depth).or_default().push(item);
             if edge.depth == 2 && graph.callers.len() <= 2 {
                 thin.push((edge, text));
@@ -107,9 +112,9 @@ pub(super) fn depth_section(
             } else {
                 format!("callers_d{level}: ")
             };
-            section.push_str(&bounded_list(&label, &items, 0, LINE_BYTES));
+            section.push(bounded_list(&label, &items, 0, LINE_BYTES));
         }
-        thin_sites = format_thin_d2_sites(&thin, under);
+        thin_sites = format_thin_d2_sites(&thin, under, scope);
     }
     // Both at the legacy depth includes direct callees only.
     if depth >= 2
@@ -127,7 +132,7 @@ pub(super) fn depth_section(
             |edge| (edge.depth, &edge.path, edge.line, &edge.via_path),
         );
         let mut seen = HashSet::new();
-        let mut levels = BTreeMap::<u8, Vec<String>>::new();
+        let mut levels = BTreeMap::<u8, Vec<(String, Provenance)>>::new();
         for edge in confirmed {
             if !seen.insert((&edge.path, edge.line, &edge.symbol, &edge.via_caller)) {
                 continue;
@@ -136,14 +141,17 @@ pub(super) fn depth_section(
                 Some(container) => format!("{container}::{}", edge.symbol),
                 None => edge.symbol.clone(),
             };
-            let shown = shown_path(under, &edge.path);
-            levels.entry(edge.depth).or_default().push(format!(
-                "{display} ({shown}:{}, via {})",
-                edge.line, edge.via_caller
-            ));
+            levels
+                .entry(edge.depth)
+                .or_default()
+                .push(scope.capture(|| {
+                    scope.note(PathRole::Via, &edge.via_path);
+                    let shown = scope.shown(PathRole::Via, under, &edge.path);
+                    format!("{display} ({shown}:{}, via {})", edge.line, edge.via_caller)
+                }));
         }
         for (level, items) in levels {
-            section.push_str(&bounded_list(
+            section.push(bounded_list(
                 &format!("callees_d{level}: "),
                 &items,
                 0,
@@ -151,8 +159,8 @@ pub(super) fn depth_section(
             ));
         }
     }
-    section.push_str(&also_changed_line(search, path, under, scope));
-    section.push_str(&thin_sites);
+    section.extend(also_changed_line(search, path, under, scope));
+    section.extend(thin_sites);
     section
 }
 
@@ -166,18 +174,12 @@ fn line_depth(line: &str) -> u8 {
         .unwrap_or(2)
 }
 
-/// Remove entire levels across both directions, deepest first, before trimming the direct footer.
-pub(super) fn trim_depth_section(depth2: &mut String, excess: usize) {
-    let original = depth2.len();
-    while original - depth2.len() < excess && !depth2.is_empty() {
-        let deepest = depth2.lines().map(line_depth).max().unwrap_or(2);
-        if deepest <= 2 {
-            depth2.clear();
-            break;
-        }
-        *depth2 = depth2
-            .split_inclusive('\n')
-            .filter(|line| line_depth(line) < deepest)
-            .collect();
-    }
+/// Remove the deepest level across both directions, before the direct footer is trimmed.
+/// Answers whether anything was left to remove.
+pub(super) fn trim_deepest_level(depth2: &mut Vec<(String, Provenance)>) -> bool {
+    let Some(deepest) = depth2.iter().map(|(line, _)| line_depth(line)).max() else {
+        return false;
+    };
+    depth2.retain(|(line, _)| deepest > 2 && line_depth(line) < deepest);
+    true
 }

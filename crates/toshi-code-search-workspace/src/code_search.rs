@@ -67,6 +67,26 @@ pub const DEFAULT_MAX_INDEXED_FILES: usize = 25_000;
 /// The most bytes of text a walk indexes unless [`WorkspaceCodeSearch::with_index_limits`] says otherwise.
 pub const DEFAULT_MAX_INDEXED_BYTES: usize = 128 * 1024 * 1024;
 
+/// The id a workspace's manifest is saved under: its root's hash for a walk no policy scoped, else one of the root and
+/// the policy's [`sandbox_fs::policy_partition`].
+pub fn manifest_id(workspace_root: &str, partition: Option<&str>) -> String {
+    match partition {
+        None => content_hash_hex(workspace_root.as_bytes()),
+        Some(partition) => {
+            content_hash_hex(format!("policy\0{partition}\0{workspace_root}").as_bytes())
+        }
+    }
+}
+
+/// The shard lineage of the repository `repo_id` for one policy partition, so a walk only ever finds shards sealed
+/// under its own policy.
+pub fn partitioned_lineage(repo_id: String, partition: Option<&str>) -> String {
+    match partition {
+        None => repo_id,
+        Some(partition) => content_hash_hex(format!("lineage\0{partition}\0{repo_id}").as_bytes()),
+    }
+}
+
 /// `Ok` where `target`, the path a backend reports for an entry, folds to a place below `root`.
 pub fn check_target_contained(root: &str, target: &str) -> Result<(), String> {
     let folded = path::absolute(target)?;
@@ -175,6 +195,9 @@ pub struct WorkspaceCodeSearch {
     pub(crate) shard_store: Option<Arc<dyn crate::shard_store::IndexShardStore>>,
     pub(crate) git_history: Option<Arc<dyn crate::git_history::GitHistoryProvider>>,
     pub(crate) cochange: cochange::CochangeCache,
+    /// The [`sandbox_fs::policy_partition`] of the policy the last full walk ran under: what it saves and reopens is
+    /// kept apart from every other policy's.
+    partition: Option<String>,
 }
 
 /// A saved manifest held unloaded until first read, verified against its saved `root_hash`.
@@ -220,6 +243,7 @@ impl WorkspaceCodeSearch {
             shard_store: None,
             git_history: None,
             cochange: cochange::CochangeCache::default(),
+            partition: None,
         })
     }
 
@@ -272,10 +296,10 @@ impl WorkspaceCodeSearch {
         if let Some(m) = slot.cached.get() {
             return Some(m);
         }
-        let manifest = self
-            .parse_cache
-            .as_ref()?
-            .load_manifest(&content_hash_hex(self.workspace_root.as_bytes()))?;
+        let manifest = self.parse_cache.as_ref()?.load_manifest(&manifest_id(
+            &self.workspace_root,
+            self.partition.as_deref(),
+        ))?;
         if manifest.root_hash != slot.root_hash {
             return None;
         }
@@ -314,6 +338,7 @@ impl WorkspaceCodeSearch {
         self.gitignore_from_file = false;
         self.gitignore_unreadable = false;
         self.workspace_indexed = false;
+        self.last_walk_capped = false;
         self.indexed_subtrees.clear();
         self.prewarmed = false;
         self.last_manifest = None;
@@ -872,9 +897,17 @@ impl WorkspaceCodeSearch {
     }
     /// Warm the git co-change cache for HEAD so the first trace doesn't pay cold `git log`.
     pub fn prewarm_cochange(&self) {
+        self.prewarm_cochange_readable(None);
+    }
+    /// [`Self::prewarm_cochange`] for the history `policy` lets be read.
+    pub fn prewarm_cochange_readable(&self, policy: Option<&ReadPolicy>) {
         if !self.gitignore_unreadable && self.git_history.is_some() {
-            let _ = self.also_changed_with("", 0, |_| false);
+            let _ = self.also_changed_readable("", 0, policy, |_| false);
         }
+    }
+    /// Whether the index holds only part of the workspace because its last walk stopped at a limit.
+    pub fn is_walk_capped(&self) -> bool {
+        self.last_walk_capped
     }
     /// The files that depend on the indexed file `rel`, paths admitted by `allow`, cut to `cap`.
     pub fn file_impact(
@@ -980,7 +1013,10 @@ impl WorkspaceCodeSearch {
             Some((rel.clone(), hash))
         });
         let manifest = MerkleManifest::from_entries(entries);
-        store.save_manifest(&content_hash_hex(self.workspace_root.as_bytes()), &manifest);
+        store.save_manifest(
+            &manifest_id(&self.workspace_root, self.partition.as_deref()),
+            &manifest,
+        );
         self.last_manifest = Some(LazyManifest {
             root_hash: manifest.root_hash,
             cached: std::sync::OnceLock::new(),

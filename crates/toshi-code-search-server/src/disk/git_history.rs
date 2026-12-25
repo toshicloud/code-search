@@ -11,7 +11,7 @@ use toshi_safe_git::{BoundedOutput, HardeningOptions, RunLimits, is_valid_oid, r
 
 use crate::workspace::git_history::{
     CommitRecord, DiffSpec, GitHistoryProvider, MAX_COMMIT_BODY_BYTES, MAX_COMMITS,
-    MAX_FILES_PER_COMMIT,
+    MAX_FILES_PER_COMMIT, readable_diff,
 };
 
 const HEAD_BYTES: usize = 256;
@@ -92,10 +92,16 @@ impl HistoryOptions {
         is_valid_oid(bytes.trim_ascii())
     }
 
-    fn recent_commits(
+    #[cfg(test)]
+    fn recent_commits(&self, root: &str, max_commits: usize) -> Option<Vec<CommitRecord>> {
+        self.recent_commits_readable(root, max_commits, &|_| true)
+    }
+
+    fn recent_commits_readable(
         &self,
         workspace_root: &str,
         max_commits: usize,
+        allow: &dyn Fn(&str) -> bool,
     ) -> Option<Vec<CommitRecord>> {
         if self.disabled {
             return None;
@@ -144,7 +150,7 @@ impl HistoryOptions {
             records
                 .skip(1)
                 .take(cap)
-                .filter_map(|record| parse_record(record, self.cutoff, &mut rename_map))
+                .filter_map(|record| parse_record(record, self.cutoff, &mut rename_map, allow))
                 .collect(),
         )
     }
@@ -160,9 +166,17 @@ impl GitHistoryProvider for ProcessGitHistory {
         workspace_root: &str,
         max_commits: usize,
     ) -> Option<Vec<CommitRecord>> {
-        HistoryOptions::from_env().recent_commits(workspace_root, max_commits)
+        self.recent_commits_readable(workspace_root, max_commits, &|_| true)
     }
 
+    fn recent_commits_readable(
+        &self,
+        workspace_root: &str,
+        max_commits: usize,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<CommitRecord>> {
+        HistoryOptions::from_env().recent_commits_readable(workspace_root, max_commits, allow)
+    }
     fn unified_diff(&self, workspace_root: &str, staged: bool) -> Option<String> {
         self.unified_diff_spec(
             workspace_root,
@@ -175,42 +189,143 @@ impl GitHistoryProvider for ProcessGitHistory {
     }
 
     fn unified_diff_spec(&self, workspace_root: &str, spec: &DiffSpec) -> Option<String> {
-        // Callers can construct the public variants without parsing them.
-        match spec {
-            DiffSpec::Ref(r) if !matches!(DiffSpec::parse(r), Ok(DiffSpec::Ref(_))) => return None,
-            DiffSpec::Range(r) if !matches!(DiffSpec::parse(r), Ok(DiffSpec::Range(_))) => {
-                return None;
-            }
-            _ => {}
+        bounded_diff(workspace_root, spec, None, &[".".to_owned()])
+    }
+
+    /// The changed names are listed first and the refused ones left out of the diff itself, so a denied file is never
+    /// shown to the diff, spends none of its byte budget and can't push a readable file past the end of it.
+    fn unified_diff_readable(
+        &self,
+        workspace_root: &str,
+        spec: &DiffSpec,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        let changed = changed_names(workspace_root, spec)?;
+        let refused: Vec<&String> = changed.iter().filter(|path| !allow(path)).collect();
+        if refused.len() == changed.len() {
+            return Some(String::new());
         }
-        let git = if matches!(spec, DiffSpec::Working | DiffSpec::Ref(_)) {
-            let overrides = disabled_filter_overrides(workspace_root)?;
-            git_command_with_overrides(workspace_root, &overrides)?
+        let pathspecs = if refused.is_empty() {
+            vec![".".to_owned()]
         } else {
-            git_command(workspace_root)?
+            let excluded = std::iter::once(".".to_owned()).chain(
+                refused
+                    .iter()
+                    .map(|path| format!(":(exclude,literal){path}")),
+            );
+            within_arg_limit(excluded).or_else(|| {
+                let readable = changed.iter().filter(|path| allow(path));
+                within_arg_limit(readable.map(|path| format!(":(literal){path}")))
+            })?
         };
-        let mut args = vec!["diff"];
-        if matches!(spec, DiffSpec::Staged) {
-            args.push("--cached");
-        }
-        args.extend([
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--ignore-submodules=dirty",
-            "--relative",
-            "--unified=3",
-        ]);
-        if let DiffSpec::Ref(r) | DiffSpec::Range(r) = spec {
-            args.push(r);
-        }
-        args.extend(["--", "."]);
-        let bytes = run_git_bounded(git, &args, Duration::from_secs(2), DIFF_BYTES)?;
-        Some(decode_bounded_diff(&bytes, DIFF_BYTES))
+        // A `.gitattributes` the policy refuses must not shape the diff (`-diff`, `binary`, `eol`) either.
+        let refuses_attributes = !allow(".gitattributes")
+            || changed.iter().any(|path| {
+                path.match_indices('/')
+                    .any(|(at, _)| !allow(&format!("{}/.gitattributes", &path[..at])))
+            });
+        let no_attributes = refuses_attributes.then(|| empty_tree(workspace_root));
+        let diff = bounded_diff(workspace_root, spec, no_attributes, &pathspecs)?;
+        // Again on what came back: a file may have changed between the two.
+        Some(readable_diff(&diff, allow))
     }
 }
 
+/// The most bytes of pathspecs one git call is given.
+const MAX_PATHSPEC_BYTES: usize = 96 * 1024;
+
+fn within_arg_limit(pathspecs: impl Iterator<Item = String>) -> Option<Vec<String>> {
+    let mut left = MAX_PATHSPEC_BYTES;
+    pathspecs
+        .map(|spec| {
+            left = left.checked_sub(spec.len() + 1)?;
+            Some(spec)
+        })
+        .collect()
+}
+
+/// The empty tree of the repository's object format: naming it as git's attribute source reads no `.gitattributes`.
+fn empty_tree(workspace_root: &str) -> &'static str {
+    let sha256 = HistoryOptions::from_env()
+        .head_fingerprint(workspace_root)
+        .is_some_and(|head| head.len() == 64);
+    if sha256 {
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    } else {
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    }
+}
+
+fn diff_command(workspace_root: &str, spec: &DiffSpec) -> Option<Command> {
+    // Callers can construct the public variants without parsing them.
+    match spec {
+        DiffSpec::Ref(r) if !matches!(DiffSpec::parse(r), Ok(DiffSpec::Ref(_))) => return None,
+        DiffSpec::Range(r) if !matches!(DiffSpec::parse(r), Ok(DiffSpec::Range(_))) => {
+            return None;
+        }
+        _ => {}
+    }
+    if matches!(spec, DiffSpec::Working | DiffSpec::Ref(_)) {
+        let overrides = disabled_filter_overrides(workspace_root)?;
+        git_command_with_overrides(workspace_root, &overrides)
+    } else {
+        git_command(workspace_root)
+    }
+}
+
+fn diff_args<'a>(spec: &'a DiffSpec, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["diff"];
+    if matches!(spec, DiffSpec::Staged) {
+        args.push("--cached");
+    }
+    args.extend([
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--ignore-submodules=dirty",
+        "--relative",
+    ]);
+    args.extend(extra);
+    if let DiffSpec::Ref(r) | DiffSpec::Range(r) = spec {
+        args.push(r);
+    }
+    args.push("--");
+    args
+}
+
+/// The workspace-relative paths `spec` changes, told from the index and stats alone where git can.
+fn changed_names(workspace_root: &str, spec: &DiffSpec) -> Option<Vec<String>> {
+    let mut args = vec!["-c", "diff.autoRefreshIndex=false"];
+    args.extend(diff_args(spec, &["--name-only", "-z"]));
+    args.push(".");
+    let git = diff_command(workspace_root, spec)?;
+    let out = run_git_bounded_raw(git, &args, Duration::from_secs(2), LOG_BYTES)?;
+    // A cut list would leave out names whose files the diff then showed or counted.
+    if out.truncated || out.status.is_some_and(|status| !status.success()) {
+        return None;
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| str::from_utf8(name).ok().map(str::to_owned))
+        .collect()
+}
+
+fn bounded_diff(
+    workspace_root: &str,
+    spec: &DiffSpec,
+    attr_source: Option<&str>,
+    pathspecs: &[String],
+) -> Option<String> {
+    let source = attr_source.map(|tree| format!("--attr-source={tree}"));
+    let mut args: Vec<&str> = source.iter().map(String::as_str).collect();
+    args.extend(diff_args(spec, &["--unified=3"]));
+    args.extend(pathspecs.iter().map(String::as_str));
+    let git = diff_command(workspace_root, spec)?;
+    let bytes = run_git_bounded(git, &args, Duration::from_secs(2), DIFF_BYTES)?;
+    Some(decode_bounded_diff(&bytes, DIFF_BYTES))
+}
 fn decode_bounded_diff(bytes: &[u8], limit: usize) -> String {
     let mut text = String::from_utf8_lossy(bytes).into_owned();
     if bytes.len() >= limit {
@@ -334,6 +449,7 @@ fn parse_record(
     record: &[u8],
     cutoff: Option<i64>,
     rename_map: &mut HashMap<String, String>,
+    allow: &dyn Fn(&str) -> bool,
 ) -> Option<CommitRecord> {
     let mut fields = record.splitn(5, |&b| b == 0x1f);
     let oid = is_valid_oid(fields.next()?)?;
@@ -348,6 +464,7 @@ fn parse_record(
     let body = format!("{}{trailer}", &body[..end]);
     let mut tokens = fields.next()?.split(|&b| b == 0);
     let mut touched = 0usize;
+    let mut hidden = false;
     let mut files = Vec::new();
     while let Some(status) = tokens.next() {
         let status = status.strip_prefix(b"\n").unwrap_or(status);
@@ -361,6 +478,14 @@ fn parse_record(
             None
         };
         let path = tokens.next()?;
+        // A path the caller may not read counts for nothing here, not even toward the size of the commit.
+        let refused = |raw: &[u8]| clean_path(raw).is_some_and(|path| !allow(&path));
+        if refused(path) {
+            hidden = true;
+            continue;
+        }
+        // Moved here from somewhere refused, it is a new file.
+        let source = source.filter(|old| !refused(old));
         touched += 1;
         if code == Some(b'D') || (touched > MAX_FILES_PER_COMMIT && code != Some(b'R')) {
             continue;
@@ -371,13 +496,17 @@ fn parse_record(
         let path = rename_map.get(&path).cloned().unwrap_or(path);
         // Even a bulk rename connects older non-bulk records to today's paths.
         if code == Some(b'R')
-            && let Some(old) = clean_path(source?)
+            && let Some(old) = source.and_then(clean_path)
         {
             rename_map.insert(old, path.clone());
         }
+
         if touched <= MAX_FILES_PER_COMMIT && !files.contains(&path) {
             files.push(path);
         }
+    }
+    if hidden && files.is_empty() {
+        return None;
     }
     (touched <= MAX_FILES_PER_COMMIT).then_some(CommitRecord {
         oid,
@@ -608,7 +737,8 @@ mod tests {
     #[test]
     fn bounds_utf8_body_and_keeps_only_unique_relative_paths() {
         let prefix = "x".repeat(MAX_COMMIT_BODY_BYTES - "\x1fct:42".len() - 1);
-        let parse = |record: &str| parse_record(record.as_bytes(), None, &mut HashMap::new());
+        let parse =
+            |record: &str| parse_record(record.as_bytes(), None, &mut HashMap::new(), &|_| true);
         let mut stats = [
             "../outside",
             "/absolute",
@@ -626,7 +756,7 @@ mod tests {
         let commit = parse(&record).unwrap();
         assert_eq!(commit.body, format!("{prefix}\x1fct:42"));
         assert_eq!(
-            parse_record(record.as_bytes(), Some(41), &mut HashMap::new()),
+            parse_record(record.as_bytes(), Some(41), &mut HashMap::new(), &|_| true),
             None
         );
         assert_eq!(commit.files, ["src/file"]);

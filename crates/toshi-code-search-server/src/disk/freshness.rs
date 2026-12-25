@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use toshi_code_search::engine::is_denied_secret_path;
+
 use crate::disk::DiskFs;
 use crate::workspace::code_search::WorkspaceCodeSearch;
 use crate::workspace::pack::fs::Fs;
@@ -165,11 +167,7 @@ impl DiskFreshnessStore {
             if !index.is_workspace_indexed() {
                 return;
             }
-            (
-                index.generation(),
-                true,
-                index.indexed_paths(|_| true),
-            )
+            (index.generation(), true, index.indexed_paths(|_| true))
         };
         if !indexed {
             return;
@@ -383,7 +381,7 @@ fn check_changes(
 
     for rel in &snap.pending_paths {
         let abs = real_root.join(rel);
-        if allowed(policy, &abs.to_string_lossy()) && stat_file(&abs).is_some() {
+        if file_allowed(policy, &abs.to_string_lossy()) && stat_file(&abs).is_some() {
             dirty_files.insert(rel.clone());
         } else {
             deletes.push(rel.clone());
@@ -484,7 +482,10 @@ fn check_changes(
                     new_dirs.insert(child_rel.clone(), sig);
                     scan_queue.push(child_rel);
                 }
-            } else if ft.is_file() && !snap.files.contains_key(&child_rel) {
+            } else if ft.is_file()
+                && !snap.files.contains_key(&child_rel)
+                && !is_denied_secret_path(&child_rel)
+            {
                 let ignored = search
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -661,6 +662,11 @@ fn index_state(search: &Arc<RwLock<WorkspaceCodeSearch>>) -> Option<(u64, bool)>
 
 fn allowed(policy: Option<&ReadPolicy>, abs_path: &str) -> bool {
     sandbox_fs::check_read(policy, abs_path).is_ok()
+}
+
+/// [`allowed`] for a file whose text would be read: never one no index takes.
+fn file_allowed(policy: Option<&ReadPolicy>, abs_path: &str) -> bool {
+    !is_denied_secret_path(abs_path) && allowed(policy, abs_path)
 }
 
 fn now_ns() -> i128 {

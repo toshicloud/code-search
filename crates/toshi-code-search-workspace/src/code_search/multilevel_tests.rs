@@ -303,9 +303,10 @@ fn multilevel_reuses_scope_readbacks_and_never_leaks_policy_denied_or_unreadable
         !out.contains("secret_use"),
         "policy-denied symbol leaked:\n{out}"
     );
+    // The denied file does name `mid`, so no proof may be claimed; that it exists is not said either.
     assert!(
-        out.contains("caller_check: complete to depth 3"),
-        "expected depth-3 proof under policy:\n{out}"
+        out.contains("caller_check: partial") && out.contains("scope_capped"),
+        "a policy that may hide a caller leaves the check partial:\n{out}"
     );
     // Only 3 allowed source files exist (leaf.rs, mid.rs, entry.rs): Scope caches read-backs so each is read once.
     let src_reads: Vec<String> = fresh_fs
@@ -323,8 +324,7 @@ fn multilevel_reuses_scope_readbacks_and_never_leaks_policy_denied_or_unreadable
     let refusing_fs = MemFs::from_owned(&owned).refusing_paths(&["/ws/src/entry.rs"]);
     let refused_out = trace_full(&search, &refusing_fs, "leaf", Some(&policy));
     assert!(
-        refused_out.contains("caller_check: partial")
-            && refused_out.contains("unreadable_or_drifted"),
+        refused_out.contains("caller_check: partial") && refused_out.contains("scope_capped"),
         "refused file must fail open:\n{refused_out}"
     );
     assert!(

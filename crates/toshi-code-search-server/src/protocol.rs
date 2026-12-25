@@ -88,7 +88,7 @@ impl Response {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxReadPolicyWire {
     #[serde(default)]
     pub read_denies: Vec<String>,
@@ -114,7 +114,39 @@ pub struct SearchParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub session_id: String,
+    /// The effective read exclusions of the asking session. Absent, the caller named none: that is not leave to read
+    /// everything through a shared index, so the search is answered from one only this session uses.
     pub sandbox: Option<SandboxReadPolicyWire>,
+}
+
+/// Version of [`SearchProvenance`].
+pub const PROVENANCE_VERSION: u32 = 1;
+
+/// Which files each part of an answer names, recorded as the answer was rendered.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchProvenance {
+    pub version: u32,
+    /// Every file named anywhere in the text is listed in the block that names it.
+    pub complete: bool,
+    /// The blocks in order; their byte ranges cover the text without a gap.
+    pub blocks: Vec<ProvenanceBlock>,
+}
+
+/// One block of the text and its workspace-relative files, by why it names them.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceBlock {
+    pub start: usize,
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit: Option<HitSeed>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,9 +158,12 @@ pub struct SearchResult {
     #[serde(default)]
     pub referenced_paths: Vec<String>,
     pub hits: Vec<HitSeed>,
+    /// `referenced_paths` is the union of its blocks' files.
+    #[serde(default)]
+    pub provenance: SearchProvenance,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HitSeed {
     pub path: String,
     pub symbol: Option<String>,
@@ -139,6 +174,9 @@ pub struct HitSeed {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PrewarmParams {
     pub cwd: String,
+    /// The policy the walk runs under. Without one nothing is walked.
+    #[serde(default)]
+    pub sandbox: Option<SandboxReadPolicyWire>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

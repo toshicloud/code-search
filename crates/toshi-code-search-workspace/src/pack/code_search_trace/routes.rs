@@ -6,9 +6,10 @@ use std::fmt::Write;
 use super::super::format::sanitize_owned;
 use super::{
     GraphCaps, LINE_BYTES, Scope, SymbolLocation as Loc, TRACE_MAX_BYTES, WorkspaceCodeSearch,
-    clip, display_symbol_name, fit_trace_bytes, shown_path, symbol_body,
+    clip, display_symbol_name, fit_trace_bytes, symbol_body,
 };
 use crate::code_search::{AstFileAnalysis, SymbolKind, analyze_file};
+use crate::pack::provenance::PathRole;
 
 const MAX_ROUTE_DEPTH: usize = 10;
 const MAX_ROUTE_NODES: usize = 512;
@@ -328,7 +329,7 @@ pub(super) fn format_route(
         let name = display_symbol_name(search, &loc.path, &loc.def);
         format!(
             "{name} ({}:{})",
-            shown_path(under, &loc.path),
+            scope.shown(PathRole::Via, under, &loc.path),
             loc.def.start_line
         )
     };
@@ -373,7 +374,7 @@ pub(super) fn format_route(
             for (i, pair) in route.windows(2).enumerate() {
                 let (a, b) = (&pair[0], &pair[1]);
                 let (line, text) = call_site(search, scope, a, b);
-                let path = shown_path(under, &a.path);
+                let path = scope.shown(PathRole::Via, under, &a.path);
                 let _ = writeln!(
                     out,
                     "{}. {} -> {} [via call at {path}:{line}]\n   {line}: {text}",
@@ -384,7 +385,7 @@ pub(super) fn format_route(
             }
             for loc in route.iter().step_by(last.max(1)) {
                 let name = display_symbol_name(search, &loc.path, &loc.def);
-                let path = shown_path(under, &loc.path);
+                let path = scope.shown(PathRole::Primary, under, &loc.path);
                 let _ = writeln!(
                     out,
                     "{name} ({path}:{}-{})",

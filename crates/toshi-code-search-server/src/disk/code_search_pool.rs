@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::workspace::code_search::{PrewarmCoordinator, WorkspaceCodeSearch};
+use crate::workspace::{ReadPolicy, policy_partition};
 
 use super::{SessionPrewarmer, reaper::register_shared_index, session_prewarmer};
 
@@ -20,7 +21,37 @@ pub const POOL_CAPACITY_ENV: &str = "TOSHI_CODE_SEARCH_POOL_CAPACITY";
 
 pub(super) const SHARED_POOL_CAPACITY: usize = DEFAULT_SHARED_POOL_CAPACITY;
 type Workspace = Arc<RwLock<WorkspaceCodeSearch>>;
-type Entries = VecDeque<(PathBuf, Workspace)>;
+type Entries = VecDeque<(PoolKey, Workspace)>;
+
+/// What a shared index is held under: the canonical root and the partition of the effective policy it was walked with.
+/// Sessions share an index only where both agree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PoolKey {
+    pub(super) root: PathBuf,
+    partition: String,
+}
+
+impl PoolKey {
+    /// `policy` is the effective one ([`crate::disk::read_policy::effective_policy`]).
+    pub(crate) fn new(root: &Path, policy: &ReadPolicy) -> Self {
+        Self {
+            root: root.to_owned(),
+            partition: policy_partition(Some(policy)).unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn partition(&self) -> &str {
+        &self.partition
+    }
+}
+
+/// Fixtures that don't care for the policy use the one that denies nothing.
+#[cfg(test)]
+impl<P: AsRef<Path> + ?Sized> From<&P> for PoolKey {
+    fn from(root: &P) -> Self {
+        Self::new(root.as_ref(), &ReadPolicy::default())
+    }
+}
 
 /// Bound a workspace pool capacity to `[1, 16]`, falling back to
 /// [`DEFAULT_SHARED_POOL_CAPACITY`] (`2`) when `capacity == 0`.
@@ -83,23 +114,34 @@ impl SharedWorkspacePool {
         drop(evicted);
     }
 
-    fn touch(entries: &mut Entries, real: &Path) -> Option<Workspace> {
-        let index = entries.iter().position(|(root, _)| root == real)?;
+    fn touch(entries: &mut Entries, key: &PoolKey) -> Option<Workspace> {
+        let index = entries.iter().position(|(held, _)| held == key)?;
         let entry = entries.remove(index)?;
         let search = Arc::clone(&entry.1);
         entries.push_back(entry);
         Some(search)
     }
 
-    pub(crate) fn lookup(&self, real: &Path) -> Option<Workspace> {
+    pub(crate) fn lookup(&self, key: impl Into<PoolKey>) -> Option<Workspace> {
         Self::touch(
             &mut self.entries.lock().unwrap_or_else(PoisonError::into_inner),
-            real,
+            &key.into(),
         )
     }
 
-    pub(super) fn lookup_ready(&self, real: &Path) -> Option<Workspace> {
-        let search = self.lookup(real)?;
+    /// Every policy's index of the canonical root `real`, in no set order and without counting as a use.
+    pub(crate) fn all_of(&self, real: &Path) -> Vec<Workspace> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| key.root == real)
+            .map(|(_, search)| Arc::clone(search))
+            .collect()
+    }
+
+    pub(super) fn lookup_ready(&self, key: impl Into<PoolKey>) -> Option<Workspace> {
+        let search = self.lookup(key)?;
         let ready = search
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -112,15 +154,15 @@ impl SharedWorkspacePool {
     fn insert(
         mut entries: MutexGuard<'_, Entries>,
         capacity: usize,
-        real: &Path,
+        key: PoolKey,
         root: &str,
         candidate: WorkspaceCodeSearch,
     ) -> (Workspace, Option<WorkspaceCodeSearch>) {
-        if let Some(search) = Self::touch(&mut entries, real) {
+        if let Some(search) = Self::touch(&mut entries, &key) {
             return (search, Some(candidate));
         }
         let search = Arc::new(RwLock::new(candidate));
-        entries.push_back((real.to_owned(), Arc::clone(&search)));
+        entries.push_back((key, Arc::clone(&search)));
         let overflow = entries
             .len()
             .saturating_sub(capacity.max(MIN_SHARED_POOL_CAPACITY));
@@ -133,19 +175,19 @@ impl SharedWorkspacePool {
 
     pub(crate) fn startup(
         &self,
-        real: &Path,
+        key: impl Into<PoolKey>,
         root: &str,
         empty: WorkspaceCodeSearch,
     ) -> (Workspace, bool) {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let capacity = self.capacity();
-        let (search, unused) = Self::insert(entries, capacity, real, root, empty);
+        let (search, unused) = Self::insert(entries, capacity, key.into(), root, empty);
         (search, unused.is_none())
     }
 
     pub(super) fn publish_prewarmed(
         &self,
-        real: &Path,
+        key: PoolKey,
         root: &str,
         built: WorkspaceCodeSearch,
         cancelled: &dyn Fn() -> bool,
@@ -157,7 +199,7 @@ impl SharedWorkspacePool {
             return;
         }
         let capacity = self.capacity();
-        let (search, unused) = Self::insert(entries, capacity, real, root, built);
+        let (search, unused) = Self::insert(entries, capacity, key, root, built);
         if let Some(built) = unused {
             let mut held = search.write().unwrap_or_else(PoisonError::into_inner);
             if !cancelled() {
@@ -168,7 +210,7 @@ impl SharedWorkspacePool {
 }
 
 /// Resolve aliases even when the changed file or a parent has been deleted.
-pub(super) fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
+pub(in crate::disk) fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
     path.ancestors().find_map(|ancestor| {
         let real = std::fs::canonicalize(ancestor).ok()?;
         Some(real.join(path.strip_prefix(ancestor).ok()?))
@@ -194,28 +236,34 @@ impl PrewarmCoordinator for BundlePrewarmCoordinator {
             .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|(root, _)| !covers(root));
+        entries.retain(|(key, _)| !covers(&key.root));
     }
 
-    fn lookup_ready(&self, root: &str) -> Option<Workspace> {
+    fn lookup_ready(&self, root: &str, policy: Option<&ReadPolicy>) -> Option<Workspace> {
+        let real = std::fs::canonicalize(root).ok()?;
         self.0
             .runner
             .pool
-            .lookup_ready(&std::fs::canonicalize(root).ok()?)
+            .lookup_ready(PoolKey::new(&real, policy?))
     }
 
-    fn wait_or_cancel_in_flight(&self, root: &str, cancel: &dyn Fn() -> bool) -> Option<Workspace> {
-        let real = std::fs::canonicalize(root).ok()?;
+    fn wait_or_cancel_in_flight(
+        &self,
+        root: &str,
+        policy: Option<&ReadPolicy>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<Workspace> {
+        let key = PoolKey::new(&std::fs::canonicalize(root).ok()?, policy?);
         let runner = &self.0.runner;
-        if let Some(search) = runner.pool.lookup_ready(&real) {
+        if let Some(search) = runner.pool.lookup_ready(key.clone()) {
             return Some(search);
         }
-        if !runner.wait_for_walk(root, &real, cancel) {
+        if !runner.wait_for_walk(&key, cancel) {
             return None;
         }
         // Also closes the race where publication finished between the fast path
         // and our first acquisition of the flight mutex.
-        runner.pool.lookup_ready(&real)
+        runner.pool.lookup_ready(key)
     }
 }
 

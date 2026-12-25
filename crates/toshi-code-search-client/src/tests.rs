@@ -1,5 +1,7 @@
 use std::io::Write;
 
+use serde_json::Value;
+
 use super::*;
 use crate::protocol::{Frame, read_responses};
 
@@ -16,7 +18,13 @@ fn search_request(query: &str) -> SearchRequest {
 fn reply_preserves_workspace_references_and_requires_referenced_paths_array() {
     let response = RpcResponse {
         id: 1,
-        result: Some(json!({"text":"answer", "referenced_paths":["src/lib.rs", "main.rs"]})),
+        result: Some(json!({
+            "text": "answer",
+            "referenced_paths": ["src/lib.rs", "main.rs"],
+            "provenance": {"version": 1, "complete": true, "blocks": [
+                {"start": 0, "end": 6, "primary": ["src/lib.rs"], "via": ["main.rs"]},
+            ]},
+        })),
         error: None,
     };
     assert_eq!(
@@ -43,6 +51,99 @@ fn reply_preserves_workspace_references_and_requires_referenced_paths_array() {
         wrong_type.into_search_reply(),
         Err(ClientError::Internal(msg)) if msg.contains("referenced_paths")
     ));
+}
+
+#[test]
+fn a_reply_that_does_not_prove_its_files_is_refused() {
+    let proven = json!({
+        "text": "src/lib.rs:1\nmain.rs:2\n",
+        "referenced_paths": ["main.rs", "src/lib.rs"],
+        "hits": [{"path": "src/lib.rs", "symbol": "run", "line": 0, "column": 7}],
+        "provenance": {"version": 1, "complete": true, "blocks": [
+            {"start": 0, "end": 13, "primary": ["src/lib.rs"],
+             "hit": {"path": "src/lib.rs", "symbol": "run", "line": 0, "column": 7}},
+            {"start": 13, "end": 23, "via": ["main.rs"]},
+        ]},
+    });
+    let ask = |result: Value| {
+        RpcResponse {
+            id: 1,
+            result: Some(result),
+            error: None,
+        }
+        .into_search_reply()
+    };
+    let reply = ask(proven.clone()).expect("a proven reply");
+    assert_eq!(reply.provenance.blocks[1].via, ["main.rs"]);
+
+    let without = |edit: &dyn Fn(&mut Value)| {
+        let mut reply = proven.clone();
+        edit(&mut reply);
+        reply
+    };
+    let cases = [
+        // What every server before this protocol addition sends.
+        (
+            "legacy",
+            without(&|r| drop(r.as_object_mut().unwrap().remove("provenance"))),
+        ),
+        ("null", without(&|r| r["provenance"] = json!({}))),
+        (
+            "unmarked",
+            without(&|r| drop(r["provenance"].as_object_mut().unwrap().remove("complete"))),
+        ),
+        (
+            "incomplete",
+            without(&|r| r["provenance"]["complete"] = json!(false)),
+        ),
+        ("newer", without(&|r| r["provenance"]["version"] = json!(2))),
+        (
+            "uncovered tail",
+            without(&|r| drop(r["provenance"]["blocks"].as_array_mut().unwrap().pop())),
+        ),
+        (
+            "gap",
+            without(&|r| r["provenance"]["blocks"][1]["start"] = json!(14)),
+        ),
+        (
+            "past the end",
+            without(&|r| r["provenance"]["blocks"][1]["end"] = json!(99)),
+        ),
+        (
+            "dropped authority",
+            without(&|r| r["referenced_paths"] = json!(["src/lib.rs"])),
+        ),
+        (
+            "unnamed authority",
+            without(&|r| r["referenced_paths"] = json!(["main.rs", "src/lib.rs", "x"])),
+        ),
+        (
+            "stray hit",
+            without(&|r| r["hits"][0]["path"] = json!("other.rs")),
+        ),
+    ];
+    for (name, reply) in cases {
+        assert!(
+            matches!(ask(reply), Err(ClientError::Internal(msg)) if msg.contains("provenance")
+                && msg.starts_with("incompatible code search server")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn prewarm_carries_the_policy_it_is_given() {
+    let request = PrewarmRequest {
+        cwd: "/w".into(),
+        sandbox: Some(SandboxReadPolicy {
+            read_denies: vec!["**/.env".into()],
+            read_exceptions: vec![],
+        }),
+    };
+    let bytes = frame(3, "prewarm", &request).unwrap();
+    let sent: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sent["params"]["cwd"], "/w");
+    assert_eq!(sent["params"]["sandbox"]["read_denies"], json!(["**/.env"]));
 }
 
 #[test]
@@ -427,7 +528,7 @@ set -eu
 while IFS=':,' read -r key id field method params; do
     case "$method" in
       '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.1.4","protocol":1}}\n' "$id" ;;
-      '"search"') printf '{"id":%s,"result":{"text":"configured","referenced_paths":[]},"error":null}\n' "$id" ;;
+      '"search"') printf '{"id":%s,"result":{"text":"configured","referenced_paths":[],"provenance":{"version":1,"complete":true,"blocks":[{"start":0,"end":10}]}},"error":null}\n' "$id" ;;
       '"shutdown"')
         printf '{"id":%s,"result":{"ok":true},"error":null}\n' "$id"
         exit 0 ;;
@@ -471,9 +572,9 @@ while IFS=':,' read -r key id field method params; do
               : > "$0.once"
               exit 0
             fi
-            result='{"text":"reconnected","referenced_paths":[]}' ;;
+            result='{"text":"reconnected","referenced_paths":[],"provenance":{"version":1,"complete":true,"blocks":[{"start":0,"end":11}]}}' ;;
           *'"query":"wait"'*) waiting=$id; continue ;;
-          *'"query":"done"'*) result='{"text":"cancelled","referenced_paths":[]}'; [ "$cancelled" = yes ] ;;
+          *'"query":"done"'*) result='{"text":"cancelled","referenced_paths":[],"provenance":{"version":1,"complete":true,"blocks":[{"start":0,"end":9}]}}'; [ "$cancelled" = yes ] ;;
           *) exit 1 ;;
         esac ;;
       '"cancel"')

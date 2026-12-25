@@ -7,9 +7,13 @@ use crate::is_invisible_format_char;
 use super::super::trace;
 use super::super::{CUT, LINE_BYTES, SNIPPET_BYTES};
 use crate::code_search::{SearchHit, WorkspaceCodeSearch};
+use crate::pack::provenance::PathRole;
+#[cfg(test)]
+use crate::pack::provenance::capped_notice;
 
 /// Fit an answer and its truncation notice, preferring complete lines over a partial last line.
 /// Returns `true` when `already_truncated` is set or `text` exceeded `max_bytes`.
+#[cfg(test)]
 pub(super) fn cap_output_bytes(
     text: &mut String,
     max_bytes: usize,
@@ -18,7 +22,7 @@ pub(super) fn cap_output_bytes(
     if text.len() <= max_bytes && !already_truncated {
         return false;
     }
-    let trailer = format!("... (capped at {max_bytes} bytes)");
+    let trailer = capped_notice(max_bytes);
     if max_bytes <= trailer.len() {
         text.truncate(text.floor_char_boundary(max_bytes));
         return true;
@@ -85,7 +89,8 @@ pub(crate) fn sanitize_owned(text: String) -> String {
     }
 }
 
-/// The workspace-relative `path` as an answer shows it: below the folder `under` where it isn't empty.
+/// The workspace-relative `path` as an answer shows it: below the folder `under` where it isn't empty. A file's path
+/// goes through [`trace::Scope::shown`], which also records it in the block's provenance.
 pub(crate) fn shown_path(under: &str, path: &str) -> String {
     let raw = if under.is_empty() {
         Cow::Borrowed(path)
@@ -184,6 +189,7 @@ pub(super) fn format_hits_index(
     search: &WorkspaceCodeSearch,
     hits: &[SearchHit],
     under: &str,
+    scope: &trace::Scope<'_>,
 ) -> String {
     let mut out = String::from("Hits:\n");
     for (index, hit) in hits.iter().enumerate() {
@@ -192,7 +198,7 @@ pub(super) fn format_hits_index(
         let mut line = format!(
             "  {}. {}:{start}-{end}",
             index + 1,
-            shown_path(under, &hit.path)
+            scope.shown(PathRole::Evidence, under, &hit.path)
         );
         if !hit.matched_symbols.is_empty() {
             let symbols: Vec<String> = hit

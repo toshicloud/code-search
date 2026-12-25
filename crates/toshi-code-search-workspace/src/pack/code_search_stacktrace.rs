@@ -17,7 +17,8 @@ use crate::code_search::{GraphCaps, SymbolDef, WorkspaceCodeSearch};
 
 use super::body_fold::{self, FoldOptions};
 use super::trace::{self, Scope};
-use super::{LINE_BYTES, TOP_HIT_BODY_BYTES, bounded_to, clip, shown_path};
+use super::{LINE_BYTES, TOP_HIT_BODY_BYTES, bounded_to, clip};
+use crate::pack::provenance::{Answer, PathRole};
 
 /// Frames parsed before the parser stops reading: a longer trace is not a report.
 const MAX_PARSED_FRAMES: usize = 200;
@@ -344,7 +345,7 @@ pub(super) fn format_stacktrace(
     limit: usize,
     under: &str,
     scope: &Scope<'_>,
-) -> Option<String> {
+) -> Option<Answer> {
     let parsed = parse_trace(query);
     if parsed.frames.is_empty() {
         return None;
@@ -378,10 +379,23 @@ pub(super) fn format_stacktrace(
         return None;
     }
     let cap = limit.clamp(1, MAX_RESOLVED_FRAMES);
-    let omitted = kept.len().saturating_sub(cap);
+    let found = kept.len();
     kept.truncate(cap);
+    // Rendered first, so the header counts the frames the path budget leaves.
+    let mut frames = Answer::default();
+    for (idx, (rel, line)) in kept.iter().enumerate() {
+        let (text, provenance) = scope.capture(|| {
+            let frame = format_frame(search, idx + 1, rel, *line, under, scope);
+            format!("\n{frame}")
+        });
+        if !frames.try_append(Answer::of(text, provenance)) {
+            break;
+        }
+    }
+    let shown = frames.blocks.len();
+    let omitted = found - shown;
 
-    let mut text = format!("stacktrace: {} resolved frame(s)", kept.len());
+    let mut text = format!("stacktrace: {} resolved frame(s)", shown);
     let summary = dropped.summary();
     if !summary.is_empty() {
         text.push_str(&format!(", dropped: {summary}"));
@@ -398,11 +412,9 @@ pub(super) fn format_stacktrace(
     {
         text.push_str(&format!("message: {}\n", clip(&message, LINE_BYTES)));
     }
-    for (idx, (rel, line)) in kept.iter().enumerate() {
-        text.push('\n');
-        text.push_str(&format_frame(search, idx + 1, rel, *line, under, scope));
-    }
-    Some(text)
+    let mut answer = Answer::plain(text);
+    answer.append(frames);
+    Some(answer)
 }
 
 /// One resolved frame: `#n path:line [kind name]`, the crash line's context, and the enclosing symbol's footer.
@@ -414,7 +426,7 @@ fn format_frame(
     under: &str,
     scope: &Scope<'_>,
 ) -> String {
-    let shown = shown_path(under, rel);
+    let shown = scope.shown(PathRole::Primary, under, rel);
     let symbol = enclosing_symbol(search, rel, line);
     let mut text = match &symbol {
         Some(symbol) => format!(

@@ -139,7 +139,7 @@ while IFS=':,' read -r key id field method params; do
         ;;
       '"search"')
         echo "search" >> "$0.log"
-        printf '{"id":%s,"result":{"text":"ok","referenced_paths":[]},"error":null}\n' "$id"
+        printf '{"id":%s,"result":{"text":"ok","referenced_paths":[],"provenance":{"version":1,"complete":true,"blocks":[{"start":0,"end":2}]}},"error":null}\n' "$id"
         ;;
       '"shutdown"')
         printf '{"id":%s,"result":{"ok":true},"error":null}\n' "$id"

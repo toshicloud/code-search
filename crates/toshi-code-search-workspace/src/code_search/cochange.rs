@@ -6,9 +6,13 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use toshi_code_search::engine::is_denied_secret_path;
+
 use super::WorkspaceCodeSearch;
+use crate::ReadPolicy;
 use crate::git_history::{CommitRecord, GitHistoryProvider};
 pub use crate::git_history::{MAX_COMMIT_BODY_BYTES, MAX_COMMITS, MAX_FILES_PER_COMMIT};
+use crate::pack::sandbox_fs::policy_partition;
 
 pub const MIN_JACCARD: f64 = 0.35;
 pub const MIN_CONFIDENCE: f64 = 0.60;
@@ -386,8 +390,12 @@ mod rose_tests {
 #[derive(Default)]
 struct CochangeState {
     head: Option<String>,
-    index: Option<Arc<CochangeIndex>>,
+    /// The history of `head` as each policy partition may read it, the newest last.
+    indexes: Vec<(Option<String>, Option<Arc<CochangeIndex>>)>,
 }
+
+/// How many policies' views of one HEAD are kept.
+const MAX_HISTORY_VIEWS: usize = 4;
 
 #[derive(Default)]
 pub(crate) struct CochangeCache {
@@ -408,19 +416,39 @@ impl WorkspaceCodeSearch {
         self.git_history.clone()
     }
 
-    fn cached_cochange(&self, head: &str) -> Option<Option<Arc<CochangeIndex>>> {
+    fn cached_cochange(
+        &self,
+        head: &str,
+        partition: Option<&str>,
+    ) -> Option<Option<Arc<CochangeIndex>>> {
         let state = self
             .cochange
             .state
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        (state.head.as_deref() == Some(head)).then(|| state.index.clone())
+        if state.head.as_deref() != Some(head) {
+            return None;
+        }
+        state
+            .indexes
+            .iter()
+            .find(|(held, _)| held.as_deref() == partition)
+            .map(|(_, index)| index.clone())
     }
 
-    fn cochange_index(&self) -> Option<Arc<CochangeIndex>> {
+    /// Whether history may name the workspace-relative `rel`: never a secret file, nor one `policy` refuses.
+    pub(crate) fn history_allows(&self, rel: &str, policy: Option<&ReadPolicy>) -> bool {
+        !is_denied_secret_path(rel) && self.validate_path(rel, policy).is_ok()
+    }
+
+    /// The co-change graph of HEAD built from only the paths `policy` lets be read, so a denied file weighs on no
+    /// score, count or commit-size cut.
+    fn cochange_index(&self, policy: Option<&ReadPolicy>) -> Option<Arc<CochangeIndex>> {
         let provider = self.git_history.as_ref()?;
+        let partition = policy_partition(policy);
+        let partition = partition.as_deref();
         let mut head = provider.head_fingerprint(&self.workspace_root)?;
-        if let Some(cached) = self.cached_cochange(&head) {
+        if let Some(cached) = self.cached_cochange(&head, partition) {
             return cached;
         }
         // Serialize cold/stale history loads per workspace without holding the state
@@ -430,7 +458,7 @@ impl WorkspaceCodeSearch {
             .build_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = self.cached_cochange(&head) {
+        if let Some(cached) = self.cached_cochange(&head, partition) {
             return cached;
         }
         // Re-read HEAD under build_lock so a waiter with a stale fingerprint never
@@ -438,21 +466,31 @@ impl WorkspaceCodeSearch {
         let latest = provider.head_fingerprint(&self.workspace_root)?;
         if latest != head {
             head = latest;
-            if let Some(cached) = self.cached_cochange(&head) {
+            if let Some(cached) = self.cached_cochange(&head, partition) {
                 return cached;
             }
         }
         // Cache a miss for this HEAD too, so unavailable history isn't fetched on every query.
         let built = provider
-            .recent_commits(&self.workspace_root, MAX_COMMITS)
+            .recent_commits_readable(&self.workspace_root, MAX_COMMITS, &|rel| {
+                self.history_allows(rel, policy)
+            })
             .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
         let mut state = self
             .cochange
             .state
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        state.head = Some(head);
-        state.index = built.clone();
+        if state.head.as_deref() != Some(head.as_str()) {
+            state.indexes.clear();
+            state.head = Some(head);
+        }
+        if state.indexes.len() >= MAX_HISTORY_VIEWS {
+            state.indexes.remove(0);
+        }
+        state
+            .indexes
+            .push((partition.map(str::to_owned), built.clone()));
         built
     }
 
@@ -463,7 +501,18 @@ impl WorkspaceCodeSearch {
         limit: usize,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<CochangePeer> {
-        let Some(index) = self.cochange_index() else {
+        self.also_changed_readable(rel_path, limit, None, allow_path)
+    }
+
+    /// [`Self::also_changed_with`], scored from only the history `policy` lets be read.
+    pub fn also_changed_readable(
+        &self,
+        rel_path: &str,
+        limit: usize,
+        policy: Option<&ReadPolicy>,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        let Some(index) = self.cochange_index(policy) else {
             return Vec::new();
         };
         index.also_changed(rel_path, limit, |p| self.has_file(p) && allow_path(p))
@@ -476,7 +525,18 @@ impl WorkspaceCodeSearch {
         limit: usize,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<CochangePeer> {
-        let Some(index) = self.cochange_index() else {
+        self.also_changed_for_files_readable(paths, limit, None, allow_path)
+    }
+
+    /// [`Self::also_changed_for_files`], scored from only the history `policy` lets be read.
+    pub fn also_changed_for_files_readable(
+        &self,
+        paths: &[&str],
+        limit: usize,
+        policy: Option<&ReadPolicy>,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<CochangePeer> {
+        let Some(index) = self.cochange_index(policy) else {
             return Vec::new();
         };
         index.also_changed_for_files(paths, limit, |p| self.has_file(p) && allow_path(p))
@@ -489,7 +549,7 @@ impl WorkspaceCodeSearch {
         limit: usize,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<CommitIntentHit> {
-        let Some(index) = self.cochange_index() else {
+        let Some(index) = self.cochange_index(None) else {
             return Vec::new();
         };
         index.commit_intent_matches(query, limit, |p| self.has_file(p) && allow_path(p))

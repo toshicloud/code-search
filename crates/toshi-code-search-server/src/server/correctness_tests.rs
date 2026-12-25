@@ -7,10 +7,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-struct TempRepo(PathBuf);
+pub(super) struct TempRepo(PathBuf);
 
 impl TempRepo {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "toshi-cs-fix-{label}-{}-{}",
@@ -22,11 +22,11 @@ impl TempRepo {
         Self(dir.canonicalize().expect("canonicalize temp dir"))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 
-    fn write(&self, rel: &str, contents: &str) {
+    pub(super) fn write(&self, rel: &str, contents: &str) {
         let target = self.0.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
@@ -34,7 +34,7 @@ impl TempRepo {
         fs::write(target, contents).expect("write file");
     }
 
-    fn git(&self, args: &[&str]) {
+    pub(super) fn git(&self, args: &[&str]) {
         let out = Command::new("git")
             .args(args)
             .current_dir(&self.0)
@@ -48,7 +48,7 @@ impl TempRepo {
         );
     }
 
-    fn init_git(&self) {
+    pub(super) fn init_git(&self) {
         self.git(&["init", "-q"]);
         self.git(&["config", "user.email", "test@example.invalid"]);
         self.git(&["config", "user.name", "test"]);
@@ -63,7 +63,7 @@ impl Drop for TempRepo {
     }
 }
 
-fn run_search(
+pub(super) fn run_search(
     cache: &CodeSearchCache,
     freshness: &disk::freshness::DiskFreshnessStore,
     cwd: &Path,
@@ -104,7 +104,10 @@ fn scoped_and_sandboxed_working_diffs_use_git_history() {
     );
     assert!(!scoped.is_error, "{scoped:?}");
     assert!(
-        !scoped.text.to_ascii_lowercase().contains("git diff is unavailable"),
+        !scoped
+            .text
+            .to_ascii_lowercase()
+            .contains("git diff is unavailable"),
         "scoped diff must have git_history wired: {}",
         scoped.text
     );
@@ -132,8 +135,16 @@ fn scoped_and_sandboxed_working_diffs_use_git_history() {
         "sandboxed diff must have git_history wired: {}",
         sandboxed.text
     );
-    assert!(sandboxed.text.contains("sub/alpha.rs"), "{}", sandboxed.text);
-    assert!(!sandboxed.text.contains("secret/beta.rs"), "{}", sandboxed.text);
+    assert!(
+        sandboxed.text.contains("sub/alpha.rs"),
+        "{}",
+        sandboxed.text
+    );
+    assert!(
+        !sandboxed.text.contains("secret/beta.rs"),
+        "{}",
+        sandboxed.text
+    );
 }
 
 #[test]
@@ -274,12 +285,14 @@ fn invalidate_empty_paths_resets_and_waits_for_concurrent_read_lock() {
         &freshness,
         repo.path(),
         json!({"query": "initial_sym"}),
-        None,
+        Some(SandboxReadPolicyWire::default()),
     );
     assert!(warm.text.contains("a.rs"), "{warm:?}");
 
     // Hold a read lock on the shared index while calling invalidate() on another thread.
-    let shared = disk::existing_shared_code_search(repo.path()).expect("shared index");
+    let shared = disk::existing_shared_code_searches(repo.path())
+        .pop()
+        .expect("shared index");
     let read_guard = shared.read().unwrap();
     let root_str = repo.path().to_str().unwrap().to_owned();
     let (done_tx, done_rx) = mpsc::channel();
@@ -315,7 +328,7 @@ fn invalidate_empty_paths_resets_and_waits_for_concurrent_read_lock() {
         &freshness,
         repo.path(),
         json!({"query": "initial_sym"}),
-        None,
+        Some(SandboxReadPolicyWire::default()),
     );
     assert!(rewarm.text.contains("a.rs"), "{rewarm:?}");
 
@@ -333,7 +346,7 @@ fn invalidate_empty_paths_resets_and_waits_for_concurrent_read_lock() {
         &freshness,
         repo.path(),
         json!({"query": "invalidated_replacement_sym"}),
-        None,
+        Some(SandboxReadPolicyWire::default()),
     );
     assert!(!after.is_error);
     assert!(after.text.contains("a.rs"), "{after:?}");

@@ -163,6 +163,84 @@ fn trace_and_tier_one_search_name_their_tests_verify_commands_failed_then_fastes
 }
 
 #[test]
+fn a_denied_report_or_manifest_ranks_and_names_nothing_as_if_it_were_absent() {
+    let all = billing("");
+    let policy = ReadPolicy {
+        read_denies: vec!["/w/junit.xml".into()],
+        ..Default::default()
+    };
+    let ask = |files: &[(String, String)], policy: Option<&ReadPolicy>| {
+        let files = borrowed(files);
+        let search = indexed(&files);
+        let cache = CodeSearchCache::default();
+        let reports = Mutex::new(TestReportCache::new());
+        let services = CodeSearchServices {
+            test_reports: Some(&reports),
+            ..CodeSearchServices::indexes(&search, &cache)
+        };
+        let fs = MemFs::new(&files);
+        // Warm the report cache as a session that may read the report would.
+        let args = asked("tally_invoice", None, Some("trace"));
+        answer(services, &fs, &args, None);
+        run_code_search_with(services, &args, &fs, "s", policy, Some("/w")).expect("answered")
+    };
+    let absent: Vec<_> = all
+        .iter()
+        .filter(|(at, _)| at != "/w/junit.xml")
+        .cloned()
+        .collect();
+    let denied = ask(&all, Some(&policy));
+    assert_eq!(denied, ask(&absent, Some(&policy)));
+    assert_eq!(verify_block(&denied.text).len(), 4, "{}", denied.text);
+
+    // Read, it orders the commands and is named among what they were made from.
+    let read = ask(&all, None);
+    assert!(read.text.contains("[failed 500ms]"), "{}", read.text);
+    let metadata: Vec<_> = read
+        .blocks
+        .iter()
+        .flat_map(|block| &block.provenance.metadata)
+        .collect();
+    assert!(
+        metadata.iter().any(|path| *path == "junit.xml"),
+        "{metadata:?}"
+    );
+}
+
+#[test]
+fn a_walk_that_stopped_at_a_limit_leaves_the_caller_check_partial() {
+    let files = [
+        ("/w/a.rs", "pub fn capped_target() {}\n"),
+        ("/w/z.rs", "pub fn calls() { capped_target() }\n"),
+    ];
+    let check = |max_files: usize| {
+        let search = RwLock::new(
+            WorkspaceCodeSearch::new("/w")
+                .unwrap()
+                .with_index_limits(max_files, 1 << 20),
+        );
+        search
+            .write()
+            .unwrap()
+            .index_workspace(&MemFs::new(&files), None)
+            .unwrap();
+        let cache = CodeSearchCache::default();
+        let text = answer(
+            CodeSearchServices::indexes(&search, &cache),
+            &MemFs::new(&files),
+            &asked("capped_target", None, Some("trace")),
+            None,
+        );
+        line_of(&text, "caller_check:").to_owned()
+    };
+    assert!(check(10).starts_with("caller_check: complete"));
+    assert!(
+        check(1).starts_with("caller_check: partial"),
+        "{}",
+        check(1)
+    );
+}
+#[test]
 fn a_prefix_narrowed_answer_names_its_tests_but_probes_no_report() {
     let files = billing("app/");
     let files = borrowed(&files);
@@ -407,8 +485,9 @@ fn a_frame_whose_file_does_not_read_back_as_indexed_is_counted_never_shown() {
     let fs = MemFs::new(&now);
     let scope = Scope::new(None, &[], None, &fs);
     let trace = "TypeError: x\n    at load (src/loader.rs:3:5)\n    at main (src/main.rs:2:5)\n    at loadUser (web/user.ts:3:1)\n";
-    let text =
-        stacktrace::format_stacktrace(&search, trace, 10, "", &scope).expect("one frame resolves");
+    let text = stacktrace::format_stacktrace(&search, trace, 10, "", &scope)
+        .expect("one frame resolves")
+        .text();
     assert!(
         text.starts_with("stacktrace: 1 resolved frame(s), dropped: 2 unreadable\n"),
         "{text}"

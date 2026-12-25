@@ -1440,7 +1440,7 @@ fn a_cached_index_serves_only_the_session_and_policy_whose_backend_walked_it() {
     );
     // Under another policy the same session gets an index of its own too.
     let policy = ReadPolicy {
-        read_denies: vec!["/v/secret".into()],
+        read_denies: vec!["/elsewhere/secret".into()],
         ..Default::default()
     };
     let tight = session_answer(&cache, &ignoring, "a", Some(&policy), 10);

@@ -9,6 +9,7 @@ pub mod git_history;
 pub mod git_index;
 pub mod git_snapshot;
 pub mod parse_cache;
+pub(crate) mod read_policy;
 mod safe_fs;
 mod shard_lineage;
 pub mod shard_store;
@@ -16,6 +17,8 @@ pub mod shard_store;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::protocol::SandboxReadPolicyWire;
+use crate::workspace::ReadPolicy;
 use crate::workspace::code_search::{PrewarmCoordinator, WorkspaceCodeSearch};
 use crate::workspace::git_history::GitHistoryProvider;
 use crate::workspace::parse_cache::{LayeredParseBlobStore, ParseBlobStore};
@@ -24,27 +27,33 @@ use crate::workspace::shard_store::IndexShardStore;
 pub use disk_fs::DiskFs;
 pub(crate) use disk_fs::{OPEN_FILE, OPEN_FOLDER, open_at};
 
-/// Look up an already-created shared code index for canonical `real` without creating one.
-pub fn existing_shared_code_search(real: &Path) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
-    code_search_prewarm::shared_pool().lookup(real)
+/// Every shared code index of canonical `real` already made, one for each policy it was walked under.
+pub fn existing_shared_code_searches(real: &Path) -> Vec<Arc<RwLock<WorkspaceCodeSearch>>> {
+    code_search_prewarm::shared_pool().all_of(real)
 }
 
-/// Every host uses the pooled index of its startup root; the first ask starts its pre-warm when
-/// `code_search_enabled()` is true.
+/// The pooled index of `root` for sessions reading under exactly `policy`, an effective policy; the first ask starts
+/// its pre-warm under that policy when `code_search_enabled()` is true. A caller with no policy has none to share.
 pub fn shared_code_search(
     root: &Path,
+    policy: &ReadPolicy,
     code_search_enabled: fn() -> bool,
 ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
     let real = std::fs::canonicalize(root).ok()?;
-    if let Some(search) = existing_shared_code_search(&real) {
+    let key = code_search_prewarm::PoolKey::new(&real, policy);
+    if let Some(search) = code_search_prewarm::shared_pool().lookup(key.clone()) {
         return Some(search);
     }
     let root = real.to_str()?;
     let (search, inserted) =
-        code_search_prewarm::shared_pool().startup(&real, root, new_code_search(root).ok()?);
+        code_search_prewarm::shared_pool().startup(key, root, new_code_search(root).ok()?);
     if inserted {
         code_search_prewarm::ensure_idle_reaper(new_code_search);
-        code_search_prewarm::enqueue_prewarm_when_enabled(root, code_search_enabled);
+        let asked = SandboxReadPolicyWire {
+            read_denies: policy.read_denies.clone(),
+            read_exceptions: policy.read_exceptions.clone(),
+        };
+        code_search_prewarm::enqueue_prewarm_when_enabled(root, asked, code_search_enabled);
     }
     Some(search)
 }
@@ -95,12 +104,10 @@ pub fn shared_prewarm_coordinator() -> Arc<dyn PrewarmCoordinator> {
     code_search_prewarm::shared_prewarm_coordinator()
 }
 
-/// Non-blocking `CreateSession(cwd)` observer that pre-warms `code_search` caches in the
-/// background when `code_search_enabled()` is true.
-pub fn session_cwd_prewarm_hook(
-    code_search_enabled: fn() -> bool,
-) -> Arc<dyn Fn(&str) + Send + Sync> {
-    code_search_prewarm::session_cwd_prewarm_hook_with(code_search_enabled)
+/// Pre-warm the index of `cwd` in the background, reading only what `policy` lets a session read. Non-blocking, with
+/// no file system access on the calling thread.
+pub fn prewarm(cwd: &str, policy: SandboxReadPolicyWire) {
+    code_search_prewarm::enqueue_prewarm_when_enabled(cwd, policy, || true);
 }
 
 /// Number of background pre-warm jobs currently active in this process.
@@ -164,10 +171,12 @@ mod tests {
     fn one_index_serves_each_real_root_however_it_is_named() {
         let _pool_lock = shared_pool_test_lock();
         let (one, two) = (Folder::new(), Folder::new());
-        let first = shared_code_search(&one.0, always_enabled).expect("an index of the first root");
-        let again = shared_code_search(&one.0.join("."), always_enabled).expect("the same index");
-        let other =
-            shared_code_search(&two.0, always_enabled).expect("an index of the second root");
+        let first = shared_code_search(&one.0, &ReadPolicy::default(), always_enabled)
+            .expect("an index of the first root");
+        let again = shared_code_search(&one.0.join("."), &ReadPolicy::default(), always_enabled)
+            .expect("the same index");
+        let other = shared_code_search(&two.0, &ReadPolicy::default(), always_enabled)
+            .expect("an index of the second root");
         assert!(Arc::ptr_eq(&first, &again));
         assert!(!Arc::ptr_eq(&first, &other));
     }
@@ -184,7 +193,12 @@ mod tests {
             .expect("a real place")
             .to_string_lossy()
             .into_owned();
-        let search = shared_code_search(&folder.0.join("link"), always_enabled).expect("an index");
+        let search = shared_code_search(
+            &folder.0.join("link"),
+            &ReadPolicy::default(),
+            always_enabled,
+        )
+        .expect("an index");
         let mut search = search.write().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(search.workspace_root(), canonical);
         search
@@ -201,7 +215,12 @@ mod tests {
             "the deny rule on the real path matches"
         );
         assert!(
-            shared_code_search(&folder.0.join("missing"), always_enabled).is_none(),
+            shared_code_search(
+                &folder.0.join("missing"),
+                &ReadPolicy::default(),
+                always_enabled
+            )
+            .is_none(),
             "an unresolved root gets no index"
         );
     }

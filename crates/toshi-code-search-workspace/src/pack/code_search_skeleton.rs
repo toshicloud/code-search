@@ -8,6 +8,7 @@ use super::{
     format,
 };
 use crate::code_search::{SymbolDef, SymbolKind};
+use crate::pack::provenance::{Answer, PathRole};
 
 #[path = "code_search_enoent.rs"]
 pub(super) mod enoent;
@@ -51,33 +52,22 @@ pub(super) fn refresh_candidate_paths(
         .collect()
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn format_skeleton(
+pub(crate) fn skeleton(
     search: &WorkspaceCodeSearch,
     args: &CodeSearchArgs,
     under: &str,
     scope: &Scope<'_>,
-) -> String {
-    format_skeleton_outcome(search, args, under, scope).0
-}
-
-pub(crate) fn format_skeleton_outcome(
-    search: &WorkspaceCodeSearch,
-    args: &CodeSearchArgs,
-    under: &str,
-    scope: &Scope<'_>,
-) -> (String, bool) {
+) -> Answer {
     let query = args.query.trim();
     let changed;
     let mut candidates: Vec<&str> = if let Ok(Some(kind)) = args.diff_kind() {
         let text = match diff::resolve_diff(search, kind, scope) {
             Ok(text) => text,
-            Err(msg) => return (format::sanitize_owned(msg), false),
+            Err(msg) => return Answer::plain(msg),
         };
         changed = diff::diff_changed_paths(search, &text, scope);
         if changed.is_empty() {
-            return (format!("No in-scope {} changed files found.", kind.label()), false);
+            return Answer::plain(format!("No in-scope {} changed files found.", kind.label()));
         }
         // A query narrows the diff without reordering it.
         let tokens = query_paths(query, under);
@@ -110,34 +100,31 @@ pub(crate) fn format_skeleton_outcome(
     let omitted = candidates.len().saturating_sub(limit);
     candidates.truncate(limit);
     if candidates.is_empty() {
-        return (
-            format::sanitize_owned(enoent::skeleton_no_match(search, args, under, scope)),
-            false,
-        );
+        let (text, provenance) =
+            scope.capture(|| enoent::skeleton_no_match(search, args, under, scope));
+        return Answer::of(text, provenance);
     }
 
-    let mut out = String::new();
+    let mut out = Answer::default();
     let note = if omitted > 0 {
         format!("... ({omitted} more files omitted by limit)\n")
     } else {
         String::new()
     };
     let budget = SKELETON_MAX_BYTES - note.len();
-    let mut truncated = false;
     for path in candidates {
-        render_file(&mut out, search, under, path, budget);
+        let room = budget.saturating_sub(out.len());
+        let (file, provenance) = scope.capture(|| render_file(search, under, path, scope, room));
+        out.push(file, provenance);
         if out.len() > budget {
             let trailer = format!("... (truncated at {SKELETON_MAX_BYTES} bytes)\n");
-            let room = budget - trailer.len();
-            let end = out.as_bytes()[..room].iter().rposition(|&b| b == b'\n');
-            out.truncate(end.map_or(0, |i| i + 1));
+            out.cut_to_lines(budget - trailer.len());
             out.push_str(&trailer);
-            truncated = true;
             break;
         }
     }
     out.push_str(&note);
-    (format::sanitize_owned(out), truncated)
+    out
 }
 
 struct QueryPath {
@@ -241,20 +228,22 @@ fn symbol_signature(path: &str, sym: &SymbolDef, lines: &[&str]) -> Option<Strin
     )
 }
 
+/// The outline of `path`, given up once past `budget` bytes for the caller to cut.
 fn render_file(
-    out: &mut String,
     search: &WorkspaceCodeSearch,
     under: &str,
     path: &str,
+    scope: &Scope<'_>,
     budget: usize,
-) {
+) -> String {
+    let mut out = String::new();
     let content = search.file_content(path);
     let lines: Vec<_> = content.as_deref().unwrap_or_default().lines().collect();
-    let shown = format::shown_path(under, path);
+    let shown = scope.shown(PathRole::Primary, under, path);
     let mut symbols = search.symbols_in(path).into_owned();
     if symbols.is_empty() {
         let _ = writeln!(out, "{shown} ({} lines, no indexed symbols)", lines.len());
-        return;
+        return out;
     }
     let _ = writeln!(out, "{shown} ({} lines)", lines.len());
     symbols.sort_unstable_by(|a, b| {
@@ -275,6 +264,7 @@ fn render_file(
         }
         let _ = writeln!(out, "{}", format::clip(&line, LINE_BYTES));
     }
+    out
 }
 
 fn kind_label(kind: SymbolKind) -> &'static str {

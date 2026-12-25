@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use super::super::{LINE_BYTES, clip, shown_path};
+use super::super::{LINE_BYTES, clip};
 use super::Scope;
 use super::rank::graph_of;
 use super::snippets::enclosing_symbol;
@@ -17,6 +17,8 @@ use crate::code_search::{
     GraphEdge, MultiLevelCallerCheck, SymbolDef, SymbolGraph, SymbolKind, WorkspaceCodeSearch,
     run_multilevel,
 };
+use crate::pack::provenance::PathRole;
+use crate::pack::sandbox_fs::policy_may_withhold_below;
 
 /// The most admitted files [`verified_caller_check`] reads back before it may prove a census complete.
 pub(crate) const MAX_CONFIRM_FILES: usize = 2_048;
@@ -96,6 +98,29 @@ pub(crate) fn verified_caller_check(
 /// [`verified_caller_check`] with the cap on admitted files given, so a test reaches the capped path without
 /// indexing [`MAX_CONFIRM_FILES`] files.
 pub(crate) fn verified_caller_check_with_cap(
+    search: &WorkspaceCodeSearch,
+    scope: &Scope<'_>,
+    rel_path: &str,
+    symbol: &SymbolDef,
+    reported: &SymbolGraph,
+    max_confirm_files: usize,
+) -> CallerCheckReport {
+    let mut report =
+        caller_check_of_admitted(search, scope, rel_path, symbol, reported, max_confirm_files);
+    // The policy keeps files out before they are indexed, so the census can't see one that calls the symbol. What the
+    // read lists could hide decides, never what they do hide: the answer is the same with the file denied or absent.
+    let root = search.workspace_root().trim_end_matches('/');
+    let folder = scope
+        .prefix
+        .map_or_else(|| root.to_owned(), |prefix| format!("{root}/{prefix}"));
+    if search.is_walk_capped() || policy_may_withhold_below(scope.policy, &folder) {
+        report.scope_capped = true;
+        report.complete = false;
+    }
+    report
+}
+
+fn caller_check_of_admitted(
     search: &WorkspaceCodeSearch,
     scope: &Scope<'_>,
     rel_path: &str,
@@ -307,7 +332,8 @@ pub(crate) fn caller_check_line_with_cap(
         reported,
         max_confirm_files,
     );
-    format!("{}\n", report.format_line(|p| shown_path(under, p)))
+    let shown = |p: &str| scope.shown(PathRole::Evidence, under, p);
+    format!("{}\n", report.format_line(shown))
 }
 
 /// Confirmed, scope-allowed open-frontier sites ordered by [`REASON_ORDER`], then `(path, line)`.
@@ -401,7 +427,7 @@ pub(super) fn build_structured_frontier(
         let shown: Vec<String> = matching
             .iter()
             .take(MAX_GROUP_SITES)
-            .map(|site| format_site_label(search, site, under))
+            .map(|site| format_site_label(search, site, under, scope))
             .collect();
         total_listed += matching.len();
         let (seen_count, omitted_count) = if capped {
@@ -431,10 +457,16 @@ pub(super) fn build_structured_frontier(
     }
 }
 
-fn format_site_label(search: &WorkspaceCodeSearch, site: &FrontierSite, under: &str) -> String {
+fn format_site_label(
+    search: &WorkspaceCodeSearch,
+    site: &FrontierSite,
+    under: &str,
+    scope: &Scope<'_>,
+) -> String {
+    let shown = scope.shown(PathRole::Evidence, under, &site.path);
     let at = match site.line {
-        0 => shown_path(under, &site.path),
-        line => format!("{}:{line}", shown_path(under, &site.path)),
+        0 => shown,
+        line => format!("{shown}:{line}"),
     };
     if site.reason == FrontierReason::FunctionValue
         && let Some(sym) = enclosing_symbol(search, &site.path, site.line)
