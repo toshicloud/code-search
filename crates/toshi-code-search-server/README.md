@@ -1,7 +1,7 @@
 # toshi-code-search-server
 
-Run `toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]`
-to keep a workspace index warm. The default idle timeout is `300` seconds (`0` disables idle
+Run `toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]
+[--parent-pid PID]` to keep a workspace index warm. The default idle timeout is `300` seconds (`0` disables idle
 exit). The library exposes the same entry point as `toshi_code_search_server::run()`,
 programmatic configuration via `server::serve_with_config(ServeConfig)`, and disk-backed
 indexing in `disk`.
@@ -22,6 +22,11 @@ Memory caps take precedence in order **CLI flag > environment variable > built-i
     built-in default (including when forwarded via `Some(0)` in `toshi-code-search-client`'s
     `SpawnLimits`); omitting a flag leaves environment-variable and default resolution to the
     server.
+
+The service stops when stdin closes, on `shutdown`, or when its parent process dies: Linux
+signals it, and on macOS it watches the parent named by `--parent-pid` (it exits at once if that
+is not its parent; other systems accept the flag and ignore it). It waits about a second for
+background work, and `run()` exits the process with status `1` if stopping takes over 2 seconds.
 
 Send one JSON request per line on stdin and match stdout replies by `id`.
 Frames are limited to 16 MiB, excluding the newline. For example:

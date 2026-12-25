@@ -4,6 +4,7 @@ pub use toshi_code_search_workspace as workspace;
 
 pub mod disk;
 pub mod outline;
+mod process_exit;
 pub mod protocol;
 pub mod server;
 
@@ -12,6 +13,8 @@ pub use server::ServeConfig;
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve(ServeConfig),
+    /// Serve the process with this pid, which started this one.
+    ServeParent(ServeConfig, u32),
     Version,
 }
 
@@ -34,6 +37,7 @@ where
     let mut idle_secs = server::DEFAULT_IDLE_SECS;
     let mut pool_capacity: Option<usize> = None;
     let mut prewarm_max_bytes: Option<usize> = None;
+    let mut parent_pid: Option<u32> = None;
     while let Some(arg) = args.next() {
         let flag = arg.to_str()?;
         let (name, inline) = flag
@@ -59,10 +63,17 @@ where
                     parsed,
                 ));
             }
+            "--parent-pid" => {
+                let pid: u32 = value.parse().ok()?;
+                if pid == 0 || libc::pid_t::try_from(pid).is_err() {
+                    return None;
+                }
+                parent_pid = Some(pid);
+            }
             _ => return None,
         }
     }
-    Some(Command::Serve(ServeConfig {
+    let config = ServeConfig {
         idle_secs,
         pool_capacity: pool_capacity.unwrap_or_else(|| {
             disk::code_search_prewarm::parse_pool_capacity_env(pool_capacity_env)
@@ -70,7 +81,11 @@ where
         prewarm_max_bytes: prewarm_max_bytes.unwrap_or_else(|| {
             disk::code_search_prewarm::parse_prewarm_max_bytes_env(prewarm_max_bytes_env)
         }),
-    }))
+    };
+    Some(match parent_pid {
+        Some(pid) => Command::ServeParent(config, pid),
+        None => Command::Serve(config),
+    })
 }
 
 fn parse_args<I>(args: I) -> Option<Command>
@@ -111,16 +126,21 @@ fn install_parent_death_signal() -> bool {
     }
 }
 
+/// Run the command line of this process and answer its exit status.
+///
+/// This is a process's whole `main`: once `serve` is told to stop, the process is exited within a fixed time even where
+/// a thread is stuck. Use [`server::serve_with_config`] to serve inside a process that goes on.
 pub fn run() -> i32 {
-    let config = match parse_args(std::env::args_os().skip(1)) {
+    let (config, parent_pid) = match parse_args(std::env::args_os().skip(1)) {
         Some(Command::Version) => {
             println!("toshi-code-search {}", env!("CARGO_PKG_VERSION"));
             return 0;
         }
-        Some(Command::Serve(config)) => config,
+        Some(Command::Serve(config)) => (config, None),
+        Some(Command::ServeParent(config, pid)) => (config, Some(pid)),
         None => {
             eprintln!(
-                "usage: toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]"
+                "usage: toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES] [--parent-pid PID]"
             );
             return 2;
         }
@@ -129,7 +149,22 @@ pub fn run() -> i32 {
     if install_parent_death_signal() {
         return 0;
     }
-    server::serve_with_config(config)
+    #[cfg(target_os = "macos")]
+    let parent_gone = match parent_pid.map(process_exit::ParentWatch::new) {
+        Some(Some(watch)) => Some(Box::new(move || watch.wait()) as process_exit::ParentGone),
+        Some(None) => {
+            eprintln!("toshi-code-search: --parent-pid does not name this process's parent");
+            return 0;
+        }
+        None => None,
+    };
+    // Linux has the death signal above, and a pid from another namespace would not match here.
+    #[cfg(not(target_os = "macos"))]
+    let parent_gone = {
+        let _ = parent_pid;
+        None
+    };
+    server::serve_process(config, parent_gone)
 }
 
 #[cfg(test)]
@@ -348,6 +383,20 @@ mod tests {
     }
 
     #[test]
+    fn parent_pid_is_kept_beside_the_serve_config() {
+        for form in [
+            &["serve", "--parent-pid", "4321"][..],
+            &["serve", "--parent-pid=1", "--parent-pid=4321"][..],
+        ] {
+            assert_eq!(
+                parse_args_with_env(args(form), None, None),
+                Some(Command::ServeParent(ServeConfig::default(), 4321)),
+                "{form:?}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         for bad in [
             &[][..],
@@ -368,6 +417,12 @@ mod tests {
             &["serve", "--prewarm-max-bytes", "-5"][..],
             &["serve", "--prewarm-max-bytes", "99999999999999999999999999999"][..],
             &["serve", "--prewarm-max-bytes="][..],
+            &["serve", "--parent-pid"][..],
+            &["serve", "--parent-pid="][..],
+            &["serve", "--parent-pid", "nope"][..],
+            &["serve", "--parent-pid", "-1"][..],
+            &["serve", "--parent-pid", "0"][..],
+            &["serve", "--parent-pid", "4294967295"][..],
         ] {
             assert_eq!(
                 parse_args_with_env(args(bad), None, None),

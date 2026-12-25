@@ -1,15 +1,16 @@
-//! Process-wide idle reclamation of shared indexes, parse caches and mapped shards.
+//! Process-wide idle reclamation of shared indexes, parse caches and shard buffers.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::workspace::code_search::{CodeSearchCache, WorkspaceCodeSearch};
 use crate::workspace::parse_cache::ParseBlobStore;
 use crate::workspace::shard_store::IndexShardStore;
 
-use super::{SessionPrewarmer, is_serve_process, session_prewarmer};
+use super::{
+    BackgroundThread, SHUTDOWN_JOIN_TIMEOUT, SessionPrewarmer, is_serve_process, session_prewarmer,
+};
 
 /// The live shared indexes, by root, held weakly: the idle reaper resets them, never keeps them alive.
 pub(super) type SharedIndexes = Mutex<Vec<(String, Weak<RwLock<WorkspaceCodeSearch>>)>>;
@@ -48,7 +49,10 @@ pub(crate) fn register_shared_index(root: String, search: Weak<RwLock<WorkspaceC
     shared.push((root, search));
 }
 
-/// Idle duration after which live mapped shards receive `MADV_DONTNEED` before full `ttl` eviction.
+/// Idle duration after which the shard store forgets buffers no reader holds, before full `ttl` eviction.
+///
+/// Shards are owned heap buffers, so a live one stays resident: its memory goes when its last reader drops it, and back
+/// to the OS with [`release_allocator_memory`].
 pub(crate) fn idle_advise_threshold(ttl: Duration) -> Duration {
     (ttl / 4).min(Duration::from_secs(60))
 }
@@ -79,7 +83,7 @@ impl ReapWindow {
 }
 
 /// One pass of the idle reaper: always drop every per-entry index of every [`CodeSearchCache`] idle for `ttl`
-/// (each entry checks its own last use and skips active flights), advise idle mapped shards once idle past
+/// (each entry checks its own last use and skips active flights), advise the shard store once idle past
 /// [`idle_advise_threshold`], and, only when no pre-warm is under way and the process asked for code search no more
 /// recently than `ttl` ago, reset each shared index that holds text to an empty one from `factory`.
 pub(crate) fn reap_idle_once(
@@ -100,7 +104,7 @@ pub(crate) fn reap_idle_once(
     (cache_evicted, shared_evicted)
 }
 
-/// Core of [`reap_idle_once`], parameterized for deterministic tests: advises idle shards past
+/// Core of [`reap_idle_once`], parameterized for deterministic tests: advises the shard store past
 /// [`idle_advise_threshold`] and reclaims idle session-prewarm memory once `in_flight == 0 && idle >= ttl`.
 pub(super) fn reap_once_with(
     shared: &SharedIndexes,
@@ -221,7 +225,7 @@ static REAPER: OnceLock<ReaperHandle> = OnceLock::new();
 pub(super) struct ReaperHandle {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<BackgroundThread>>,
 }
 
 impl ReaperHandle {
@@ -230,23 +234,21 @@ impl ReaperHandle {
         let stopped = Arc::clone(&stop);
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&wake);
-        let handle = std::thread::Builder::new()
-            .name("code-search-idle-reaper".into())
-            .spawn(move || {
-                let (lock, cv) = &*signal;
-                while !stopped.load(Ordering::Acquire) {
-                    let ready = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let (ready, _) = cv
-                        .wait_timeout_while(ready, interval, |ready| !*ready)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if *ready {
-                        break;
-                    }
-                    drop(ready);
-                    reap();
+        let handle = BackgroundThread::spawn("code-search-idle-reaper", move || {
+            let (lock, cv) = &*signal;
+            while !stopped.load(Ordering::Acquire) {
+                let ready = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let (ready, _) = cv
+                    .wait_timeout_while(ready, interval, |ready| !*ready)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *ready {
+                    break;
                 }
-            })
-            .ok();
+                drop(ready);
+                reap();
+            }
+        })
+        .ok();
         Self {
             stop,
             wake,
@@ -255,18 +257,22 @@ impl ReaperHandle {
     }
 
     pub(super) fn shutdown(&self) {
+        self.shutdown_timeout(SHUTDOWN_JOIN_TIMEOUT);
+    }
+
+    /// Stop the reaper and wait up to `timeout` for a pass under way; `false` where it was left behind.
+    pub(super) fn shutdown_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         self.stop.store(true, Ordering::Release);
         let (lock, cv) = &*self.wake;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cv.notify_all();
-        if let Some(handle) = self
+        let handle = self
             .handle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = handle.join();
-        }
+            .take();
+        handle.is_none_or(|handle| handle.join_by(deadline))
     }
 }
 
@@ -276,9 +282,9 @@ impl Drop for ReaperHandle {
     }
 }
 
-pub(super) fn shutdown_if_started() {
+pub(super) fn shutdown_if_started(timeout: Duration) {
     if let Some(reaper) = REAPER.get() {
-        reaper.shutdown();
+        reaper.shutdown_timeout(timeout);
     }
 }
 

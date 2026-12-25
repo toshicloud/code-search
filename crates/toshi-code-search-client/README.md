@@ -37,6 +37,8 @@ client.shutdown();
   `--prewarm-max-bytes <BYTES>` forwarding via `CodeSearchClient::with_config_and_limits` and
   `SpawnLimits` (`None` omits the flag so the server resolves env/defaults; `Some(0)` forwards
   `0` to select the server's built-in default over environment variables).
+- On macOS the child is also given `--parent-pid <PID>`, so it exits when this process dies. That needs a
+  server that knows the flag; older ones refuse to start.
 - `ping` handshake validating `protocol == 1` (or absent for older servers) with bounded 4 KiB stderr tail diagnostics.
 - Rolling restart cap (initial launch plus at most 3 restarts per 10 seconds) and single transparent retry on disconnect.
 - Replies that don't prove which files their text names (`SearchReply::verify_provenance`),

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::disk;
 use crate::disk::read_policy::effective_policy;
+use crate::process_exit::{ExitDeadline, HARD_EXIT_AFTER, ParentGone};
 use crate::workspace::FsError;
 use crate::workspace::FsErrorKind;
 use crate::workspace::{ReadPolicy, ToolCall};
@@ -51,8 +52,19 @@ enum Incoming {
     IoError,
 }
 
-fn input() -> mpsc::Receiver<Incoming> {
+/// Requests from stdin, and the end of them, which `parent_gone` brings about too. Either end arms `exit` at once: the
+/// thread that serves the requests may be stuck writing a reply no one reads.
+fn input(exit: &ExitDeadline, parent_gone: Option<ParentGone>) -> mpsc::Receiver<Incoming> {
     let (tx, rx) = mpsc::sync_channel(16);
+    if let Some(parent_gone) = parent_gone {
+        let (tx, exit) = (tx.clone(), exit.clone());
+        thread::spawn(move || {
+            parent_gone();
+            exit.arm();
+            let _ = tx.send(Incoming::Eof);
+        });
+    }
+    let exit = exit.clone();
     thread::spawn(move || {
         let mut reader = io::stdin().lock();
         loop {
@@ -63,6 +75,9 @@ fn input() -> mpsc::Receiver<Incoming> {
                 Err(_) => Incoming::IoError,
             };
             let done = matches!(incoming, Incoming::Eof | Incoming::IoError);
+            if done {
+                exit.arm();
+            }
             if tx.send(incoming).is_err() || done {
                 break;
             }
@@ -349,7 +364,18 @@ pub fn serve(idle_secs: u64) -> i32 {
     serve_with_config(ServeConfig::from_env(idle_secs))
 }
 
+/// Serve stdin until it ends, inside a process that goes on afterwards: a thread that is stuck is left behind.
 pub fn serve_with_config(config: ServeConfig) -> i32 {
+    serve_until(config, &ExitDeadline::disabled(), None)
+}
+
+/// [`serve_with_config`] as all this process does: it also stops once `parent_gone` returns, and exits the process itself
+/// where stopping takes longer than [`HARD_EXIT_AFTER`].
+pub(crate) fn serve_process(config: ServeConfig, parent_gone: Option<ParentGone>) -> i32 {
+    serve_until(config, &ExitDeadline::after(HARD_EXIT_AFTER), parent_gone)
+}
+
+fn serve_until(config: ServeConfig, exit: &ExitDeadline, parent_gone: Option<ParentGone>) -> i32 {
     disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
     let idle_secs = config.idle_secs;
     let server = Arc::new(Server {
@@ -365,7 +391,7 @@ pub fn serve_with_config(config: ServeConfig) -> i32 {
         let server = server.clone();
         thread::spawn(move || server.process_queue());
     }
-    let rx = input();
+    let rx = input(exit, parent_gone);
     let mut work_was_active = false;
     loop {
         let incoming = match rx.recv_timeout(TICK) {
@@ -403,6 +429,7 @@ pub fn serve_with_config(config: ServeConfig) -> i32 {
             Incoming::Frame(frame) => match serde_json::from_slice::<Request>(&frame) {
                 Err(error) => Response::error(0, "invalid_argument", error.to_string()),
                 Ok(req) if req.method == "shutdown" && req.params.is_object() => {
+                    exit.arm();
                     server.stop();
                     let _ = server.send(Response::success(req.id, json!({"ok": true})));
                     disk::shutdown_if_started();
@@ -418,6 +445,7 @@ pub fn serve_with_config(config: ServeConfig) -> i32 {
             break;
         }
     }
+    exit.arm();
     server.stop();
     let _ = server
         .ready
