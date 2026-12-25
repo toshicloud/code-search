@@ -240,6 +240,47 @@ fn a_hub_on_the_way_is_named_and_not_followed() {
 }
 
 #[test]
+fn a_hub_further_off_names_the_way_to_it_and_no_count_of_others() {
+    let mut all = chain();
+    all.truncate(2);
+    for hub in ["hub_a", "hub_b"] {
+        all.push((
+            format!("/w/app/{hub}.py"),
+            format!("from app.mid import mid_step\n\n\ndef {hub}():\n    return mid_step()\n"),
+        ));
+        all.extend((0..21).map(|i| {
+            let text = format!(
+                "from app.{hub} import {hub}\n\n\ndef {hub}_user_{i}():\n    return {hub}()\n"
+            );
+            (format!("/w/app/{hub}_user_{i:02}.py"), text)
+        }));
+    }
+    let diff = "--- a/app/core.py\n+++ b/app/core.py\n@@ -1,2 +1,2 @@\n def leaf_step():\n-    return 0\n+    return 1\n";
+    let done = ask_diff(&all, diff, None);
+    assert_eq!(
+        line_of(&done.text, "  not followed past widely called: "),
+        "  not followed past widely called: hub_a (app/hub_a.py)",
+        "{}",
+        done.text
+    );
+    assert!(named(&done).contains(&"app/mid.py"));
+    assert!(!named(&done).contains(&"app/hub_b.py"));
+
+    // The line itself names all of them, whatever the lines beside it do.
+    let fs = MemFs::from_owned(&all);
+    let mut search = WorkspaceCodeSearch::new("/w").expect("a root");
+    search.index_workspace(&fs, None).expect("indexed");
+    let scope = super::trace::Scope::new(None, &[], None, &fs);
+    let [_, _, (line, provenance)] =
+        super::trace::impact::verify_file(&search, "app/core.py", &[], None, "", &scope);
+    assert!(line.contains("hub_a (app/hub_a.py)"), "{line}");
+    for path in ["app/mid.py", "app/hub_a.py", "app/hub_a_user_00.py"] {
+        assert!(provenance.via.contains(path), "{path}: {provenance:?}");
+    }
+    assert_eq!(provenance.via.len(), 23, "with every caller that proves it");
+}
+
+#[test]
 fn a_caller_that_no_longer_reads_back_makes_no_hub() {
     let mut all = chain();
     all.retain(|(at, _)| at != "/w/tests/test_near.py");

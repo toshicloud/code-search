@@ -120,6 +120,7 @@ fn a_caller_that_does_not_read_back_makes_no_hub_and_hides_no_other() {
     let stopped = indexed(&hub).reaching_tests(&seeds, 8, |_| true, all_read_back).stopped_hubs;
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].called_from.len(), 21, "just enough to prove it: {stopped:?}");
+    assert!(stopped[0].via.is_empty(), "it calls what was asked for itself: {stopped:?}");
 }
 
 #[test]

@@ -45,6 +45,8 @@ pub struct StoppedHub {
     pub symbol: String,
     /// The files of the callers and tests that prove it one: just enough to pass the cap, each read back.
     pub called_from: Vec<String>,
+    /// The callers between it and the definition asked for, that definition's own first; empty where it is one itself.
+    pub via: Vec<TestHop>,
 }
 
 /// What [`CodeSearchIndex::reaching_tests`] found.
@@ -119,7 +121,10 @@ impl CodeSearchIndex {
                 if at.hop > 0 {
                     let proof = graph.callers.into_iter().chain(graph.tests).take(HUB_FAN_IN_CAP + 1).map(|edge| edge.path);
                     let called_from = proof.collect::<BTreeSet<_>>().into_iter().collect();
-                    report.stopped_hubs.push(StoppedHub { path: at.path, symbol: at.name, called_from });
+                    let mut via = via_chain(&nodes, at.node);
+                    // The last is the hub itself.
+                    via.pop();
+                    report.stopped_hubs.push(StoppedHub { path: at.path, symbol: at.name, called_from, via });
                     continue;
                 }
                 // What was asked for is followed however widely it is called, through its best callers alone.

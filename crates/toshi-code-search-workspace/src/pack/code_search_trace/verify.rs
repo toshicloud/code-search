@@ -23,6 +23,7 @@ pub(super) const MAX_VERIFY_COMMANDS: usize = 3;
 /// Most tests looked for through the callers of what is verified, direct ones included.
 const MAX_REACHING_TESTS: usize = 8;
 /// Most hubs named that the search stopped at: the callers that prove one take a third of the files an answer may name.
+/// Others go untold, since a count of them would need the files that prove each.
 const MAX_STOPPED_HUBS: usize = 1;
 /// Fewer tests than this reached by calls bring in at most this many files that sit beside what is verified.
 const FEW_TESTS: usize = 3;
@@ -140,8 +141,9 @@ impl VerifyTests {
             .take(MAX_STOPPED_HUBS)
             .map(|hub| {
                 scope.capture(|| {
-                    for caller in &hub.called_from {
-                        scope.note(PathRole::Via, caller);
+                    let way = hub.via.iter().map(|hop| &hop.path);
+                    for path in hub.called_from.iter().chain(way) {
+                        scope.note(PathRole::Via, path);
                     }
                     let shown = scope.shown(PathRole::Via, under, &hub.path);
                     format!("{} ({shown})", hub.symbol)
@@ -154,26 +156,15 @@ impl VerifyTests {
             .map(|rel| scope.capture(|| scope.shown(PathRole::Evidence, under, rel)))
             .collect();
 
-        let line = |label: &str, items: &[(String, Provenance)], hidden, limit| match items {
+        let line = |label: &str, items: &[(String, Provenance)], limit| match items {
             [] => Default::default(),
-            _ => bounded_list(label, items, hidden, limit),
+            _ => bounded_list(label, items, 0, limit),
         };
-        let (mut found, mut provenance) = line("indirect tests: ", &indirect, 0, 2 * LINE_BYTES);
-        let (beside, paths) = line(
-            "nearby tests (by file name alone): ",
-            &nearby,
-            0,
-            LINE_BYTES,
-        );
+        let (mut found, mut provenance) = line("indirect tests: ", &indirect, 2 * LINE_BYTES);
+        let (beside, paths) = line("nearby tests (by file name alone): ", &nearby, LINE_BYTES);
         found.push_str(&beside);
         provenance.absorb(paths);
-        let hidden = report.stopped_hubs.len() - stopped.len();
-        let hubs = line(
-            "  not followed past widely called: ",
-            &stopped,
-            hidden,
-            LINE_BYTES,
-        );
+        let hubs = line("  not followed past widely called: ", &stopped, LINE_BYTES);
         [(found, provenance), hubs]
     }
 

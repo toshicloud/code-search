@@ -322,7 +322,7 @@ impl<'a> GraphView<'a> {
         let mut files = HashMap::new();
         // Each type still to be read, and the files of the types on the way to it, its own included.
         let mut queue: VecDeque<_> = owner.map(|(i, _)| (path.to_owned(), i, Vec::new())).into_iter().collect();
-        while let Some((at, idx, via)) = queue.pop_front() {
+        'walk: while let Some((at, idx, via)) = queue.pop_front() {
             let declared = self.walked(&mut files, &at).and_then(|types| types.supertypes.remove(&idx));
             for reference in declared.into_iter().flatten() {
                 if reference.names.iter().any(|name| UBIQUITOUS_TRAITS.contains(name)) {
@@ -333,18 +333,22 @@ impl<'a> GraphView<'a> {
                 // declare the method at all.
                 seams.unproven |= is_impl && decls.is_empty();
                 for decl in decls {
+                    let start = decl.sym.start();
+                    if visited.contains(&(decl.path, start)) {
+                        continue;
+                    }
+                    // Before its method is looked for, which reads all of its file's symbols.
+                    if visited.len() >= MAX_HIERARCHY {
+                        seams.unproven = true;
+                        break 'walk;
+                    }
+                    visited.insert((decl.path, start));
                     if let Some(method) = self.method_of(&decl, &symbol.name) {
                         seams.add(decl.name, decl.path, method, &via);
                     }
-                    let start = decl.sym.start();
-                    if is_impl || visited.contains(&(decl.path, start)) {
+                    if is_impl {
                         continue;
                     }
-                    if visited.len() >= MAX_HIERARCHY {
-                        seams.unproven = true;
-                        continue;
-                    }
-                    visited.insert((decl.path, start));
                     let idx = self
                         .walked(&mut files, decl.path)
                         .and_then(|types| types.named.get(decl.name)?.iter().find(|(_, at)| *at == start).map(|(idx, _)| *idx));

@@ -156,6 +156,22 @@ fn a_hierarchy_too_deep_to_walk_whole_proves_nothing() {
 }
 
 #[test]
+fn a_supertype_of_too_many_declarations_is_looked_into_only_so_far_and_proves_nothing() {
+    let seams = |bases: usize, body: &str| {
+        let mut text = String::from("class Foo extends Base { go() {} }\n");
+        text.extend((0..bases).map(|i| format!("function f{i}() {{ class Base {{ {body} }} }}\n")));
+        let index = indexed(&[("a.ts", &text)]);
+        let go = def(&index, "a.ts", "Foo::go");
+        let open = index.graph_view().seams(None, "a.ts", &go, &|_| true).is_open();
+        (open, index.trait_dispatch("a.ts", &go, GraphCaps::TRACE, |_| true).len())
+    };
+    // With no `go` of their own, only the ones left unread leave it open.
+    assert_eq!(seams(64, "stop() {}"), (false, 0));
+    assert_eq!(seams(65, "stop() {}"), (true, 0));
+    assert_eq!(seams(200, "go() {}"), (true, 64), "none past the cap is looked into");
+}
+
+#[test]
 fn ubiquitous_traits_and_inherent_methods_dispatch_through_nothing_and_a_foreign_trait_stays_unproven() {
     let display = "use std::fmt::Display;\npub trait Display {\n    fn fmt(&self);\n}\npub struct Foo;\nimpl Display for Foo {\n    fn fmt(&self) {}\n}\n";
     let index = indexed(&[("src/foo.rs", display)]);
