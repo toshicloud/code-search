@@ -33,7 +33,7 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
             out.hits.clear();
         } else {
             out.hits
-                .retain(|h| h.is_call || !matches!(h.receiver, Recv::None) || is_type_name(ctx.lang, &h.target));
+                .retain(|h| h.is_call || h.implements || !matches!(h.receiver, Recv::None) || is_type_name(ctx.lang, &h.target));
         }
         return;
     }

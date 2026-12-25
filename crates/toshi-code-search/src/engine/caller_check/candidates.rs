@@ -37,7 +37,7 @@ impl<'a> KnownTypeCache<'a> {
         if let Some(&known) = inheriting.get(name) {
             return known;
         }
-        let known = graph.supertype_names(None, name, &|p| allowed.contains(p)).contains(container);
+        let known = graph.supertype_names(None, name, &|p| allowed.contains(p)).may_include(container);
         inheriting.insert(name.to_owned(), known);
         known
     }

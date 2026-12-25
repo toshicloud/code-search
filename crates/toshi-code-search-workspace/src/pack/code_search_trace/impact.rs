@@ -5,6 +5,7 @@
 //! indexed ([`Scope::confirm`]); a path that doesn't is neither named nor counted in any total.
 
 use std::collections::{HashMap, HashSet};
+use std::iter::once;
 
 use super::super::super::fs::is_not_found;
 use super::super::{LINE_BYTES, clip};
@@ -114,8 +115,10 @@ pub(super) struct Block {
     pub(super) frontier_details: RenderedBlock,
     /// Verify-command lines, dropped only where the block would name too many files.
     pub(super) verify: RenderedBlock,
-    /// How indirect and nearby tests reach it: the first to go where the block would name too many files.
+    /// How indirect and nearby tests reach it, dropped where the block would name too many files.
     pub(super) indirect_tests: RenderedBlock,
+    /// The hubs its tests were not looked for past: the first to go there, as each names all that call it.
+    pub(super) stopped_hubs: RenderedBlock,
     pub(super) graph: SymbolGraph,
 }
 
@@ -146,6 +149,7 @@ impl Block {
             &self.frontier_details,
             &self.verify,
             &self.indirect_tests,
+            &self.stopped_hubs,
             &self.compact_sites,
             &self.context_snippets,
         ]
@@ -176,6 +180,7 @@ impl Block {
         push(self.frontier_details);
         push(self.verify);
         push(self.indirect_tests);
+        push(self.stopped_hubs);
         push((self.body, Provenance::default()).into());
         push(self.compact_sites);
         push(self.context_snippets);
@@ -207,6 +212,9 @@ impl Block {
     }
 
     fn trim_to(&mut self, room: usize, keep_callers: bool) {
+        if self.too_many_paths() {
+            self.stopped_hubs = RenderedBlock::default();
+        }
         if self.too_many_paths() {
             self.indirect_tests = RenderedBlock::default();
         }
@@ -259,8 +267,10 @@ const MAX_IMPL_METHODS: usize = 6;
 /// A trait with at least this many implementing types is a polymorphic boundary: naming a few of them, or who calls
 /// through it, would say nothing of the rest.
 const POLYMORPHIC_BOUNDARY: usize = 8;
-/// Most implementing types, and most traits one method is reached through, whose files are read back.
+/// Most implementing types whose files are read back, how many at a time, and most traits one method is reached
+/// through that are shown.
 const MAX_CONFIRM_IMPLEMENTERS: usize = 60;
+const CONFIRM_BATCH: usize = 16;
 const MAX_DISPATCH_TRAITS: usize = 3;
 
 /// `impls: path:start-end (method, ...), ...` for the struct, enum or trait `symbol`: the `impl` blocks of its
@@ -329,20 +339,46 @@ pub(super) fn impls_line(
     )
 }
 
-/// The types implementing the trait or interface `name` declared in `path`, each at a path `scope` admits whose file
-/// reads back, and whether more were found than were read back.
+/// The first of `found` whose files read back, at most one past [`POLYMORPHIC_BOUNDARY`]: all it takes to tell a
+/// boundary, and that there is more to it. Whatever is said of how many there are names all of their files.
 fn readable_implementers(
     search: &WorkspaceCodeSearch,
     scope: &Scope<'_>,
     mut found: Vec<Implementer>,
-) -> (Vec<Implementer>, bool) {
-    // One past the cap is read back before the floor is told, as a file's dependents are ([`file_impact`]).
-    found.truncate(MAX_CONFIRM_IMPLEMENTERS + 1);
-    scope.confirm(search, found.iter().map(|i| i.path.as_str()));
-    found.retain(|i| scope.read_back_ok(&i.path));
-    let more = found.len() > MAX_CONFIRM_IMPLEMENTERS;
+) -> Vec<Implementer> {
     found.truncate(MAX_CONFIRM_IMPLEMENTERS);
-    (found, more)
+    let mut readable = Vec::new();
+    for batch in found.chunks(CONFIRM_BATCH) {
+        scope.confirm(search, batch.iter().map(|i| i.path.as_str()));
+        readable.extend(
+            batch
+                .iter()
+                .filter(|i| scope.read_back_ok(&i.path))
+                .cloned(),
+        );
+        if readable.len() > POLYMORPHIC_BOUNDARY {
+            readable.truncate(POLYMORPHIC_BOUNDARY + 1);
+            break;
+        }
+    }
+    readable
+}
+
+/// How many types a polymorphic boundary has, `8` or `8+`; `None` where `readable` are too few to be one.
+fn boundary_count(readable: &[Implementer]) -> Option<String> {
+    let floor = if readable.len() > POLYMORPHIC_BOUNDARY {
+        "+"
+    } else {
+        ""
+    };
+    (readable.len() >= POLYMORPHIC_BOUNDARY).then(|| format!("{POLYMORPHIC_BOUNDARY}{floor}"))
+}
+
+/// Records every one of `readable`, for a line that counts them or names some.
+fn note_implementers(scope: &Scope<'_>, readable: &[Implementer]) {
+    for implementer in readable {
+        scope.note(PathRole::Evidence, &implementer.path);
+    }
 }
 
 /// `impls: Type path:start-end (method, ...), ...` for the trait or interface `symbol`, or, for
@@ -355,20 +391,17 @@ fn implementers_line(
     scope: &Scope<'_>,
 ) -> String {
     let found = search.implementers(&symbol.name, path, |rel| scope.allows(search, rel));
-    let (found, more) = readable_implementers(search, scope, found);
+    let found = readable_implementers(search, scope, found);
     if found.is_empty() {
         return String::new();
     }
-    let boundary = found.len() >= POLYMORPHIC_BOUNDARY;
-    let (label, shown) = if boundary {
-        let floor = if more { "+" } else { "" };
-        let label = format!(
-            "impls: polymorphic boundary, {}{floor} types: ",
-            found.len()
-        );
-        (label, DISPATCH_SAMPLE)
-    } else {
-        ("impls: ".to_owned(), found.len())
+    let boundary = boundary_count(&found);
+    let (label, shown) = match &boundary {
+        Some(count) => (
+            format!("impls: polymorphic boundary, {count} types: "),
+            DISPATCH_SAMPLE,
+        ),
+        None => ("impls: ".to_owned(), found.len()),
     };
     let items: Vec<(String, Provenance)> = found
         .iter()
@@ -387,7 +420,7 @@ fn implementers_line(
                     .map(|def| def.name.as_str())
                     .take(MAX_IMPL_METHODS)
                     .collect();
-                if boundary || methods.is_empty() {
+                if boundary.is_some() || methods.is_empty() {
                     head
                 } else {
                     format!("{head} ({})", methods.join(", "))
@@ -395,9 +428,14 @@ fn implementers_line(
             })
         })
         .collect();
-    let (line, provenance) = bounded_list(&label, &items, found.len() - shown, 2 * LINE_BYTES);
-    scope.absorb(provenance);
-    line
+    note_implementers(scope, &found);
+    if found.len() > POLYMORPHIC_BOUNDARY {
+        // How many more there are isn't known. The few shown always fit, so none of them is counted as left out.
+        let limit = (DISPATCH_SAMPLE + 1) * LINE_BYTES;
+        let (line, _) = bounded_list(&label, &items, 0, limit);
+        return format!("{}, ...\n", line.trim_end());
+    }
+    bounded_list(&label, &items, found.len() - shown, 2 * LINE_BYTES).0
 }
 
 /// How many implementing types a polymorphic boundary names.
@@ -418,22 +456,34 @@ pub(super) fn dispatch_lines(
         callees: 0,
         ..GraphCaps::SEARCH
     };
-    let mut seams = search.trait_dispatch(path, symbol, caps, |rel| scope.allows(search, rel));
-    scope.confirm(search, seams.iter().map(|seam| seam.path.as_str()));
-    seams.retain(|seam| scope.read_back_ok(&seam.path));
+    // A trait's file, or one on the way to it, that doesn't read back is asked past as if it were not indexed: what it
+    // alone ties the method to is gone, and what another way reaches is still found. Each round rules out one file or
+    // more, so there is a last.
+    let seams = loop {
+        let seams = search.trait_dispatch(path, symbol, caps, |rel| {
+            scope.allows(search, rel) && !scope.refused(rel)
+        });
+        let ways = || seams.iter().flat_map(|s| once(&s.path).chain(&s.via_paths));
+        scope.confirm(search, ways().map(String::as_str));
+        if ways().all(|rel| scope.read_back_ok(rel)) {
+            break seams;
+        }
+    };
     let mut lines = Vec::new();
     for mut seam in seams.into_iter().take(MAX_DISPATCH_TRAITS) {
-        let (implementers, more) = readable_implementers(search, scope, seam.implementers);
+        let implementers = readable_implementers(search, scope, seam.implementers);
         let (target, declared) = scope.capture(|| {
+            for via in &seam.via_paths {
+                scope.note(PathRole::Via, via);
+            }
+            note_implementers(scope, &implementers);
             let at = scope.shown(PathRole::Via, under, &seam.path);
             let line = seam.method.start_line;
             format!("{}::{} ({at}:{line})", seam.trait_name, symbol.name)
         });
-        if implementers.len() >= POLYMORPHIC_BOUNDARY {
-            let floor = if more { "+" } else { "" };
-            let count = implementers.len();
+        if let Some(count) = boundary_count(&implementers) {
             let line = format!(
-                "dispatch: polymorphic boundary {target}: a call through it may reach any of {count}{floor} types"
+                "dispatch: polymorphic boundary {target}: a call through it may reach any of {count} types"
             );
             lines.push((format!("{}\n", clip(&line, LINE_BYTES)), declared));
             continue;
@@ -682,8 +732,8 @@ fn add_related(answer: &mut Answer, (text, provenance): (String, Provenance)) {
 }
 
 /// The verify commands of the file at `rel`, whose own tests are `related_tests`, then the lines that say how its other
-/// tests reach it: through the callers of `changed`, the symbols a diff changes in it, else of the functions it defines.
-/// Either is empty where there is nothing to say.
+/// tests reach it, through the callers of `changed`, the symbols a diff changes in it, else of the functions it defines,
+/// then the hubs that stopped the search. Each is empty where there is nothing to say.
 pub(in crate::pack::code_search) fn verify_file(
     search: &WorkspaceCodeSearch,
     rel: &str,
@@ -691,10 +741,10 @@ pub(in crate::pack::code_search) fn verify_file(
     changed: Option<&[SymbolDef]>,
     under: &str,
     scope: &Scope<'_>,
-) -> [(String, Provenance); 2] {
+) -> [(String, Provenance); 3] {
     let mut tests = VerifyTests::default();
     for test in related_tests {
-        tests.add(test, None, 1);
+        tests.add(test, None, 1, Vec::new());
     }
     let defined = search.symbols_in(rel);
     let verified: Vec<(String, SymbolDef)> = changed
@@ -704,8 +754,12 @@ pub(in crate::pack::code_search) fn verify_file(
         .take(MAX_VERIFIED_SYMBOLS)
         .map(|def| (rel.to_owned(), def.clone()))
         .collect();
-    let evidence = scope.capture(|| tests.reach(search, &verified, &[rel], under, scope));
-    [scope.capture(|| tests.commands(search, scope)), evidence]
+    let [evidence, hubs] = tests.reach(search, &verified, &[rel], under, scope);
+    [
+        scope.capture(|| tests.commands(search, scope)),
+        evidence,
+        hubs,
+    ]
 }
 
 /// [`file_impact`] without what verifies the file, for a caller that shows several and must fit them all first.

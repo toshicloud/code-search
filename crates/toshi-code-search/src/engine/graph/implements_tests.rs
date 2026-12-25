@@ -85,6 +85,77 @@ fn a_call_on_a_subtype_that_inherits_a_default_method_stays_open() {
 }
 
 #[test]
+fn a_trait_with_a_one_letter_name_holds_its_caller_check_open_like_any_other() {
+    let base = "pub trait H {\n    fn ready(&self) -> bool {\n        true\n    }\n}\n";
+    let user = "use crate::h::H;\npub struct Foo;\nimpl H for Foo {}\npub fn go(foo: &Foo) {\n    Foo::ready(foo);\n}\n";
+    let index = indexed(&[("src/h.rs", base), ("src/foo.rs", user)]);
+    assert_eq!(implementers(&index, "H", "src/h.rs"), ["src/foo.rs:Foo"]);
+    let report = check(&index, "src/h.rs", "H::ready");
+    assert!(!report.complete, "{report:?}");
+}
+
+#[test]
+fn a_rust_supertrait_is_implemented_by_the_trait_that_names_it() {
+    let parent = "pub trait Parent {\n    fn run(&self) {}\n}\npub trait Other<'a> {}\n";
+    let user = "pub fn call(c: &dyn Child) {\n    Child::run(c);\n}\n";
+    for child in [
+        "pub trait Child: Parent {}\n",
+        "pub trait Child: Parent + 'static + ?Sized {}\n",
+        "pub trait Child: for<'a> Other<'a> + crate::parent::Parent {}\n",
+        "pub trait Child where Self: Parent {}\n",
+    ] {
+        for make in [indexed, sealed] {
+            let child = format!("use crate::parent::{{Other, Parent}};\n{child}{user}");
+            let index = make(&[("src/parent.rs", parent), ("src/child.rs", &child)]);
+            assert_eq!(implementers(&index, "Parent", "src/parent.rs"), ["src/child.rs:Child"], "{child}");
+            let of_other = implementers(&index, "Other", "src/parent.rs");
+            assert_eq!(of_other.len(), usize::from(child.contains("for<'a>")), "{child}");
+            let report = check(&index, "src/parent.rs", "Parent::run");
+            assert!(!report.complete, "{child}: {report:?}");
+            for bogus in ["static", "'static", "Sized", "a", "'a"] {
+                assert!(index.implementers(bogus, None, |_| true).is_empty(), "{bogus}: {child}");
+            }
+        }
+    }
+    // Another type's bound says nothing of the trait, and a method of its own by the same name is another method.
+    let bound = "use crate::parent::Parent;\npub trait Child<T> where T: Parent {}\n";
+    let index = indexed(&[("src/parent.rs", parent), ("src/child.rs", bound)]);
+    assert_eq!(implementers(&index, "Parent", "src/parent.rs"), [""; 0]);
+    let own = "use crate::parent::Parent;\npub trait Child: Parent {\n    fn run(&self) {}\n}\n";
+    let index = indexed(&[("src/parent.rs", parent), ("src/child.rs", own)]);
+    let method = def(&index, "src/child.rs", "Child::run");
+    assert!(index.trait_dispatch("src/child.rs", &method, GraphCaps::TRACE, |_| true).is_empty());
+}
+
+#[test]
+fn a_hierarchy_too_deep_to_walk_whole_proves_nothing() {
+    let chain = |classes: usize| {
+        let top = classes - 1;
+        let mut text = "class C0 extends C1 { go() {} }\n".to_owned();
+        text.extend((1..top).map(|i| format!("class C{i} extends C{} {{}}\n", i + 1)));
+        text + &format!("class C{top} {{ go() {{}} }}\nfunction run() {{\n  C{top}.go();\n}}\n")
+    };
+    let text = chain(81);
+    let index = indexed(&[("a.ts", &text)]);
+    let above = |index: &CodeSearchIndex| {
+        let names = index.graph_view().supertype_names(None, "C0", &|_| true);
+        (names.may_include("C1"), names.may_include("Unrelated"))
+    };
+    assert_eq!(above(&index), (true, true), "past the cap any type may be above it");
+    let go = |index: &CodeSearchIndex| index.symbols_in("a.ts").iter().find(|s| s.name == "go").cloned().expect("C0's go");
+    let checked = |index: &CodeSearchIndex| {
+        let graph = index.symbol_graph("a.ts", &go(index), GraphCaps::TRACE, |_| true);
+        index.caller_check("a.ts", &go(index), &graph, |_| true)
+    };
+    let report = checked(&index);
+    assert!(!report.complete, "{report:?}");
+    // One that is walked whole is told exactly.
+    let index = indexed(&[("a.ts", &chain(64))]);
+    assert_eq!(above(&index), (true, false));
+    assert!(!checked(&index).complete, "C63 is above C0");
+}
+
+#[test]
 fn ubiquitous_traits_and_inherent_methods_dispatch_through_nothing_and_a_foreign_trait_stays_unproven() {
     let display = "use std::fmt::Display;\npub trait Display {\n    fn fmt(&self);\n}\npub struct Foo;\nimpl Display for Foo {\n    fn fmt(&self) {}\n}\n";
     let index = indexed(&[("src/foo.rs", display)]);
@@ -110,12 +181,19 @@ fn declared_supertypes_are_read_in_every_language_that_names_them() {
         ("A.java", "class Base { void go() {} }\nclass Foo extends Base { void go() {} }\n"),
         ("a.py", "class Base:\n    def go(self): pass\n\nclass Foo(Base):\n    def go(self): pass\n"),
     ];
-    for (path, text) in cases {
-        for make in [indexed, sealed] {
-            let index = make(&[(path, text)]);
-            assert_eq!(implementers(&index, "Base", path), [format!("{path}:Foo")], "{text}");
+    // A name too short or too common to guess a type from is still one where it is declared a supertype.
+    for name in ["Base", "H", "Result"] {
+        for (path, text) in cases {
+            let text = text.replace("Base", name);
+            for make in [indexed, sealed] {
+                let index = make(&[(path, &text)]);
+                assert_eq!(implementers(&index, name, path), [format!("{path}:Foo")], "{text}");
+            }
         }
     }
+    let generic = indexed(&[("a.rs", "trait H {}\ntrait T {}\nstruct Foo<T>(T);\nimpl<T> H for Foo<T> {}\n")]);
+    assert_eq!(implementers(&generic, "H", "a.rs"), ["a.rs:Foo"]);
+    assert_eq!(implementers(&generic, "T", "a.rs"), [""; 0], "a type parameter is no supertype");
     for (path, text) in [
         ("a.rs", "trait Base {}\nstruct Foo;\nimpl !Base for Foo {}\n"),
         ("a.rs", "trait Base {}\nstruct Foo;\nimpl Foo { fn a(b: &dyn Base) {} }\n"),
@@ -134,6 +212,19 @@ fn a_class_method_is_reached_through_every_interface_above_it() {
     let mut names: Vec<_> = seams.iter().map(|s| s.trait_name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["Base", "Mid"]);
+    assert!(seams.iter().all(|s| s.via_paths.is_empty()), "one file holds them all: {seams:?}");
+
+    // Across files, each on the way is told of, and the shortest way is the one taken.
+    let base = "export interface Base { go(): void }\n";
+    let mid = "import { Base } from './base';\nexport class Mid implements Base { stop() {} }\n";
+    let low = "import { Mid } from './mid';\nexport class Low extends Mid {}\n";
+    let foo = "import { Low } from './low';\nexport class Foo extends Low { go() {} }\n";
+    let index = indexed(&[("base.ts", base), ("mid.ts", mid), ("low.ts", low), ("foo.ts", foo)]);
+    let seams = |allow: fn(&str) -> bool| index.trait_dispatch("foo.ts", &def(&index, "foo.ts", "Foo::go"), GraphCaps::TRACE, allow);
+    let found = seams(|_| true);
+    let [seam] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!((seam.path.as_str(), seam.via_paths.as_slice()), ("base.ts", &["low.ts".to_owned(), "mid.ts".to_owned()][..]));
+    assert!(seams(|p| p != "mid.ts").is_empty());
 }
 
 #[test]

@@ -71,6 +71,7 @@ pub use depth2::{
     MAX_TRANSITIVE_DEPTH, TRANSITIVE_CALLERS_NOTE, TransitiveCallerEdge, TransitiveCallersReport, verify_call_line_fresh,
 };
 pub use file_impact::{DependentFile, FileImpactReport};
+pub(crate) use implements::SupertypeNames;
 pub use implements::{Implementer, TraitDispatch};
 pub use removed_symbols::{
     DEFAULT_MAX_SITES_PER_SYMBOL, FileDiff, RemovedSymbolImpact, RemovedSymbolsReport, SurvivingSite,

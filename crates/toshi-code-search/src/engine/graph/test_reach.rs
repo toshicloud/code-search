@@ -2,10 +2,10 @@
 //! [`MAX_HOPS`] calls away, that stops at hubs. And the tests that sit beside a file, for where no call reaches one.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashSet};
 
 use super::module::parent;
-use super::{GraphCaps, is_test_file_path};
+use super::{GraphCaps, SymbolGraph, is_test_file_path};
 use crate::engine::CodeSearchIndex;
 use crate::engine::ast::is_parseable_path;
 use crate::engine::symbols::SymbolDef;
@@ -43,6 +43,8 @@ pub struct ReachingTest {
 pub struct StoppedHub {
     pub path: String,
     pub symbol: String,
+    /// The files of the callers and tests that prove it one: just enough to pass the cap, each read back.
+    pub called_from: Vec<String>,
 }
 
 /// What [`CodeSearchIndex::reaching_tests`] found.
@@ -76,17 +78,23 @@ struct Node {
 impl CodeSearchIndex {
     /// The tests, at most `cap`, that reach any of `seeds` (each a file and a definition in it) through at most three
     /// calls, nearest first, in paths `allow_path` admits.
+    ///
+    /// `confirm` says of each of the paths it is given whether its file still reads back as indexed. Each step asks it
+    /// before it counts, names or follows anything, so a file it refuses changes nothing the walk finds or stops at.
     pub fn reaching_tests(
         &self,
         seeds: &[(String, SymbolDef)],
         cap: usize,
         allow_path: impl Fn(&str) -> bool,
+        confirm: impl Fn(&[&str]) -> Vec<bool>,
     ) -> ReachingTests {
         let mut report = ReachingTests::default();
+        let mut refused = HashSet::new();
+        refuse(seeds.iter().map(|(path, _)| path.as_str()).filter(|path| allow_path(path)), &confirm, &mut refused);
         let mut nodes: Vec<Node> = Vec::new();
         let mut heap = BinaryHeap::new();
         let mut visited = HashSet::new();
-        for (path, def) in seeds.iter().filter(|(path, _)| allow_path(path)) {
+        for (path, def) in seeds.iter().filter(|(path, _)| allow_path(path) && !refused.contains(path)) {
             if visited.insert((path.clone(), def.name.clone(), def.start_line)) {
                 heap.push(Reverse(Candidate {
                     hop: 0,
@@ -100,17 +108,18 @@ impl CodeSearchIndex {
                 nodes.push(Node { def: def.clone(), hop: None });
             }
         }
-        let caps = GraphCaps { callers: HUB_FAN_IN_CAP + 1, tests: HUB_FAN_IN_CAP + 1, callees: 0 };
         let mut found = HashSet::new();
         for _ in 0..EXPAND_BUDGET {
             if report.tests.len() >= cap {
                 break;
             }
             let Some(Reverse(at)) = heap.pop() else { break };
-            let mut graph = self.symbol_graph(&at.path, &nodes[at.node].def, caps, &allow_path);
+            let mut graph = self.confirmed_callers(&at.path, &nodes[at.node].def, &mut refused, &allow_path, &confirm);
             if graph.callers.len() + graph.tests.len() > HUB_FAN_IN_CAP {
                 if at.hop > 0 {
-                    report.stopped_hubs.push(StoppedHub { path: at.path, symbol: at.name });
+                    let proof = graph.callers.into_iter().chain(graph.tests).take(HUB_FAN_IN_CAP + 1).map(|edge| edge.path);
+                    let called_from = proof.collect::<BTreeSet<_>>().into_iter().collect();
+                    report.stopped_hubs.push(StoppedHub { path: at.path, symbol: at.name, called_from });
                     continue;
                 }
                 // What was asked for is followed however widely it is called, through its best callers alone.
@@ -140,7 +149,7 @@ impl CodeSearchIndex {
                 heap.push(Reverse(Candidate {
                     hop,
                     elsewhere: !seeds.iter().any(|(seed, _)| same_unit(seed, &edge.path)),
-                    in_degree: self.naming_sites(&name, HUB_FAN_IN_CAP + 1, &allow_path),
+                    in_degree: self.naming_sites(&name, HUB_FAN_IN_CAP + 1, &|p| allow_path(p) && !refused.contains(p)),
                     path: edge.path.clone(),
                     start_line: def.start_line,
                     name: name.clone(),
@@ -151,6 +160,36 @@ impl CodeSearchIndex {
             }
         }
         report
+    }
+
+    /// The callers and tests of `def` in files `confirm` says read back, at most one of each past [`HUB_FAN_IN_CAP`].
+    /// A file it doesn't joins `refused`; where one may have taken a readable caller's place under the cap, the callers
+    /// are asked for again without it.
+    fn confirmed_callers(
+        &self,
+        path: &str,
+        def: &SymbolDef,
+        refused: &mut HashSet<String>,
+        allow_path: &impl Fn(&str) -> bool,
+        confirm: &impl Fn(&[&str]) -> Vec<bool>,
+    ) -> SymbolGraph {
+        let mut cap = HUB_FAN_IN_CAP + 1;
+        loop {
+            let caps = GraphCaps { callers: cap, tests: cap, callees: 0 };
+            let mut graph = self.symbol_graph(path, def, caps, |p| !refused.contains(p) && allow_path(p));
+            let cut = graph.callers.len() >= cap || graph.tests.len() >= cap;
+            let any_refused = refuse(graph.callers.iter().chain(&graph.tests).map(|e| e.path.as_str()), confirm, refused);
+            if any_refused && cut {
+                // Twice as many each time, so that however many are refused it takes few rounds.
+                cap *= 2;
+                continue;
+            }
+            for edges in [&mut graph.callers, &mut graph.tests] {
+                edges.retain(|edge| !refused.contains(&edge.path));
+                edges.truncate(HUB_FAN_IN_CAP + 1);
+            }
+            return graph;
+        }
     }
 
     /// How many admitted sites name `name`, counted up to `cap`: a cheap bound on how widely it is called.
@@ -188,6 +227,20 @@ impl CodeSearchIndex {
         tests.truncate(cap);
         tests
     }
+}
+
+/// Adds to `refused` each of `paths` that `confirm` doesn't say reads back, and says whether there was one.
+fn refuse<'p>(
+    paths: impl Iterator<Item = &'p str>,
+    confirm: &impl Fn(&[&str]) -> Vec<bool>,
+    refused: &mut HashSet<String>,
+) -> bool {
+    let paths: Vec<&str> = paths.collect::<BTreeSet<_>>().into_iter().collect();
+    let reads_back = confirm(&paths);
+    let before = refused.len();
+    let bad = paths.iter().enumerate().filter(|(i, _)| reads_back.get(*i) != Some(&true));
+    refused.extend(bad.map(|(_, path)| (*path).to_owned()));
+    refused.len() > before
 }
 
 /// The callers from the definition asked for up to `node`, itself included.

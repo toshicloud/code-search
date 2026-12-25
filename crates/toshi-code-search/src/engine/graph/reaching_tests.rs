@@ -19,6 +19,10 @@ fn seed(index: &CodeSearchIndex, path: &str, name: &str) -> Vec<(String, SymbolD
     vec![(path.to_owned(), def)]
 }
 
+fn all_read_back(paths: &[&str]) -> Vec<bool> {
+    vec![true; paths.len()]
+}
+
 /// Each test as `hop:symbol<via<...`.
 fn summary(report: &ReachingTests) -> Vec<String> {
     let line = |t: &crate::engine::ReachingTest| {
@@ -42,17 +46,17 @@ const CHAIN: &[(&str, &str)] = &[
 fn tests_are_found_up_to_three_calls_away_with_the_whole_way_there() {
     let index = indexed(&owned(CHAIN));
     let seeds = seed(&index, "src/core.rs", "leaf_step");
-    let report = index.reaching_tests(&seeds, 8, |_| true);
+    let report = index.reaching_tests(&seeds, 8, |_| true, all_read_back);
     assert_eq!(summary(&report), ["2:two_away<mid_step", "3:three_away<mid_step<top_step"]);
     let via: Vec<_> = report.tests[1].via.iter().map(|h| (h.path.as_str(), h.line)).collect();
     assert_eq!(via, [("src/mid.rs", 3), ("src/top.rs", 3)]);
     assert!(report.stopped_hubs.is_empty());
 
-    assert_eq!(summary(&index.reaching_tests(&seeds, 1, |_| true)), ["2:two_away<mid_step"], "nearest first");
-    let direct = index.reaching_tests(&seed(&index, "src/mid.rs", "mid_step"), 1, |_| true);
+    assert_eq!(summary(&index.reaching_tests(&seeds, 1, |_| true, all_read_back)), ["2:two_away<mid_step"], "nearest first");
+    let direct = index.reaching_tests(&seed(&index, "src/mid.rs", "mid_step"), 1, |_| true, all_read_back);
     assert_eq!(summary(&direct), ["1:two_away"], "a direct test has no way there to show");
     // With the only way there refused, nothing past it is found and nothing says so.
-    assert_eq!(index.reaching_tests(&seeds, 8, |p| p != "src/mid.rs"), ReachingTests::default());
+    assert_eq!(index.reaching_tests(&seeds, 8, |p| p != "src/mid.rs", all_read_back), ReachingTests::default());
 }
 
 #[test]
@@ -72,7 +76,7 @@ fn a_hub_is_stopped_at_and_never_starves_the_callers_beside_it() {
         let mut files = files.clone();
         files.extend(hub_callers(n));
         let index = indexed(&files);
-        index.reaching_tests(&seed(&index, "src/core.rs", "leaf_step"), 8, |_| true)
+        index.reaching_tests(&seed(&index, "src/core.rs", "leaf_step"), 8, |_| true, all_read_back)
     };
     let stopped = run(21);
     assert_eq!(summary(&stopped), ["2:quiet_test<mid_step"]);
@@ -84,13 +88,48 @@ fn a_hub_is_stopped_at_and_never_starves_the_callers_beside_it() {
 }
 
 #[test]
+fn a_caller_that_does_not_read_back_makes_no_hub_and_hides_no_other() {
+    let users = |from: &str, n: usize| -> Vec<(String, String)> {
+        let user = |i| format!("use crate::mid::mid_step;\npub fn {from}_{i}() {{\n    mid_step();\n}}\n");
+        (0..n).map(|i| (format!("src/{from}_{i:02}.rs"), user(i))).collect()
+    };
+    let mut chain = owned(CHAIN);
+    chain.retain(|(path, _)| path != "tests/two.rs");
+    // With `top_step`, twenty readable callers of `mid_step`: one short of a hub.
+    chain.extend(users("user", 19));
+    let absent = indexed(&chain);
+    // Refused ones come first by path, so under any cap they would take the readable ones' places.
+    for refused in [1, 21, 90] {
+        let mut files = chain.clone();
+        files.extend(users("aaa", refused));
+        let index = indexed(&files);
+        let seeds = seed(&index, "src/core.rs", "leaf_step");
+        let readable = |paths: &[&str]| paths.iter().map(|p| !p.starts_with("src/aaa_")).collect::<Vec<_>>();
+        let report = index.reaching_tests(&seeds, 8, |_| true, readable);
+        assert_eq!(summary(&report), ["3:three_away<mid_step<top_step"], "{refused} refused");
+        assert_eq!(report, absent.reaching_tests(&seeds, 8, |_| true, all_read_back), "{refused} refused");
+    }
+    // Nor is one that doesn't read back followed from, asked for or on the way.
+    let seeds = seed(&absent, "src/core.rs", "leaf_step");
+    for hidden in ["src/core.rs", "src/mid.rs"] {
+        let report = absent.reaching_tests(&seeds, 8, |_| true, |paths| paths.iter().map(|p| *p != hidden).collect());
+        assert_eq!(report, ReachingTests::default(), "{hidden}");
+    }
+    let mut hub = chain.clone();
+    hub.extend(users("zzz", 5));
+    let stopped = indexed(&hub).reaching_tests(&seeds, 8, |_| true, all_read_back).stopped_hubs;
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].called_from.len(), 21, "just enough to prove it: {stopped:?}");
+}
+
+#[test]
 fn what_was_asked_for_is_followed_however_widely_it_is_called() {
     let mut files = owned(CHAIN);
     files.extend((0..40).map(|i| {
         (format!("src/z{i:02}.rs"), format!("use crate::core::leaf_step;\npub fn user_{i}() {{\n    leaf_step();\n}}\n"))
     }));
     let index = indexed(&files);
-    let report = index.reaching_tests(&seed(&index, "src/core.rs", "leaf_step"), 8, |_| true);
+    let report = index.reaching_tests(&seed(&index, "src/core.rs", "leaf_step"), 8, |_| true, all_read_back);
     assert_eq!(summary(&report)[0], "2:two_away<mid_step", "{report:?}");
 }
 

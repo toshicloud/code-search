@@ -583,6 +583,7 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
                 supertype_hits(ctx, child("trait"), node, &mut out);
             }
         }
+        (AstLang::Rust, "trait_item") => supertype_hits(ctx, rust_supertraits(ctx, node), node, &mut out),
         (lang, "implements_clause" | "extends_type_clause") if lang.is_js_family() => {
             let owner = match node.kind() {
                 "implements_clause" => node.parent().and_then(|heritage| heritage.parent()),
@@ -667,7 +668,29 @@ fn mark_implements(owner: Option<Node<'_>>, out: &mut RefOut) {
     }
 }
 
-/// Each of `types` as a supertype `owner` declares, its name consumed.
+/// The bounds a Rust trait puts on itself, as `trait Child: Parent` or `trait Child where Self: Parent`. Lifetimes and
+/// `?Sized` among them name no type, so [`type_hit`] passes them by.
+fn rust_supertraits<'t>(ctx: &Ctx<'_>, node: Node<'t>) -> Vec<Node<'t>> {
+    let mut lists: Vec<Node<'t>> = node.child_by_field_name("bounds").into_iter().collect();
+    let mut cursor = node.walk();
+    for clause in node.named_children(&mut cursor).filter(|n| n.kind() == "where_clause") {
+        let mut cursor = clause.walk();
+        let on_self = clause.named_children(&mut cursor).filter(|p| ctx.field_text(*p, "left") == Some("Self"));
+        lists.extend(on_self.filter_map(|p| p.child_by_field_name("bounds")));
+    }
+    let mut bounds = Vec::new();
+    for list in lists {
+        let mut cursor = list.walk();
+        bounds.extend(list.named_children(&mut cursor).filter_map(|bound| match bound.kind() {
+            "higher_ranked_trait_bound" => bound.child_by_field_name("type"),
+            _ => Some(bound),
+        }));
+    }
+    bounds
+}
+
+/// Each of `types` as a supertype `owner` declares, its name consumed. No name is too short or too common to be one:
+/// where a type may only be guessed at, [`typeflow`] leaves such names out, but here it is declared.
 fn supertype_hits<'t>(ctx: &Ctx<'_>, types: impl IntoIterator<Item = Node<'t>>, owner: Node<'t>, out: &mut RefOut) {
     for node in types {
         let before = out.hits.len();
@@ -676,7 +699,6 @@ fn supertype_hits<'t>(ctx: &Ctx<'_>, types: impl IntoIterator<Item = Node<'t>>, 
             out.skip.push(generic_base(node).id());
         }
     }
-    out.hits.retain(|h| !matches!(h.receiver, Recv::None) || typeflow::is_type_name(ctx.lang, &h.target));
     mark_implements(Some(owner), out);
 }
 

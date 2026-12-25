@@ -193,7 +193,7 @@ fn render_hits(
 }
 
 /// The bytes a trace is trimmed to: its own cap, or the caller's where that is less.
-fn view_budget(args: &CodeSearchArgs) -> usize {
+pub(super) fn view_budget(args: &CodeSearchArgs) -> usize {
     args.max_bytes.map_or(trace::TRACE_MAX_BYTES, |cap| {
         cap.min(trace::TRACE_MAX_BYTES)
     })

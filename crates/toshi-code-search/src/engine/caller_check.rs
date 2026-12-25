@@ -20,7 +20,7 @@ use tree_sitter::{Node, Parser, Tree};
 use super::ast::{AstLang, Ctx, ImportEntry, base_type_name, last_segment, start_line};
 use super::ast_langs;
 use super::compiler_edges::CompilerEdgeStore;
-use super::graph::{GraphView, SymbolGraph};
+use super::graph::{GraphView, SupertypeNames, SymbolGraph};
 use super::symbols::{SymbolDef, SymbolKind};
 #[cfg(test)]
 use super::CodeSearchIndex;
@@ -347,7 +347,7 @@ impl FileScan {
 #[derive(Default)]
 struct Polymorphism {
     /// Every trait, interface and base class its container implements or extends.
-    supertypes: HashSet<String>,
+    supertypes: SupertypeNames,
     /// It implements a trait's or interface's method, so a call on a receiver of unknown type may be to it or to any
     /// other implementation.
     is_trait_method: bool,
@@ -545,9 +545,9 @@ impl Census<'_> {
     }
 
     /// Whether a call on the known type `name` may reach the symbol: `name` is a supertype of its container, or it
-    /// inherits the symbol, having no definition of its own.
+    /// inherits the symbol, having no definition of its own. Either may be so where a hierarchy is too deep to walk whole.
     fn may_dispatch(&self, name: &str) -> bool {
-        self.polymorphism.supertypes.contains(name)
+        self.polymorphism.supertypes.may_include(name)
             || self.container.is_some_and(|c| self.known_types.inherits(&self.graph, self.allowed, name, c))
     }
 

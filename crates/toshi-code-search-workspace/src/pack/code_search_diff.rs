@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 
+use super::format::view_budget;
 use super::trace::{TRACE_MAX_BYTES, impact};
 use super::{CodeSearchArgs, DiffKind, DiffSource, Scope, WorkspaceCodeSearch, is_not_found, lock};
-use crate::pack::provenance::{Answer, PathRole};
+use crate::pack::provenance::{Answer, PathRole, capped_notice};
 
 pub(super) fn resolve_diff(
     search: &WorkspaceCodeSearch,
@@ -180,10 +181,25 @@ pub(crate) fn structured_diff(
         Answer::default()
     };
     let limit = args.display_limit();
-    // Room for the header and the notice, whichever counts they end up holding.
-    let room = TRACE_MAX_BYTES.saturating_sub(256 + label.len());
+    let mut header = format!("diff ({label}): {total} changed file(s)\n");
+    if total > limit {
+        header.push_str(&format!("{} file(s) omitted by limit\n", total - limit));
+    }
+    let omitted = |files: usize| format!("{files} file(s) omitted by budget\n");
+    // An answer cut to its own cap says so here, and how many files that cost; one cut to the caller's ends with the one
+    // notice every such answer does, where that cap is enforced.
+    let own_cap = args.max_bytes.is_none_or(|max| max >= TRACE_MAX_BYTES);
+    let notice = format!("... (truncated at {TRACE_MAX_BYTES} bytes)\n");
+    let notice_len = args
+        .max_bytes
+        .map_or(notice.len(), |max| capped_notice(max).len() + 1);
+    // The caller's cap holds from the start: were the body to pass it, the last files would be dropped to meet it. Room
+    // to say that something was left out is kept until all of it is known to fit.
+    let whole = view_budget(args).saturating_sub(header.len());
+    let omitted_len = if own_cap { omitted(total).len() } else { 0 };
+    let cut = whole.saturating_sub(omitted_len + notice_len);
     let mut body = removed;
-    body.cut_to_lines(room);
+    body.cut_to_lines(cut);
     let mut dropped = 0;
     // Which block shows each file, and what is verified by it.
     let mut shown = Vec::new();
@@ -204,8 +220,18 @@ pub(crate) fn structured_diff(
         } else {
             continue;
         };
-        // A file's section is shown whole or not at all, and the header counts those left out.
-        let fits = body.is_empty() || body.len() + section.len() <= room;
+        // A file's section is shown whole or not at all, but the first is cut at a line's end over showing no file.
+        let last = at + 1 == total.min(limit);
+        let room = if last && !body.truncated && !section.truncated {
+            whole
+        } else {
+            cut
+        };
+        let shows_a_file = body
+            .blocks
+            .iter()
+            .any(|block| !block.provenance.primary.is_empty());
+        let fits = !shows_a_file || body.len() + section.len() <= room;
         if !fits || !body.try_append(section) {
             dropped = total.min(limit) - at;
             body.truncated = true;
@@ -214,6 +240,11 @@ pub(crate) fn structured_diff(
         shown.extend(verified.map(|file| (body.blocks.len() - 1, file)));
     }
     // What verifies a file takes only the room the changed files themselves leave, so it never costs one its place.
+    let room = if body.truncated || body.len() > whole {
+        cut
+    } else {
+        whole
+    };
     let changed = impact::changed_symbols(search, &text, scope);
     for (block, (rel, related_tests)) in shown {
         let changed = changed.get(&rel).map(Vec::as_slice);
@@ -230,16 +261,13 @@ pub(crate) fn structured_diff(
         return Answer::plain(no_changes());
     }
     body.cut_to_lines(room);
-    let mut out = Answer::plain(format!("diff ({label}): {total} changed file(s)\n"));
-    if total > limit {
-        out.push_str(&format!("{} file(s) omitted by limit\n", total - limit));
-    }
-    if dropped > 0 {
-        out.push_str(&format!("{dropped} file(s) omitted by budget\n"));
+    let mut out = Answer::plain(header);
+    if dropped > 0 && own_cap {
+        out.push_str(&omitted(dropped));
     }
     out.append(body);
-    if out.truncated {
-        out.push_str(&format!("... (truncated at {TRACE_MAX_BYTES} bytes)\n"));
+    if out.truncated && args.max_bytes.is_none() {
+        out.push_str(&notice);
     }
     out
 }

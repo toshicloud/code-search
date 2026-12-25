@@ -6,7 +6,6 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::iter::once;
 use std::sync::PoisonError;
 
 use super::super::super::fs::{Contents, Fs, Stat};
@@ -23,6 +22,8 @@ use crate::test_reports::{self, Ecosystem, VerifyCommand, VerifyTarget};
 pub(super) const MAX_VERIFY_COMMANDS: usize = 3;
 /// Most tests looked for through the callers of what is verified, direct ones included.
 const MAX_REACHING_TESTS: usize = 8;
+/// Most hubs named that the search stopped at: the callers that prove one take a third of the files an answer may name.
+const MAX_STOPPED_HUBS: usize = 1;
 /// Fewer tests than this reached by calls bring in at most this many files that sit beside what is verified.
 const FEW_TESTS: usize = 3;
 
@@ -41,39 +42,60 @@ pub(in crate::pack::code_search) fn verify_lines(
     tests.commands(search, scope)
 }
 
-/// The tests found to verify something, each once, with how many calls away it is.
+/// A test found to verify something: the whole file where it has no name.
+struct KnownTest {
+    rel: String,
+    name: Option<String>,
+    /// How many calls away it is.
+    calls: usize,
+    /// The files of the callers in between; empty for a direct test and one known by its name alone.
+    via: Vec<String>,
+}
+
+/// The tests found to verify something, each once.
 #[derive(Default)]
 pub(super) struct VerifyTests {
-    known: Vec<(String, Option<String>, usize)>,
+    known: Vec<KnownTest>,
 }
 
 impl VerifyTests {
-    /// Takes the test `name` in the file at `rel` (the whole file where there is none); `false` where it, or its whole
-    /// file, is known already. A path holding control characters is left out: no line could show it safely.
-    pub(super) fn add(&mut self, rel: &str, name: Option<&str>, calls: usize) -> bool {
+    /// Takes the test `name` in the file at `rel` (the whole file where there is none), reached through callers in the
+    /// files `via`; `false` where it, or its whole file, is known already. A path holding control characters is left out:
+    /// no line could show it safely.
+    pub(super) fn add(
+        &mut self,
+        rel: &str,
+        name: Option<&str>,
+        calls: usize,
+        via: Vec<String>,
+    ) -> bool {
         let name = name.filter(|name| !name.is_empty());
-        let same = |(path, known, _): &(String, Option<String>, usize)| {
-            path == rel && (known.is_none() || known.as_deref() == name)
+        let same = |known: &KnownTest| {
+            known.rel == rel && (known.name.is_none() || known.name.as_deref() == name)
         };
         if rel.contains(char::is_control) || self.known.iter().any(same) {
             return false;
         }
-        self.known
-            .push((rel.to_owned(), name.map(str::to_owned), calls));
+        self.known.push(KnownTest {
+            rel: rel.to_owned(),
+            name: name.map(str::to_owned),
+            calls,
+            via,
+        });
         true
     }
 
     /// Takes each test `graph` names, all direct.
     pub(super) fn add_graph(&mut self, graph: &SymbolGraph) {
         for edge in &graph.tests {
-            self.add(&edge.path, edge.symbol.as_deref(), 1);
+            self.add(&edge.path, edge.symbol.as_deref(), 1, Vec::new());
         }
     }
 
     /// Finds the tests that reach any of `seeds` through its callers and, where that and the tests already known come
-    /// to fewer than [`FEW_TESTS`], the test files that by name are those of `files`. Returns a line of each kind found:
-    /// `indirect tests:` with the way to each, the hubs the search stopped at, and `nearby tests`. A direct test gets
-    /// no line, since the graph's own names it.
+    /// to fewer than [`FEW_TESTS`], the test files that by name are those of `files`. Returns the lines of those found,
+    /// `indirect tests:` with the way to each and `nearby tests`, then the line of the hubs the search stopped at, which
+    /// names every file that proves one. A direct test gets no line, since the graph's own names it.
     pub(super) fn reach(
         &mut self,
         search: &WorkspaceCodeSearch,
@@ -81,24 +103,19 @@ impl VerifyTests {
         files: &[&str],
         under: &str,
         scope: &Scope<'_>,
-    ) -> String {
+    ) -> [(String, Provenance); 2] {
         let allow = |rel: &str| scope.allows(search, rel);
-        let report = search.reaching_tests(seeds, MAX_REACHING_TESTS, allow);
-        let on_the_way = report
-            .tests
-            .iter()
-            .flat_map(|t| once(&t.path).chain(t.via.iter().map(|hop| &hop.path)));
-        let hubs = report.stopped_hubs.iter().map(|hub| &hub.path);
-        scope.confirm(search, on_the_way.chain(hubs).map(String::as_str));
+        let confirm = |rels: &[&str]| {
+            scope.confirm(search, rels.iter().copied());
+            rels.iter().map(|rel| scope.read_back_ok(rel)).collect()
+        };
+        let report = search.reaching_tests(seeds, MAX_REACHING_TESTS, allow, confirm);
 
         let mut indirect = Vec::new();
         for test in &report.tests {
-            let reads_back = scope.read_back_ok(&test.path)
-                && test.via.iter().all(|hop| scope.read_back_ok(&hop.path));
-            if !reads_back || !self.add(&test.path, test.symbol.as_deref(), test.hop) {
-                continue;
-            }
-            if test.via.is_empty() {
+            let ways: BTreeSet<&String> = test.via.iter().map(|hop| &hop.path).collect();
+            let via: Vec<String> = ways.into_iter().cloned().collect();
+            if !self.add(&test.path, test.symbol.as_deref(), test.hop, via) || test.via.is_empty() {
                 continue;
             }
             indirect.push(scope.capture(|| {
@@ -120,9 +137,12 @@ impl VerifyTests {
         let stopped: Vec<(String, Provenance)> = report
             .stopped_hubs
             .iter()
-            .filter(|hub| scope.read_back_ok(&hub.path))
+            .take(MAX_STOPPED_HUBS)
             .map(|hub| {
                 scope.capture(|| {
+                    for caller in &hub.called_from {
+                        scope.note(PathRole::Via, caller);
+                    }
                     let shown = scope.shown(PathRole::Via, under, &hub.path);
                     format!("{} ({shown})", hub.symbol)
                 })
@@ -134,19 +154,27 @@ impl VerifyTests {
             .map(|rel| scope.capture(|| scope.shown(PathRole::Evidence, under, rel)))
             .collect();
 
-        let mut lines = String::new();
-        for (label, items, limit) in [
-            ("indirect tests: ", indirect, 2 * LINE_BYTES),
-            ("  not followed past widely called: ", stopped, LINE_BYTES),
-            ("nearby tests (by file name alone): ", nearby, LINE_BYTES),
-        ] {
-            if !items.is_empty() {
-                let (line, provenance) = bounded_list(label, &items, 0, limit);
-                scope.absorb(provenance);
-                lines.push_str(&line);
-            }
-        }
-        lines
+        let line = |label: &str, items: &[(String, Provenance)], hidden, limit| match items {
+            [] => Default::default(),
+            _ => bounded_list(label, items, hidden, limit),
+        };
+        let (mut found, mut provenance) = line("indirect tests: ", &indirect, 0, 2 * LINE_BYTES);
+        let (beside, paths) = line(
+            "nearby tests (by file name alone): ",
+            &nearby,
+            0,
+            LINE_BYTES,
+        );
+        found.push_str(&beside);
+        provenance.absorb(paths);
+        let hidden = report.stopped_hubs.len() - stopped.len();
+        let hubs = line(
+            "  not followed past widely called: ",
+            &stopped,
+            hidden,
+            LINE_BYTES,
+        );
+        [(found, provenance), hubs]
     }
 
     /// Where fewer than [`FEW_TESTS`] are known, takes the test files that by name are those of `files`, and returns
@@ -164,10 +192,10 @@ impl VerifyTests {
         let mut found: Vec<String> = files
             .into_iter()
             .flat_map(|rel| search.nearby_tests(rel, FEW_TESTS, |at| scope.allows(search, at)))
-            .filter(|at| !self.known.iter().any(|(known, ..)| known == at))
+            .filter(|at| !self.known.iter().any(|known| known.rel == *at))
             .collect();
         scope.confirm(search, found.iter().map(String::as_str));
-        found.retain(|at| scope.read_back_ok(at) && self.add(at, None, BY_NAME_ALONE));
+        found.retain(|at| scope.read_back_ok(at) && self.add(at, None, BY_NAME_ALONE, Vec::new()));
         found.truncate(FEW_TESTS);
         found
     }
@@ -182,11 +210,11 @@ impl VerifyTests {
         let mut targets: Vec<VerifyTarget> = self
             .known
             .iter()
-            .filter_map(|(rel, name, _)| {
+            .filter_map(|known| {
                 Some(VerifyTarget {
-                    ecosystem: ecosystem_of(rel)?,
-                    rel_path: rel.clone(),
-                    test_name: name.clone(),
+                    ecosystem: ecosystem_of(&known.rel)?,
+                    rel_path: known.rel.clone(),
+                    test_name: known.name.clone(),
                 })
             })
             .collect();
@@ -264,6 +292,13 @@ impl VerifyTests {
                 .flat_map(|command| &command.targets)
             {
                 scope.note(PathRole::Evidence, &target.rel_path);
+                // Only the callers in between say that an indirect test verifies anything.
+                let same = |known: &&KnownTest| {
+                    known.rel == target.rel_path && known.name == target.test_name
+                };
+                for via in self.known.iter().filter(same).flat_map(|known| &known.via) {
+                    scope.note(PathRole::Via, via);
+                }
             }
             // The reports that ordered the commands and the manifests that named their runners.
             for report in index.reports() {
@@ -287,8 +322,8 @@ impl VerifyTests {
         let runs = |rel: &str| command.targets.iter().any(|t| t.rel_path == rel);
         self.known
             .iter()
-            .filter(|(rel, ..)| runs(rel))
-            .map(|(.., calls)| *calls)
+            .filter(|known| runs(&known.rel))
+            .map(|known| known.calls)
             .min()
             .unwrap_or(BY_NAME_ALONE)
     }

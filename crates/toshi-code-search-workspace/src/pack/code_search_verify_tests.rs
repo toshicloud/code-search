@@ -35,6 +35,28 @@ fn ask(files: &[(String, String)], args: &CodeSearchArgs, policy: Option<&ReadPo
     .expect("answered")
 }
 
+/// `args` answered over `files` with `diff` as the working tree's changes.
+fn ask_diff(files: &[(String, String)], diff: &str, max_bytes: Option<usize>) -> Done {
+    let history = Arc::new(InMemoryGitHistory::new());
+    history.set_working_diff("/w", diff);
+    let search = RwLock::new(Index::new("/w").expect("a root").with_git_history(history));
+    let args = CodeSearchArgs {
+        diff: Some("working".to_owned()),
+        max_bytes,
+        ..CodeSearchArgs::default()
+    };
+    run_code_search(
+        &search,
+        &CodeSearchCache::default(),
+        &args,
+        &MemFs::from_owned(files),
+        "s",
+        None,
+        Some("/w"),
+    )
+    .expect("answered")
+}
+
 fn line_of<'t>(text: &'t str, label: &str) -> &'t str {
     text.lines()
         .find(|line| line.starts_with(label))
@@ -209,6 +231,116 @@ fn a_hub_on_the_way_is_named_and_not_followed() {
         done.text
     );
     assert!(!done.text.contains("test_far"), "{}", done.text);
+    // Every file that proves it a hub is named with it.
+    let callers = named(&done)
+        .into_iter()
+        .filter(|path| path.starts_with("app/user_") || *path == "app/top.py")
+        .count();
+    assert!(callers >= 21, "{callers}: {:?}", named(&done));
+}
+
+#[test]
+fn a_caller_that_no_longer_reads_back_makes_no_hub() {
+    let mut all = chain();
+    all.retain(|(at, _)| at != "/w/tests/test_near.py");
+    let user =
+        |i| format!("from app.mid import mid_step\n\n\ndef user_{i}():\n    return mid_step()\n");
+    // With `top_step`, twenty callers that read back.
+    all.extend((0..19).map(|i| (format!("/w/app/user_{i:02}.py"), user(i))));
+    let absent = ask(&all, &traced("leaf_step"), None);
+    let refused = "/w/app/another_user.py";
+    all.push((refused.to_owned(), user(99)));
+    let mut index = WorkspaceCodeSearch::new("/w").expect("a root");
+    index
+        .index_workspace(&MemFs::from_owned(&all), None)
+        .expect("indexed");
+    let fs = MemFs::from_owned(&all).refusing_paths(&[refused]);
+    let (search, cache) = (RwLock::new(index), CodeSearchCache::default());
+    let services = CodeSearchServices::indexes(&search, &cache);
+    let done = run_code_search_with(services, &traced("leaf_step"), &fs, "s", None, Some("/w"))
+        .expect("answered");
+    assert!(!done.text.contains("not followed past"), "{}", done.text);
+    let line = line_of(&done.text, "indirect tests: ");
+    assert!(line.contains("test_far"), "{}", done.text);
+    assert_eq!(line, line_of(&absent.text, "indirect tests: "));
+    assert!(!named(&done).contains(&"app/another_user.py"));
+}
+
+#[test]
+fn a_verify_command_names_the_callers_that_led_to_its_test_even_shown_alone() {
+    let diff = "--- a/app/core.py\n+++ b/app/core.py\n@@ -1,2 +1,2 @@\n def leaf_step():\n-    return 0\n+    return 1\n";
+    let whole = ask_diff(&chain(), diff, None).text.len();
+    let mut alone = 0;
+    for cap in 256..whole {
+        let done = ask_diff(&chain(), diff, Some(cap));
+        if done.text.contains("pytest tests/test_far.py") && !done.text.contains("indirect tests: ")
+        {
+            alone += 1;
+            assert!(
+                named(&done).contains(&"app/top.py"),
+                "{cap}: {:?}",
+                named(&done)
+            );
+        }
+    }
+    assert!(
+        alone > 0,
+        "some cap has room for the commands and not for the way there"
+    );
+}
+
+#[test]
+fn what_verifies_one_changed_file_never_costs_another_its_place_under_the_callers_cap() {
+    let mut all = Vec::new();
+    let mut diff = String::new();
+    for f in 0..2 {
+        all.push((
+            format!("/w/app/part{f}.py"),
+            format!("def part_{f}():\n    return 1\n"),
+        ));
+        diff.push_str(&format!(
+            "--- a/app/part{f}.py\n+++ b/app/part{f}.py\n@@ -1,2 +1,2 @@\n def part_{f}():\n-    return 0\n+    return 1\n"
+        ));
+        for u in 0..4 {
+            all.push((
+                format!("/w/app/user{f}_{u}.py"),
+                format!("from app.part{f} import part_{f}\n\n\ndef user_{f}_{u}():\n    return part_{f}()\n"),
+            ));
+        }
+    }
+    let bare = ask_diff(&all, &diff, None).text;
+    for f in 0..2 {
+        all.push((
+            format!("/w/tests/test_far{f}.py"),
+            format!("from app.user{f}_0 import user_{f}_0\n\n\ndef test_far_{f}():\n    assert user_{f}_0()\n"),
+        ));
+    }
+    let whole = ask_diff(&all, &diff, None).text;
+    assert!(
+        whole.contains("test_far0.py") && whole.len() > bare.len() + 100,
+        "{whole}"
+    );
+    let both =
+        |text: &str| (0..2).all(|f| text.contains(&format!("app/part{f}.py [file blast radius")));
+    assert!(both(&bare) && !bare.contains("pytest"), "{bare}");
+    // Just room for both files is room for nothing else.
+    assert_eq!(ask_diff(&all, &diff, Some(bare.len())).text, bare);
+    for cap in bare.len()..=whole.len() {
+        let text = ask_diff(&all, &diff, Some(cap)).text;
+        assert!(both(&text) && text.len() <= cap, "{cap}: {text}");
+    }
+    for cap in 256..bare.len() {
+        let text = ask_diff(&all, &diff, Some(cap)).text;
+        assert!(
+            text.len() <= cap && text.contains("app/part0.py"),
+            "{cap}: {text}"
+        );
+        assert!(
+            text.ends_with(&format!("\n... (capped at {cap} bytes)")),
+            "{cap}: {text}"
+        );
+        assert!(!text.contains("truncated at"), "told of once: {text}");
+    }
 }
 
 #[test]

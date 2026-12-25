@@ -891,17 +891,19 @@ impl WorkspaceCodeSearch {
         }
         self.index.trait_dispatch(rel, symbol, caps, allow)
     }
-    /// The tests that reach any of `seeds` through at most three calls, nearest first, cut to `cap`.
+    /// The tests that reach any of `seeds` through at most three calls, nearest first, cut to `cap`; `confirm` says of
+    /// each path it is given whether its file still reads back.
     pub fn reaching_tests(
         &self,
         seeds: &[(String, SymbolDef)],
         cap: usize,
         allow: impl Fn(&str) -> bool,
+        confirm: impl Fn(&[&str]) -> Vec<bool>,
     ) -> ReachingTests {
         if self.gitignore_unreadable {
             return ReachingTests::default();
         }
-        self.index.reaching_tests(seeds, cap, allow)
+        self.index.reaching_tests(seeds, cap, allow, confirm)
     }
     /// The test files that by name and place are `rel`'s own, cut to `cap`.
     pub fn nearby_tests(&self, rel: &str, cap: usize, allow: impl Fn(&str) -> bool) -> Vec<String> {

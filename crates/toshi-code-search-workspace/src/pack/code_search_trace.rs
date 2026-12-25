@@ -232,6 +232,11 @@ impl<'a> Scope<'a> {
         self.read_back.borrow().get(rel) == Some(&true)
     }
 
+    /// Whether `rel` was asked about this answer and didn't read back.
+    fn refused(&self, rel: &str) -> bool {
+        self.read_back.borrow().get(rel) == Some(&false)
+    }
+
     /// Checks each of the workspace-relative `paths` not yet checked this answer through `fs` in one
     /// `verify_digests` batch, and keeps whether it holds the digest `search` holds for it; a file `search` has no
     /// digest for, and any status but `Same`, is `false`.
@@ -705,13 +710,11 @@ fn render_trace_defs(
     if count > 1 && options.direction != TraceDirection::Callees {
         // The indirect tests are found first, since their commands rank among the others, and shown last, where the
         // budget has room left for them.
-        let evidence = scope.capture(|| {
-            let files: Vec<&str> = verified.iter().map(|(rel, _)| rel.as_str()).collect();
-            tests.reach(search, &verified, &files, under, scope)
-        });
+        let files: Vec<&str> = verified.iter().map(|(rel, _)| rel.as_str()).collect();
+        let [evidence, hubs] = tests.reach(search, &verified, &files, under, scope);
         let commands = scope.capture(|| tests.commands(search, scope));
         let mut lead = "\n";
-        for (verify, provenance) in [commands, evidence] {
+        for (verify, provenance) in [commands, evidence, hubs] {
             if !verify.is_empty()
                 && fits(&text, &provenance)
                 && prefix.len() + prefix_sep + text.len() + 1 + verify.len() + trailer.len()
@@ -1029,15 +1032,16 @@ impl DefView<'_, '_> {
                 (headline, Default::default(), Default::default())
             }
         };
-        let (verify, indirect_tests) = if !callees_only && self.detail == Detail::Full {
-            let mut tests = VerifyTests::default();
-            tests.add_graph(&graph);
-            let seed = [(hit.path.clone(), symbol.clone())];
-            let indirect = scope.capture(|| tests.reach(search, &seed, &[&hit.path], under, scope));
-            (scope.capture(|| tests.commands(search, scope)), indirect)
-        } else {
-            Default::default()
-        };
+        let (verify, [indirect_tests, stopped_hubs]) =
+            if !callees_only && self.detail == Detail::Full {
+                let mut tests = VerifyTests::default();
+                tests.add_graph(&graph);
+                let seed = [(hit.path.clone(), symbol.clone())];
+                let reached = tests.reach(search, &seed, &[&hit.path], under, scope);
+                (scope.capture(|| tests.commands(search, scope)), reached)
+            } else {
+                Default::default()
+            };
         BlockFit::Ready(Box::new(Block {
             head,
             body,
@@ -1052,6 +1056,7 @@ impl DefView<'_, '_> {
             frontier_details: frontier_details.into(),
             verify: verify.into(),
             indirect_tests: indirect_tests.into(),
+            stopped_hubs: stopped_hubs.into(),
             graph,
         }))
     }
