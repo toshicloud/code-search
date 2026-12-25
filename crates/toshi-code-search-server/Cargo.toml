@@ -1,6 +1,6 @@
 [package]
 name = "toshi-code-search-server"
-version = "0.1.5"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,8 +17,8 @@ name = "toshi-code-search"
 path = "src/main.rs"
 
 [dependencies]
-toshi-code-search = { path = "../toshi-code-search", version = "0.1.2" }
-toshi-code-search-workspace = { path = "../toshi-code-search-workspace", version = "0.1.2" }
+toshi-code-search = { path = "../toshi-code-search", version = "0.2.0" }
+toshi-code-search-workspace = { path = "../toshi-code-search-workspace", version = "0.2.0" }
 libc = { workspace = true }
 toshi-dirfd = { workspace = true }
 toshi-safe-git = { workspace = true }
