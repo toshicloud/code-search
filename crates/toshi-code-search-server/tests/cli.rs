@@ -87,7 +87,7 @@ fn ping_reports_ok_version_and_protocol() {
     assert_eq!(reply["result"]["ok"], true);
     assert_eq!(reply["result"]["version"], VERSION);
     assert_eq!(reply["result"]["protocol"], u64::from(PROTOCOL_VERSION));
-    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 2);
 
     writeln!(stdin, r#"{{"id":2,"method":"shutdown","params":{{}}}}"#).expect("write shutdown");
     stdin.flush().expect("flush shutdown");

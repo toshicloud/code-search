@@ -426,7 +426,7 @@ mod unix {
             r#"#!/bin/sh
 IFS=':,' read -r key id field method params
 printf 'discard-me%080000dend-of-diagnostic\n' 0 >&2
-printf '{"id":%s,"result":{"ok":true,"protocol":2}}\n' "$id"
+printf '{"id":%s,"result":{"ok":true,"version":"0.1.5","protocol":1}}\n' "$id"
 "#,
         );
         let first = std::sync::atomic::AtomicBool::new(true);
@@ -451,6 +451,52 @@ printf '{"id":%s,"result":{"ok":true,"protocol":2}}\n' "$id"
     }
 
     #[test]
+    fn legacy_protocol_1_or_missing_protocol_is_rejected_before_prewarm() {
+        for ping_reply in [
+            r#"{"ok":true,"version":"0.1.5","protocol":1}"#,
+            r#"{"ok":true,"version":"0.1.5"}"#,
+        ] {
+            let folder = Folder::new();
+            let bin = folder.0.join("mock");
+            install(
+                &bin,
+                &format!(
+                    r#"#!/bin/sh
+while IFS=':,' read -r key id field method params; do
+    case "$method" in
+      '"ping"') printf '{{"id":%s,"result":{ping_reply}}}\n' "$id" ;;
+      '"prewarm"') : > "$0.prewarmed" ;;
+      '"shutdown"') exit 0 ;;
+    esac
+done
+"#
+                ),
+            );
+            let client = CodeSearchClient::new(move || Some(bin.clone()));
+            client.prewarm_scoped(&PrewarmRequest {
+                cwd: "/w".into(),
+                sandbox: Some(SandboxReadPolicy {
+                    read_denies: vec!["**/.env".into()],
+                    read_exceptions: vec![],
+                }),
+            });
+            // Follow with a synchronous search so the background supervisor finishes handshake.
+            let err = client
+                .search(&search_request("probe"), &|| false)
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Unavailable(ref msg) if msg.contains("incompatible toshi-code-search protocol")),
+                "{ping_reply}: {err:?}"
+            );
+            assert!(
+                !folder.0.join("mock.prewarmed").exists(),
+                "legacy server must never receive prewarm ({ping_reply})"
+            );
+            client.shutdown();
+        }
+    }
+
+    #[test]
     fn unresponsive_server_is_cancelled_at_the_request_deadline() {
         let folder = Folder::new();
         let bin = folder.0.join("mock");
@@ -459,7 +505,7 @@ printf '{"id":%s,"result":{"ok":true,"protocol":2}}\n' "$id"
             r#"#!/bin/sh
 while IFS=':,' read -r key id field method params; do
     case "$method" in
-      '"ping"') printf '{"id":%s,"result":{"ok":true}}\n' "$id" ;;
+      '"ping"') printf '{"id":%s,"result":{"ok":true,"protocol":2}}\n' "$id" ;;
       '"cancel"') : > "$0.cancel" ;;
       '"shutdown"') exit 0 ;;
     esac
@@ -493,7 +539,7 @@ set -eu
 result='{"outline":"fn greet"}'
 while IFS=':,' read -r key id field method params; do
     case "$method" in
-      '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.1.2","protocol":1}}\n' "$id"; continue ;;
+      '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.2.1","protocol":2}}\n' "$id"; continue ;;
       '"outline"')
         if [ ! -f "$0.once" ]; then : > "$0.once"; exit 0; fi
         [ "$params" = '"params":{"path":"lib.rs","content":"fn greet() {}","max_bytes":64}}' ] ;;
@@ -528,7 +574,7 @@ if [ "$(uname)" = Darwin ]; then parent=" --parent-pid $PPID"; else parent=; fi
 [ "$*" = "serve --idle-secs 120 --pool-capacity 3 --prewarm-max-bytes 33554432$parent" ]
 while IFS=':,' read -r key id field method params; do
     case "$method" in
-      '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.1.4","protocol":1}}\n' "$id" ;;
+      '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.2.1","protocol":2}}\n' "$id" ;;
       '"search"') printf '{"id":%s,"result":{"text":"configured","referenced_paths":[],"provenance":{"version":1,"complete":true,"blocks":[{"start":0,"end":10}]}},"error":null}\n' "$id" ;;
       '"shutdown"')
         printf '{"id":%s,"result":{"ok":true},"error":null}\n' "$id"
@@ -588,6 +634,7 @@ while IFS=':,' read -r key id field method params; do
       '"shutdown"')
         printf '{"id":%s,"result":{"ok":true},"error":null}\n' "$id"
         exit 0 ;;
+      '"ping"') result='{"ok":true,"version":"0.2.1","protocol":2}' ;;
       *) result='{"ok":true}' ;;
     esac
     printf '{"id":%s,"result":%s,"error":null}\n' "$id" "$result"

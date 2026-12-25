@@ -12,7 +12,10 @@ use crate::{ClientError, Pending, lock};
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Protocol version negotiated during the `ping` handshake.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Protocol 2 requires policy-scoped `prewarm`, `search`, and `git_snapshot` enforcement plus
+/// provenance-complete `search` replies, rejecting legacy `<=0.1.5` servers before any work starts.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// JSON-RPC error object returned inside [`RpcResponse`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

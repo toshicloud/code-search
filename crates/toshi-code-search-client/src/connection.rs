@@ -162,9 +162,11 @@ impl Connection {
             .map_err(|err| io::Error::other(format!("ping failed: {err}")))?
             .map_err(io::Error::other)?;
         let result = response.result.unwrap_or_default();
-        if let Some(protocol) = result.get("protocol")
-            && protocol.as_u64() != Some(u64::from(PROTOCOL_VERSION))
-        {
+        if result.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION)) {
+            let protocol = result
+                .get("protocol")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "missing".into());
             return Err(io::Error::other(format!(
                 "incompatible {} protocol {protocol}; expected {PROTOCOL_VERSION}",
                 self.config.binary_label
