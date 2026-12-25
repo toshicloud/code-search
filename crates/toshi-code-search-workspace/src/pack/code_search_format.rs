@@ -121,10 +121,12 @@ fn render_hits(
     let tracing = args.is_trace() || args.to.as_deref().is_some_and(|s| !s.trim().is_empty());
     // A pasted panic, traceback or stack trace is answered by its in-scope frames, in either mode; where none
     // resolves, it is searched as any query is.
+    let mut trace_header = None;
     let mut answer = if stacktrace::looks_like_stacktrace(&args.query)
-        && let Some(resolved) =
+        && let Some((resolved, header)) =
             stacktrace::format_stacktrace(search, &args.query, args.display_limit(), under, scope)
     {
+        trace_header = Some(header);
         resolved
     } else if args.mode.as_deref() == Some("slice") {
         let ((text, truncated), provenance) =
@@ -151,6 +153,7 @@ fn render_hits(
     };
     let (section, provenance) = scope
         .capture(|| contracts::format_query_contracts(search, &args.query, hits, under, scope));
+    let mut after_frames = 0;
     if let Some(section) = section {
         let budget = args.max_bytes.unwrap_or(if tracing {
             trace::TRACE_MAX_BYTES
@@ -171,9 +174,13 @@ fn render_hits(
                 answer.push_str("\n");
             }
             answer.push(section, provenance);
+            after_frames = 1;
         } else {
             answer.truncated = true;
         }
+    }
+    if let Some(header) = trace_header {
+        header.recount(&mut answer, after_frames, args.max_bytes);
     }
     if answer.is_empty() {
         let base = no_hits(&args.query);

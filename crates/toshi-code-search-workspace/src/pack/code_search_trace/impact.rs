@@ -347,6 +347,20 @@ fn unplaced(names: impl IntoIterator<Item = String>) -> Vec<(String, Provenance)
         .collect()
 }
 
+/// The `label` line of removed symbols that no surviving site is shown for, as a block naming the files they were
+/// removed from.
+fn removed_line<'a>(label: &str, removed: impl Iterator<Item = (&'a str, &'a str)>) -> Answer {
+    let names: Vec<(String, Provenance)> = removed
+        .map(|(name, path)| {
+            let mut provenance = Provenance::default();
+            provenance.note(PathRole::Primary, path);
+            (name.to_owned(), provenance)
+        })
+        .collect();
+    let (line, provenance) = bounded_list(label, &names, 0, LIST_BYTES);
+    Answer::of(line, provenance)
+}
+
 /// The text of the 1-based `line` of the indexed file `path`.
 pub(super) fn indexed_line(
     search: &WorkspaceCodeSearch,
@@ -893,7 +907,7 @@ pub(in crate::pack::code_search) fn removed_symbols(
         removed.used_by.truncate(DEFAULT_MAX_SITES_PER_SYMBOL);
         let unread = skipped.next().unwrap_or(true) && removed.used_by_total == 0;
         if unread {
-            unchecked.push(removed.name.clone());
+            unchecked.push((removed.name.clone(), removed.path.clone()));
         }
         !unread
     });
@@ -905,7 +919,8 @@ pub(in crate::pack::code_search) fn removed_symbols(
     let mut answer = removed_symbols_report(&report, under, scope);
     if !unchecked.is_empty() {
         let label = "  unchecked (confirm cap): ";
-        answer.push_str(&bounded_list(label, &unplaced(unchecked), 0, LIST_BYTES).0);
+        let unchecked = unchecked.iter().map(|(name, path)| (&**name, &**path));
+        answer.try_append(removed_line(label, unchecked));
     }
     let diff_paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
     let peers = search.also_changed_for_files_readable(
@@ -979,8 +994,8 @@ fn removed_symbols_report(report: &RemovedSymbolsReport, under: &str, scope: &Sc
         ));
     }
     if !clean.is_empty() {
-        let names = unplaced(clean.iter().map(|removed| removed.name.clone()));
-        answer.push_str(&bounded_list("  cleanly removed: ", &names, 0, LIST_BYTES).0);
+        let clean = clean.iter().map(|removed| (&*removed.name, &*removed.path));
+        answer.try_append(removed_line("  cleanly removed: ", clean));
     }
     answer
 }

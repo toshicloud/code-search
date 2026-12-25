@@ -411,6 +411,48 @@ fn python_go_and_node_traces_resolve_their_in_repo_frames() {
 }
 
 #[test]
+fn a_byte_cap_that_drops_frames_is_counted_in_the_header() {
+    let files = crash_site();
+    let search = indexed(&files);
+    let cache = CodeSearchCache::default();
+    let fs = MemFs::new(&files);
+    let trace = "RuntimeError: boom\n    at load (src/loader.rs:3:5)\n    at main (src/main.rs:2:5)\n    at loadUser (web/user.ts:3:15)\n    at main (web/main.ts:2:3)\n";
+    let ask = |max_bytes| {
+        let mut args = asked(trace, None, None);
+        args.max_bytes = max_bytes;
+        answer(
+            CodeSearchServices::indexes(&search, &cache),
+            &fs,
+            &args,
+            None,
+        )
+    };
+    let whole = ask(None);
+    assert!(
+        whole.starts_with("stacktrace: 4 resolved frame(s)\n"),
+        "{whole}"
+    );
+    let mut counts = std::collections::BTreeSet::new();
+    for cap in 200..=whole.len() {
+        let text = ask(Some(cap));
+        let shown = text
+            .lines()
+            .filter(|line| line.starts_with('#') && line.contains(':'))
+            .count();
+        let header = match 4 - shown {
+            0 => "stacktrace: 4 resolved frame(s)\n".to_owned(),
+            omitted => format!("stacktrace: {shown} resolved frame(s), {omitted} omitted\n"),
+        };
+        assert!(
+            text.starts_with(&header) && text.len() <= cap,
+            "{cap}: {text}"
+        );
+        counts.insert(shown);
+    }
+    assert!(counts.len() > 2, "{counts:?}");
+}
+
+#[test]
 fn a_frame_outside_the_prefix_is_dropped_and_a_trace_with_none_in_scope_is_searched() {
     let files = crash_site();
     let search = indexed(&files);
@@ -487,6 +529,7 @@ fn a_frame_whose_file_does_not_read_back_as_indexed_is_counted_never_shown() {
     let trace = "TypeError: x\n    at load (src/loader.rs:3:5)\n    at main (src/main.rs:2:5)\n    at loadUser (web/user.ts:3:1)\n";
     let text = stacktrace::format_stacktrace(&search, trace, 10, "", &scope)
         .expect("one frame resolves")
+        .0
         .text();
     assert!(
         text.starts_with("stacktrace: 1 resolved frame(s), dropped: 2 unreadable\n"),

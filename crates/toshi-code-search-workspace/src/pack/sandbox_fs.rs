@@ -6,7 +6,6 @@ use crate::glob::fold_path;
 pub use crate::policy::MatchMode;
 use crate::policy::{LexicalReadPolicy, read_lists_digest};
 use crate::{FsError, FsErrorKind};
-use toshi_code_search::engine::is_denied_secret_path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadPolicy {
@@ -160,25 +159,15 @@ pub fn policy_partition(policy: Option<&ReadPolicy>) -> Option<String> {
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Whether every file name the deny `entry` can match is one no index ever takes ([`is_denied_secret_path`]), so it
-/// hides nothing a census of the index would otherwise have read.
-fn only_covers_secret_names(entry: &str) -> bool {
-    let name = entry.rsplit('/').next().unwrap_or(entry);
-    !name.is_empty()
-        && !name.contains("**")
-        && ["", "x", ".x", "x.rs"]
-            .iter()
-            .all(|probe| is_denied_secret_path(&name.replace('*', probe)))
-}
-
 /// Whether `policy` could keep a file at or below the absolute `folder` out of the index. Told from the read lists
-/// alone, so it answers the same whether or not such a file exists and is no oracle for one.
+/// alone, so it answers the same whether or not such a file exists and is no oracle for one. A deny of a name no index
+/// takes (`**/.env`, `private.key`) counts too: it may be a folder's, and then hides the sources in it.
 pub fn policy_may_withhold_below(policy: Option<&ReadPolicy>, folder: &str) -> bool {
     let folder = folder.trim_end_matches('/');
     policy.is_some_and(|policy| {
         policy.read_denies.iter().any(|raw| {
             let entry = raw.trim();
-            if entry.is_empty() || only_covers_secret_names(entry) {
+            if entry.is_empty() {
                 return false;
             }
             let literal = match entry.find('*') {
@@ -344,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_may_withhold_only_where_a_deny_reaches_names_the_index_would_take() {
+    fn a_policy_may_withhold_wherever_a_deny_reaches_even_by_a_secret_name() {
         let may = |deny: &str| {
             let policy = ReadPolicy {
                 read_denies: vec![deny.to_owned()],
@@ -361,16 +350,18 @@ mod tests {
             "**/private/**",
             "**/*.rs",
             "**/id_rsa*",
+            // Each may name a folder with sources in it.
+            "**/.env",
+            "**/*.env.*",
+            "**/*.pem",
+            "/w/repo/private.key",
         ] {
             assert!(may(reaches), "{reaches}");
         }
         for harmless in [
             "/home/u/.ssh/**",
             "/w/repository/**",
-            "**/.env",
-            "**/.env.*",
-            "**/*.env.*",
-            "**/*.pem",
+            "/w/repository/private.key",
             "",
         ] {
             assert!(!may(harmless), "{harmless}");

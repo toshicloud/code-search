@@ -129,6 +129,7 @@ pub trait GitHistoryProvider: Send + Sync {
 
     /// [`GitHistoryProvider::unified_diff_spec`] without the record of any path `allow` refuses. A provider that
     /// bounds the diff's size overrides this to leave those paths out first, so they never displace a readable one.
+    /// `allow` takes names relative to the workspace, and may be asked of one above it (`../.gitattributes`).
     fn unified_diff_readable(
         &self,
         workspace_root: &str,

@@ -320,6 +320,14 @@ pub(super) fn format_route(
     } else {
         to
     };
+    // A hint that is repeated names the files that confirm it, whether or not a route then shows them.
+    for (query, confirmed) in [(from, &sources), (to, &targets)] {
+        if split_hint(query).0.is_some() {
+            for loc in confirmed {
+                scope.note(PathRole::Via, &loc.path);
+            }
+        }
+    }
     let mut out = format!(
         "route: {} -> {} ",
         clip(from, LINE_BYTES),
@@ -501,6 +509,39 @@ mod tests {
         );
         assert!(trace(src, "missing", "a").contains("source not found"));
         assert!(trace(src, "a", "missing").contains("target not found"));
+    }
+
+    #[test]
+    fn a_repeated_hint_names_its_file_even_where_the_other_endpoint_is_missing() {
+        let fs = MemFs::new(&[
+            ("/w/src/lib.rs", "fn existing() {}\n"),
+            ("/w/src/far.rs", "fn far() {}\n"),
+        ]);
+        let mut search = WorkspaceCodeSearch::new("/w").unwrap();
+        search.index_workspace(&fs, None).unwrap();
+        let scope = Scope::new(None, &[], None, &fs);
+        let named = |from: &str, to: &str| {
+            let (text, provenance) = scope.capture(|| format_route(&search, from, to, "", &scope));
+            let mut paths: Vec<String> = provenance.paths().map(str::to_owned).collect();
+            paths.sort();
+            paths.dedup();
+            (text, paths)
+        };
+        for (from, to) in [
+            ("src/lib.rs::existing", "missing"),
+            ("missing", "src/lib.rs::existing"),
+            ("lib.rs::existing", "src/gone.rs::missing"),
+        ] {
+            let (text, paths) = named(from, to);
+            assert!(
+                text.contains("lib.rs::existing") && text.contains("not found"),
+                "{text}"
+            );
+            assert_eq!(paths, ["src/lib.rs"], "{text}");
+        }
+        // Nothing of the file is repeated for a bare name.
+        let (text, paths) = named("existing", "missing");
+        assert!(paths.is_empty() && !text.contains("lib.rs"), "{text}");
     }
 
     #[test]

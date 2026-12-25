@@ -352,6 +352,7 @@ fn a_policy_that_may_hide_a_caller_never_certifies_completeness() {
         repo.write("lib.rs", "pub fn lonely() {}\n");
     }
     denied.write("private/caller.rs", "pub fn calls() { lonely() }\n");
+    denied.write("private.key/caller.rs", "pub fn calls() { lonely() }\n");
     let ask = |repo: &TempRepo, sandbox| {
         Host::new()
             .ask(
@@ -361,15 +362,25 @@ fn a_policy_that_may_hide_a_caller_never_certifies_completeness() {
             )
             .text
     };
-    let hidden = ask(&denied, deny(&["private/**"]));
-    assert!(hidden.contains("caller_check: partial"), "{hidden}");
-    assert_eq!(
-        hidden,
-        ask(&absent, deny(&["private/**"])),
-        "no oracle for the hidden file"
-    );
+    // A secret file's name may be a folder's, with sources in it.
+    for denies in [
+        &["private/**", "private.key/**"][..],
+        &["private/**", "private.key"],
+        &["private.key"],
+        &["**/*.key"],
+    ] {
+        let hidden = ask(&denied, deny(denies));
+        assert!(hidden.contains("caller_check: partial"), "{hidden}");
+        if denies.len() == 2 {
+            assert_eq!(
+                hidden,
+                ask(&absent, deny(denies)),
+                "no oracle for the hidden file"
+            );
+        }
+    }
     // A deny that can reach nothing here voids no proof.
-    let proven = ask(&absent, deny(&["/elsewhere/**", "**/.env"]));
+    let proven = ask(&absent, deny(&["/elsewhere/**"]));
     assert!(proven.contains("caller_check: complete"), "{proven}");
 }
 
