@@ -260,6 +260,7 @@ fn full_node_budget_drops_the_last_branch_and_reports_truncation() {
                 line,
                 is_call: true,
                 is_in_test: false,
+                is_implements: false,
             }));
     };
     define(

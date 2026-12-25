@@ -238,11 +238,15 @@ pub(super) fn render_ranked(
     };
     let total = hits.len();
     let tests = hits.iter().filter(|hit| hit.is_test_file).count();
-    let down_ranked = if !wants_tests && tests > 0 {
-        "; tests down-ranked"
-    } else {
-        ""
-    };
+    let mut down_ranked = String::new();
+    if !wants_tests && tests > 0 {
+        down_ranked.push_str("; tests down-ranked");
+    }
+    // Counted over the hits themselves, each in scope and read back, so no file the asker can't read shows in it.
+    let demoted = hits.iter().filter(|hit| hit.demoted).count();
+    if demoted > 0 {
+        down_ranked.push_str(&format!("; {demoted} generated or fixture down-ranked"));
+    }
     let summary = |shown: usize| {
         let prod = total - tests;
         format!("Showing {shown} of {total} matches ({prod} prod, {tests} test{down_ranked}).")
@@ -390,12 +394,13 @@ pub(super) fn render_ranked(
             0 => String::new(),
             lines => format!(" (file: {lines} lines)"),
         };
+        let tag = search.doc_class(&hit.path).tag();
         let make_header = |s: usize, e: usize| {
             format!(
                 "{}\n",
                 clip(
                     &format!(
-                        "{shown}:{s}-{e} (score {:.2}){file_lines} [{}]",
+                        "{shown}:{s}-{e} (score {:.2}){file_lines}{tag} [{}]",
                         hit.score,
                         symbols.join(", ")
                     ),
@@ -942,9 +947,10 @@ fn format_auto_locate(
                     .first()
                     .and_then(|symbol| seed_of(search, &hit.path, symbol));
                 let raw_header = format!(
-                    "{}:{start}-{shown_end} (score {:.2}){file_lines}{symbols_part}",
+                    "{}:{start}-{shown_end} (score {:.2}){file_lines}{}{symbols_part}",
                     shown_path(under, &hit.path),
-                    hit.score
+                    hit.score,
+                    search.doc_class(&hit.path).tag()
                 );
                 let header = clip(&raw_header, LINE_BYTES);
                 let block = format!("{header}\n{body}\n");

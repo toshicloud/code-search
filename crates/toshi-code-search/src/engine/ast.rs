@@ -84,6 +84,10 @@ pub struct RefSite {
     pub line: usize,
     pub is_call: bool,
     pub is_in_test: bool,
+    /// The enclosing type or `impl` block declares that it implements or extends the target: `Handler` in
+    /// `impl Handler for Foo`, `class Foo implements Handler` or `class Foo(Handler)`.
+    #[serde(default)]
+    pub is_implements: bool,
 }
 
 /// Everything one file yields, in document order.
@@ -310,6 +314,7 @@ fn analyze_sfc_checked(path: &str, content: &str) -> (AstFileAnalysis, bool) {
             line: comp.line,
             is_call: true,
             is_in_test: file_test,
+            is_implements: false,
         });
     }
 
@@ -464,6 +469,8 @@ pub(super) struct RefHit {
     pub receiver: Recv,
     pub line: usize,
     pub is_call: bool,
+    /// The enclosing definition declares that it implements or extends the target.
+    pub implements: bool,
 }
 
 /// The references at one node, the node ids whose subtrees the walker skips, and whether it descends.
@@ -682,6 +689,7 @@ impl Walker {
             line: hit.line,
             is_call: hit.is_call,
             is_in_test: self.in_test(),
+            is_implements: hit.implements,
         });
     }
 }

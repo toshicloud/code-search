@@ -87,6 +87,7 @@ fn doc<'a>(doc_id: u32, path: &'a str, content: &'a str) -> ShardDocInput<'a> {
         field_lens: [1, 0, 2, 0, 3],
         is_test_file: false,
         body_truncated: false,
+        class: Default::default(),
         fallback_symbols: &[],
         fallback_symbol_is_test: &[],
     }
@@ -232,6 +233,7 @@ fn shard_of_a_live_index_matches_it_raw_and_deflated() {
             field_lens: [doc.prod_symbol_len, doc.test_symbol_len, doc.path_len, doc.doc_header_len, doc.body_len],
             is_test_file: doc.is_test_file,
             body_truncated: doc.body_truncated,
+            class: doc.class,
             fallback_symbols: &doc.fallback_symbols,
             fallback_symbol_is_test: &doc.fallback_symbol_is_test,
         }
@@ -540,7 +542,7 @@ fn shard_graph_open_refuses_every_malformed_part() {
     refuses(&good, "a receiver past the pool", |b| b[refs + 2] = 7);
     refuses(&good, "an enclosing symbol past its file", |b| b[refs + 3] = 3);
     refuses(&good, "redundant enclosing id", |b| b[refs + 3] = 0);
-    refuses(&good, "negative reference line", |b| b[refs + 4] = 4);
+    refuses(&good, "negative reference line", |b| b[refs + 4] = 1 << 3);
     refuses(&good, "non-monotonic symbol offsets", |b| put_u32(b, sym_offsets + 8, 11));
     refuses(&good, "symbol offsets not starting at 0", |b| put_u32(b, sym_offsets, 1));
     refuses(&good, "records under a doc with no graph", |b| b[bits] &= !0b10);
@@ -625,12 +627,12 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v8_shards_at_v9() {
-    assert_eq!(VERSION, 9);
-    let v9 = sample_with(graph_input());
-    assert!(open(v9.clone()).unwrap().compiler_edges().is_empty());
-    for version in [6, 7, 8] {
-        refuses(&v9, "old shard header", |b| put_u32(b, 8, version));
+fn shard_open_rejects_v6_through_v9_shards_at_v10() {
+    assert_eq!(VERSION, 10);
+    let v10 = sample_with(graph_input());
+    assert!(open(v10.clone()).unwrap().compiler_edges().is_empty());
+    for version in [6, 7, 8, 9] {
+        refuses(&v10, "old shard header", |b| put_u32(b, 8, version));
     }
 }
 

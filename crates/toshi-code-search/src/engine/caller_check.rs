@@ -4,8 +4,9 @@
 //! Each file naming the symbol (or an import alias of it) is parsed with tree-sitter, and every identifier naming
 //! it outside comments and string literals (but inside their interpolations) must be accounted for: the definition
 //! itself, an import, a call on a reported caller or test line, a definition of another symbol, or a call qualified
-//! by a different known container (one defined in an admitted file). Aliases follow imports and re-exports across
-//! admitted files. Any
+//! by a different known container (one defined in an admitted file) that can't dispatch to the symbol: a trait or
+//! base class its container implements always may, so a call through one stays open, reported or not. Aliases follow
+//! imports and re-exports across admitted files. Any
 //! other mention is an open site, tagged with why the static graph could not resolve it. A file no grammar parses
 //! that names the symbol stays open as a whole. The census is complete only when no site is open and at least one
 //! file was read; it never reads, counts or names a path the caller's `allow_path` rejects.
@@ -18,6 +19,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::ast::{AstLang, Ctx, ImportEntry, base_type_name, last_segment, start_line};
 use super::ast_langs;
+use super::compiler_edges::CompilerEdgeStore;
 use super::graph::{GraphView, SymbolGraph};
 use super::symbols::{SymbolDef, SymbolKind};
 #[cfg(test)]
@@ -80,7 +82,8 @@ const SELF_NAMES: &[&str] = &["self", "Self", "this", "cls"];
 /// Why a mention stays open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrontierReason {
-    /// A member call or access on a receiver whose type no static hint resolves.
+    /// A member call or access on a receiver whose type no static hint resolves, or a call through a trait or base
+    /// class that may dispatch to more than one definition.
     DynamicReceiver,
     /// Inside a macro, an error-recovered region, or a file no grammar parses.
     MacroOrUnparsed,
@@ -227,8 +230,10 @@ impl CallerCheckReport {
 /// Runs the census of `symbol`, defined in `path`, accounting mentions against `reported`. `allowed` is every
 /// path the caller's `allow_path` admits (the files read, counted and resolved against); `docs` is the path and
 /// content of each of them that can name the symbol, and a file left out of it must name neither the symbol nor an alias.
+/// `compiler_edges` only ever adds supertypes, so it can open a mention and never account for one.
 pub(super) fn census<'d>(
     graph: GraphView<'_>,
+    compiler_edges: Option<&CompilerEdgeStore>,
     path: &str,
     symbol: &SymbolDef,
     reported: &SymbolGraph,
@@ -246,8 +251,10 @@ pub(super) fn census<'d>(
     let reported = reported.callers.iter().chain(&reported.tests).map(|e| (e.path.as_str(), e.line)).collect();
     let extra = candidates::doc_extra_targets(graph, symbol, &docs);
     let method_containers = graph.method_containers(&symbol.name, &|p| allowed.contains(p));
+    let polymorphism = Polymorphism::of(&graph, compiler_edges, path, symbol, container, allowed);
     let make_census = || Census {
         graph, path, symbol, container, allowed, reported: &reported, doc_extra_targets: &extra,
+        polymorphism: &polymorphism,
         sig_slot: &sig_slot, target_sig: OnceCell::new(), doc_imports: OnceCell::new(),
         known_types: KnownTypeCache::new(&method_containers),
     };
@@ -336,6 +343,32 @@ impl FileScan {
     }
 }
 
+/// How a call on another type may still reach the symbol.
+#[derive(Default)]
+struct Polymorphism {
+    /// Every trait, interface and base class its container implements or extends.
+    supertypes: HashSet<String>,
+    /// It implements a trait's or interface's method, so a call on a receiver of unknown type may be to it or to any
+    /// other implementation.
+    is_trait_method: bool,
+}
+
+impl Polymorphism {
+    fn of(
+        graph: &GraphView<'_>, compiler_edges: Option<&CompilerEdgeStore>, path: &str, symbol: &SymbolDef,
+        container: Option<&str>, allowed: &HashSet<&str>,
+    ) -> Self {
+        let allow = |p: &str| allowed.contains(p);
+        let Some(container) = container.filter(|_| symbol.kind == SymbolKind::Function) else {
+            return Self::default();
+        };
+        Self {
+            supertypes: graph.supertype_names(compiler_edges, container, &allow),
+            is_trait_method: graph.seams(compiler_edges, path, symbol, &allow).is_open(),
+        }
+    }
+}
+
 /// The symbol under audit and what the census reads to account for a mention.
 struct Census<'a> {
     graph: GraphView<'a>,
@@ -351,6 +384,7 @@ struct Census<'a> {
     /// Receiver caches are per-thread; only imports are invalidated between files.
     doc_imports: OnceCell<Vec<ImportEntry>>,
     known_types: KnownTypeCache<'a>,
+    polymorphism: &'a Polymorphism,
 }
 
 /// Where a mention sits: after a receiver (`obj.parse`), after a path qualifier (`Foo::parse`), or bare.
@@ -482,21 +516,25 @@ impl Census<'_> {
         let (access, expr) = access(node);
         let qualifier = match access { Access::Member(q) | Access::Path(q) => q, Access::Bare => None };
         let receiver = qualifier.and_then(|q| self.receiver(ctx, doc_path, q, line));
-        // A call or reference on a different known container reaches that container's definition.
-        if let Some(r) = receiver.as_deref()
-            && Some(r) != self.container
-            && self.is_known_type(r)
-        {
+        let other = receiver.as_deref().filter(|r| Some(*r) != self.container && self.is_known_type(r));
+        // A call or reference on a different known container reaches that container's definition, unless it may
+        // dispatch to this one.
+        if other.is_some_and(|r| !self.may_dispatch(r)) {
             return MentionStatus::Accounted;
         }
         let call = is_call(node, expr);
-        if reported && (call || node.kind() == "type_identifier") { return MentionStatus::Accounted; }
+        // A reported edge says the call may reach the symbol, not that nothing else resolves it: through a trait it
+        // stays open.
+        let untyped = matches!(access, Access::Member(_)) && receiver.as_deref() != self.container;
+        let polymorphic = other.is_some() || (self.polymorphism.is_trait_method && call && untyped);
+        if reported && !polymorphic && (call || node.kind() == "type_identifier") { return MentionStatus::Accounted; }
         if set_aside::should_set_aside(ctx, node, expr, &access, call, sig(), self.symbol.kind) {
             return MentionStatus::SetAside;
         }
         MentionStatus::Open(match access {
             Access::Member(_) if call && receiver.is_some() && receiver.as_deref() == self.container => FrontierReason::UnaccountedCall,
             Access::Member(_) => FrontierReason::DynamicReceiver,
+            Access::Path(_) if polymorphic => FrontierReason::DynamicReceiver,
             _ if call || node.kind() == "type_identifier" => FrontierReason::UnaccountedCall,
             _ => FrontierReason::FunctionValue,
         })
@@ -504,6 +542,13 @@ impl Census<'_> {
 
     fn is_known_type(&self, name: &str) -> bool {
         self.known_types.is_known_type(&self.graph, self.allowed, name)
+    }
+
+    /// Whether a call on the known type `name` may reach the symbol: `name` is a supertype of its container, or it
+    /// inherits the symbol, having no definition of its own.
+    fn may_dispatch(&self, name: &str) -> bool {
+        self.polymorphism.supertypes.contains(name)
+            || self.container.is_some_and(|c| self.known_types.inherits(&self.graph, self.allowed, name, c))
     }
 
     /// The type a receiver or path qualifier names, with `self`/`this` and import aliases resolved, if static.
@@ -678,7 +723,7 @@ mod tests {
         let symbol = symbols.iter().find(|s| s.name == "audit").unwrap();
         let allowed = docs.iter().map(|d| d.0).collect();
         let graph = index.graph_view();
-        let parallel = census(graph, "lib.rs", symbol, &SymbolGraph::default(), &allowed, docs.iter().copied());
+        let parallel = census(graph, None, "lib.rs", symbol, &SymbolGraph::default(), &allowed, docs.iter().copied());
         assert!(target_names(graph, symbol, &allowed).contains(&"check".to_owned()));
         let slot = TargetSigSlot::default();
         slot.publish(set_aside::extract_target_sig("lib.rs", lib, symbol, None));
@@ -688,6 +733,7 @@ mod tests {
             graph, path: "lib.rs", symbol, container: None, allowed: &allowed, reported: &HashSet::new(),
             doc_extra_targets: &extra, sig_slot: &slot, target_sig: OnceCell::new(),
             doc_imports: OnceCell::new(), known_types: KnownTypeCache::new(&containers),
+            polymorphism: &Polymorphism::default(),
         };
         docs.sort_unstable_by_key(|d| d.0);
         let mut scans: Vec<_> = docs.iter().map(|_| FileScan::default()).collect();
@@ -713,7 +759,7 @@ mod tests {
         docs.extend([("a.rs", large.as_str()), ("b.txt", "audit\naudit"), ("call.rs", "fn run() { audit(); }")]);
         let allowed: HashSet<_> = docs.iter().map(|d| d.0).chain(["lib.rs"]).collect();
         let graph = index.graph_view();
-        let parallel = census(graph, "lib.rs", symbol, &reported, &allowed, docs.iter().copied());
+        let parallel = census(graph, None, "lib.rs", symbol, &reported, &allowed, docs.iter().copied());
         let slot = TargetSigSlot::default();
         slot.publish(TargetSig::default());
         let containers = graph.method_containers(&symbol.name, &|p| allowed.contains(p));
@@ -729,6 +775,7 @@ mod tests {
             allowed: &allowed,
             doc_imports: OnceCell::new(),
             known_types: KnownTypeCache::new(&containers),
+            polymorphism: &Polymorphism::default(),
         };
         docs.sort_unstable_by_key(|d| d.0);
         let mut scans: Vec<_> = docs.iter().map(|_| FileScan::default()).collect();

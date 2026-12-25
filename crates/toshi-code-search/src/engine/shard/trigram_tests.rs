@@ -27,6 +27,7 @@ fn bytes(texts: &[&str], customize: impl FnOnce(&mut [ShardDocInput<'_>])) -> Ve
             field_lens: [0; FIELD_COUNT],
             is_test_file: false,
             body_truncated: false,
+            class: Default::default(),
             fallback_symbols: &[],
             fallback_symbol_is_test: &[],
         })

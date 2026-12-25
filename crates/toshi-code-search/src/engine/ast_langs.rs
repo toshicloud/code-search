@@ -567,11 +567,37 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
         (_, "extends_clause") => {
             if let Some(v) = child("value") {
                 callee_hit(ctx, v, false, &mut out);
+                mark_implements(node.parent().and_then(|heritage| heritage.parent()), &mut out);
             }
         }
         (AstLang::JavaScript, "class_heritage") => {
             if let Some(v) = node.named_child(0) {
                 callee_hit(ctx, v, false, &mut out);
+                mark_implements(node.parent(), &mut out);
+            }
+        }
+        (AstLang::Rust, "impl_item") => {
+            // `impl !Send for Foo` says Foo does not implement it.
+            let mut cursor = node.walk();
+            if !node.children(&mut cursor).any(|c| c.kind() == "!") {
+                supertype_hits(ctx, child("trait"), node, &mut out);
+            }
+        }
+        (lang, "implements_clause" | "extends_type_clause") if lang.is_js_family() => {
+            let owner = match node.kind() {
+                "implements_clause" => node.parent().and_then(|heritage| heritage.parent()),
+                _ => node.parent(),
+            };
+            let mut cursor = node.walk();
+            supertype_hits(ctx, node.named_children(&mut cursor), owner.unwrap_or(node), &mut out);
+        }
+        (AstLang::Java, "superclass") => {
+            supertype_hits(ctx, node.named_child(0), node.parent().unwrap_or(node), &mut out);
+        }
+        (AstLang::Java, "super_interfaces" | "extends_interfaces") => {
+            if let Some(list) = node.named_child(0) {
+                let mut cursor = list.walk();
+                supertype_hits(ctx, list.named_children(&mut cursor), node.parent().unwrap_or(node), &mut out);
             }
         }
         (AstLang::Python, "call") => {
@@ -584,6 +610,7 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
             for base in node.named_children(&mut cursor) {
                 callee_hit(ctx, base, false, &mut out);
             }
+            mark_implements(node.parent(), &mut out);
         }
         (AstLang::Java, "method_invocation") => {
             if let Some(name) = child("name") {
@@ -593,15 +620,8 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
         (AstLang::Rust, "struct_expression") | (AstLang::Go, "composite_literal") | (AstLang::Java, "object_creation_expression") => {
             if let Some(t) = child("name").or_else(|| child("type")) {
                 type_hit(ctx, t, true, &mut out, 0);
-                // Only the constructed name is consumed here; its type arguments are still usages.
-                let name = match t.kind() {
-                    "generic_type" | "generic_type_with_turbofish" => {
-                        t.child_by_field_name("type").or_else(|| t.named_child(0)).unwrap_or(t)
-                    }
-                    _ => t,
-                };
                 if !out.hits.is_empty() {
-                    out.skip.push(name.id());
+                    out.skip.push(generic_base(t).id());
                 }
             }
         }
@@ -627,6 +647,39 @@ pub(super) fn references(ctx: &Ctx<'_>, node: Node<'_>, parent: &str, field: Opt
     out
 }
 
+/// The type a generic one applies, or the type itself: only its name is consumed by a hit, its arguments are still
+/// usages.
+fn generic_base(node: Node<'_>) -> Node<'_> {
+    match node.kind() {
+        "generic_type" | "generic_type_with_turbofish" => {
+            node.child_by_field_name("type").or_else(|| node.named_child(0)).unwrap_or(node)
+        }
+        _ => node,
+    }
+}
+
+/// Marks every hit as a supertype `owner` declares. A class expression has no name, so what encloses it is not the
+/// type that does the implementing, and its bases stay plain references.
+fn mark_implements(owner: Option<Node<'_>>, out: &mut RefOut) {
+    let declares = owner.is_some_and(|n| n.kind() == "impl_item" || n.child_by_field_name("name").is_some() && n.kind() != "class");
+    for hit in &mut out.hits {
+        hit.implements = declares;
+    }
+}
+
+/// Each of `types` as a supertype `owner` declares, its name consumed.
+fn supertype_hits<'t>(ctx: &Ctx<'_>, types: impl IntoIterator<Item = Node<'t>>, owner: Node<'t>, out: &mut RefOut) {
+    for node in types {
+        let before = out.hits.len();
+        type_hit(ctx, node, false, out, 0);
+        if out.hits.len() > before {
+            out.skip.push(generic_base(node).id());
+        }
+    }
+    out.hits.retain(|h| !matches!(h.receiver, Recv::None) || typeflow::is_type_name(ctx.lang, &h.target));
+    mark_implements(Some(owner), out);
+}
+
 /// A Rust value or pattern path such as `Enum::Variant`: a capitalized name below a capitalized type. A callee is
 /// read by its call, and a longer path's inner segments name no value.
 fn is_variant_path(ctx: &Ctx<'_>, node: Node<'_>, parent: &str) -> bool {
@@ -647,6 +700,7 @@ fn hit(ctx: &Ctx<'_>, name: Node<'_>, receiver: Recv, is_call: bool, out: &mut R
         receiver,
         line: start_line(name),
         is_call,
+        implements: false,
     });
 }
 

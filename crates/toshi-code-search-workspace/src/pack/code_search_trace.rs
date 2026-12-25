@@ -7,19 +7,17 @@
 //! the call may not see is never named. Each graph edge's file must also read back through the asking session's
 //! backend as indexed ([`Scope::read_back`]), so an edge another backend's walk left in a shared index is never named.
 //!
-//! Where the answer's scope is the whole workspace, the tests a graph names get their verify commands, ordered by
-//! the reports on disk ([`verify_lines`]). Transitive edges are in [`depth`], blast-radius and removed-symbol views in [`impact`].
+//! The tests that reach a definition, directly or through its callers, are named with the commands that run them
+//! ([`verify`]). Transitive edges are in [`depth`], blast-radius and removed-symbol views in [`impact`].
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
-use crate::FsError;
 use crate::ReadPolicy;
 
-use super::super::fs::{Contents, DigestStatus, Fs, Stat};
+use super::super::fs::{DigestStatus, Fs};
 
-use super::super::path;
 use super::DiffSource;
 use super::glob::CompiledGlobFilter;
 use super::{
@@ -33,7 +31,7 @@ use crate::code_search::{
 use crate::pack::provenance::{
     Answer, MAX_REFERENCED_PATHS, PathRole, Provenance, Recorder, RenderedBlock, distinct_paths,
 };
-use crate::test_reports::{self, Ecosystem, TestReportCache, TestReportIndex, VerifyTarget};
+use crate::test_reports::{TestReportCache, TestReportIndex};
 use toshi_code_search::engine::is_denied_secret_path;
 
 #[path = "code_search_trace/depth.rs"]
@@ -53,8 +51,8 @@ use frontier::{
 #[path = "code_search_trace/impact.rs"]
 pub(super) mod impact;
 use impact::{
-    Block, Detail, callers_line_len, def_hit, file_impact, impls_line, looks_like_unified_diff,
-    removed_symbols,
+    Block, Detail, callers_line_len, def_hit, dispatch_lines, file_impact, impls_line,
+    looks_like_unified_diff, removed_symbols,
 };
 #[path = "code_search_trace/rank.rs"]
 mod rank;
@@ -65,9 +63,10 @@ mod routes;
 #[path = "code_search_trace/snippets.rs"]
 mod snippets;
 use snippets::{SnippetLimits, pack_trace_snippets};
-
-/// Most verify commands one graph's tests are shown with.
-const MAX_VERIFY_COMMANDS: usize = 3;
+#[path = "code_search_trace/verify.rs"]
+mod verify;
+pub(super) use verify::verify_lines;
+use verify::{MAX_VERIFY_COMMANDS, VerifyTests, ecosystem_of};
 
 /// Bytes kept after a definition's footer in `mode: "trace"` for its inline call sites, uncertainty-first
 /// context snippets, and `caller_check:` headline together: compact call sites reserve room first,
@@ -81,7 +80,7 @@ const DEFS_PER_TOKEN: usize = 2;
 /// Most bytes one `mode: "trace"` answer spends; a definition past it is a one-line stub. A multi-definition
 /// answer keeps [`TRACE_TRAILER_BYTES`] of it for its merged verify commands and notes.
 pub(crate) const TRACE_MAX_BYTES: usize = 12_000;
-const TRACE_TRAILER_BYTES: usize = (MAX_VERIFY_COMMANDS + 2) * LINE_BYTES;
+const TRACE_TRAILER_BYTES: usize = (MAX_VERIFY_COMMANDS + 4) * LINE_BYTES;
 /// What a definition past the budget is shown as, after its header cut to [`LINE_BYTES`].
 const STUB_NOTE: &str = " — omitted (budget); trace individually\n";
 const STUB_BYTES: usize = 1 + LINE_BYTES + STUB_NOTE.len();
@@ -119,7 +118,7 @@ pub(crate) struct Scope<'a> {
     pub(crate) fs: &'a dyn Fs,
     /// Per answer, whether each edge path asked about read back through `fs` as indexed: each is read at most once.
     pub(crate) read_back: RefCell<HashMap<String, bool>>,
-    /// The router's parsed test reports, kept across calls; without it no verify command is shown.
+    /// The router's parsed test reports, kept across calls; without it verify commands are shown unranked.
     test_reports: Option<&'a Mutex<TestReportCache>>,
     /// The reports on disk, loaded once per answer the first time a graph names a test.
     reports: OnceCell<TestReportIndex>,
@@ -624,7 +623,8 @@ fn render_trace_defs(
     let budget = max_bytes.saturating_sub(
         trailer.len() + if count > 1 { TRACE_TRAILER_BYTES } else { 0 } + prefix.len() + prefix_sep,
     );
-    let (mut text, mut targets) = (Answer::default(), Vec::new());
+    let (mut text, mut tests) = (Answer::default(), VerifyTests::default());
+    let mut verified: Vec<(String, SymbolDef)> = Vec::new();
     let mut rendered_any_def = false;
     // The namesake table shares the answer's path budget with the definitions after it.
     let fits = |text: &Answer, more: &Provenance| {
@@ -675,7 +675,8 @@ fn render_trace_defs(
                 symbol.end_line,
             );
             let sym_label = display_symbol_name(search, &hit.path, symbol);
-            let head = format!("{shown}:{start}-{end} [{kind} {sym_label}]");
+            let tag = search.doc_class(&hit.path).tag();
+            let head = format!("{shown}:{start}-{end} [{kind} {sym_label}]{tag}");
             let lead = if rendered_any_def || prefix.is_empty() {
                 "\n"
             } else {
@@ -695,19 +696,30 @@ fn render_trace_defs(
         }
         text.push(block.text, block.provenance);
         rendered_any_def = true;
-        test_targets(&graph, &mut targets);
+        tests.add_graph(&graph);
+        verified.push((hit.path.clone(), symbol.clone()));
     }
     if !rendered_any_def {
         return Answer::default();
     }
     if count > 1 && options.direction != TraceDirection::Callees {
-        let (verify, provenance) = scope.capture(|| verify_commands(search, &targets, scope));
-        if !verify.is_empty()
-            && fits(&text, &provenance)
-            && prefix.len() + prefix_sep + text.len() + 1 + verify.len() + trailer.len()
-                <= max_bytes
-        {
-            text.push(format!("\n{verify}"), provenance);
+        // The indirect tests are found first, since their commands rank among the others, and shown last, where the
+        // budget has room left for them.
+        let evidence = scope.capture(|| {
+            let files: Vec<&str> = verified.iter().map(|(rel, _)| rel.as_str()).collect();
+            tests.reach(search, &verified, &files, under, scope)
+        });
+        let commands = scope.capture(|| tests.commands(search, scope));
+        let mut lead = "\n";
+        for (verify, provenance) in [commands, evidence] {
+            if !verify.is_empty()
+                && fits(&text, &provenance)
+                && prefix.len() + prefix_sep + text.len() + 1 + verify.len() + trailer.len()
+                    <= max_bytes
+            {
+                text.push(format!("{lead}{verify}"), provenance);
+                lead = "";
+            }
         }
     }
     // A block of its own: what it counts is only true below every definition it follows.
@@ -906,9 +918,10 @@ impl DefView<'_, '_> {
         let head: RenderedBlock = scope
             .capture(|| {
                 let shown = scope.shown(PathRole::Primary, under, &hit.path);
+                let tag = search.doc_class(&hit.path).tag();
                 format!(
-                    "{shown}:{start}-{end} [{kind} {sym_label}]\n{}",
-                    impls_line(search, symbol, under, scope)
+                    "{shown}:{start}-{end} [{kind} {sym_label}]{tag}\n{}",
+                    impls_line(search, &hit.path, symbol, under, scope)
                 )
             })
             .into();
@@ -920,9 +933,12 @@ impl DefView<'_, '_> {
             depth::graph_caps(self.options.direction),
             scope,
         );
-        let footer = footer_lines(search, SymbolKind::Function, &graph, under, scope);
+        let mut footer = footer_lines(search, SymbolKind::Function, &graph, under, scope);
         if max_room.is_some_and(|room| head.text.len() + callers_line_len(&footer) >= room) {
             return BlockFit::OverBudget;
+        }
+        if self.options.direction != TraceDirection::Callees {
+            footer.extend(dispatch_lines(search, &hit.path, symbol, under, scope));
         }
         let explicit_depth = self.options.depth.is_some()
             && !(self.options.direction == TraceDirection::Both && self.options.depth == Some(2));
@@ -1013,8 +1029,12 @@ impl DefView<'_, '_> {
                 (headline, Default::default(), Default::default())
             }
         };
-        let verify = if !callees_only && self.detail == Detail::Full {
-            scope.capture(|| verify_lines(search, &graph, scope))
+        let (verify, indirect_tests) = if !callees_only && self.detail == Detail::Full {
+            let mut tests = VerifyTests::default();
+            tests.add_graph(&graph);
+            let seed = [(hit.path.clone(), symbol.clone())];
+            let indirect = scope.capture(|| tests.reach(search, &seed, &[&hit.path], under, scope));
+            (scope.capture(|| tests.commands(search, scope)), indirect)
         } else {
             Default::default()
         };
@@ -1031,143 +1051,9 @@ impl DefView<'_, '_> {
             caller_check: caller_check.into(),
             frontier_details: frontier_details.into(),
             verify: verify.into(),
+            indirect_tests: indirect_tests.into(),
             graph,
         }))
-    }
-}
-
-/// `verify commands, ranked subset (not exhaustive):` and at most [`MAX_VERIFY_COMMANDS`] commands that run the
-/// tests `graph` names, failed last time first and each fastest first, as the reports on disk under the workspace
-/// root say ([`test_reports::build_verify_commands`]). The reports are read through the scope's backend and
-/// policy once per answer, unchanged ones taken from the router's cache. Empty where the graph names no test a
-/// runner takes, the router keeps no reports, or the answer's scope is narrowed by a prefix, so nothing outside the
-/// folder the call leased is read.
-pub(super) fn verify_lines(
-    search: &WorkspaceCodeSearch,
-    graph: &SymbolGraph,
-    scope: &Scope<'_>,
-) -> String {
-    let mut targets: Vec<VerifyTarget> = Vec::new();
-    test_targets(graph, &mut targets);
-    verify_commands(search, &targets, scope)
-}
-
-/// Adds each test `graph` names that a runner takes to `targets`, once.
-fn test_targets(graph: &SymbolGraph, targets: &mut Vec<VerifyTarget>) {
-    for edge in &graph.tests {
-        let Some(ecosystem) = ecosystem_of(&edge.path) else {
-            continue;
-        };
-        let test_name = edge.symbol.clone().filter(|name| !name.is_empty());
-        let target = VerifyTarget {
-            ecosystem,
-            rel_path: edge.path.clone(),
-            test_name,
-        };
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-}
-
-/// The verify-command lines for `targets` ([`verify_lines`]'s ranking and limits); empty where there is none, the
-/// router keeps no reports, or the scope is narrowed by a prefix.
-fn verify_commands(
-    search: &WorkspaceCodeSearch,
-    targets: &[VerifyTarget],
-    scope: &Scope<'_>,
-) -> String {
-    let Some(cache) = scope.test_reports.filter(|_| scope.prefix.is_none()) else {
-        return String::new();
-    };
-    if targets.is_empty() {
-        return String::new();
-    }
-    // Targets often share manifests and parent directories. Never reuse these reads across commands.
-    type Memo<T> = RefCell<HashMap<String, Result<T, FsError>>>;
-    struct MemoFs<'a> {
-        fs: &'a dyn Fs,
-        stats: Memo<Option<Stat>>,
-        reads: Memo<Contents>,
-        lists: Memo<Vec<Stat>>,
-    }
-    impl Fs for MemoFs<'_> {
-        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
-            self.stats
-                .borrow_mut()
-                .entry(path.to_owned())
-                .or_insert_with(|| self.fs.stat(path))
-                .clone()
-        }
-        fn read(&self, path: &str) -> Result<Contents, FsError> {
-            self.reads
-                .borrow_mut()
-                .entry(path.to_owned())
-                .or_insert_with(|| self.fs.read(path))
-                .clone()
-        }
-        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
-            self.lists
-                .borrow_mut()
-                .entry(path.to_owned())
-                .or_insert_with(|| self.fs.list(path))
-                .clone()
-        }
-        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
-            self.fs.write(path, bytes, if_digest)
-        }
-        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
-            self.fs.delete(path, if_digest)
-        }
-    }
-    let memo_fs = MemoFs {
-        fs: scope.fs,
-        stats: Memo::default(),
-        reads: Memo::default(),
-        lists: Memo::default(),
-    };
-    let root = search.workspace_root();
-    let index = scope.reports.get_or_init(|| {
-        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        test_reports::load_test_reports(&memo_fs, scope.policy, root, &[], Some(&mut cache))
-    });
-    let commands =
-        test_reports::build_verify_commands(&memo_fs, scope.policy, root, index, targets);
-    let lines = test_reports::format_verify_lines(&commands, MAX_VERIFY_COMMANDS);
-    if !lines.is_empty() {
-        for target in commands
-            .iter()
-            .take(MAX_VERIFY_COMMANDS)
-            .flat_map(|command| &command.targets)
-        {
-            scope.note(PathRole::Evidence, &target.rel_path);
-        }
-        // The reports that ordered the commands and the manifests that named their runners.
-        for report in index.reports() {
-            scope.note(PathRole::Metadata, &report.report_path);
-        }
-        let reads = memo_fs.reads.borrow();
-        for (at, _) in reads.iter().filter(|(_, read)| read.is_ok()) {
-            if let Some(rel) = path::below(root, at) {
-                scope.note(PathRole::Metadata, rel);
-            }
-        }
-    }
-    lines
-        .iter()
-        .map(|line| format!("{}\n", clip(line, LINE_BYTES)))
-        .collect()
-}
-
-/// The ecosystem whose runner takes the test file at `rel`, by its extension.
-fn ecosystem_of(rel: &str) -> Option<Ecosystem> {
-    let (_, ext) = path::name(rel).rsplit_once('.')?;
-    match ext {
-        "rs" => Some(Ecosystem::Rust),
-        "py" => Some(Ecosystem::Python),
-        "go" => Some(Ecosystem::Go),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => Some(Ecosystem::JsTs),
-        _ => None,
     }
 }
 

@@ -162,11 +162,12 @@ impl<'a> FileH<'a> {
     }
 
     pub(super) fn sites(self) -> impl Iterator<Item = CompactRef> + use<'a> {
-        let count = match self {
-            Self::Delta(_, entry) => entry.refs.len(),
-            Self::Base(shard, doc) => shard.file_ref_count(doc) as usize,
+        // Read in order, a base doc's records need no search for their checkpoint each.
+        let (delta, base) = match self {
+            Self::Delta(_, entry) => (Some(entry.refs.iter().copied()), None),
+            Self::Base(shard, doc) => (None, Some(shard.file_refs(doc))),
         };
-        (0..count).filter_map(move |i| self.site(i))
+        delta.into_iter().flatten().chain(base.into_iter().flatten())
     }
 
     /// The symbols as the extractor produced them.

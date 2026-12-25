@@ -6,7 +6,9 @@
 //! base doc id.
 
 use super::super::ast::last_segment;
-use super::super::graph::{CompactImport, CompactRef, CompactSymbol, GlobalRefSite, SymId};
+use super::super::graph::{
+    CompactImport, CompactRef, CompactSymbol, GlobalRefSite, REF_LINE_BITS, REF_LINE_MASK, SymId,
+};
 use super::read::StringTable;
 use super::*;
 
@@ -151,16 +153,16 @@ impl<'a> Records<'a> {
             self.enclosing = enclosing;
         }
         let line_tag = r.tag()?;
-        let line = i64::from(self.line).checked_add(zigzag_decode(line_tag >> 2))?;
+        let line = i64::from(self.line).checked_add(zigzag_decode(line_tag >> 3))?;
         self.line = u32::try_from(line).ok()?;
-        if self.line > GRAPH_LINE_MASK {
+        if self.line > REF_LINE_MASK {
             return None;
         }
         Some(CompactRef {
             target_name,
             receiver,
             enclosing_idx: self.enclosing,
-            line_and_flags: self.line | ((line_tag as u32 & 3) << 30),
+            line_and_flags: self.line | ((line_tag as u32 & 7) << REF_LINE_BITS),
         })
     }
 }
@@ -434,7 +436,7 @@ impl<'a> GraphView<'a> {
         std::iter::from_fn(move || records.as_mut()?.import())
     }
 
-    pub(crate) fn file_refs(&self, doc: u32) -> impl Iterator<Item = CompactRef> + 'a {
+    pub(crate) fn file_refs(&self, doc: u32) -> impl Iterator<Item = CompactRef> + use<'a> {
         let mut records = self.records(GP_REF_OFFSETS, doc);
         std::iter::from_fn(move || records.as_mut()?.reference())
     }

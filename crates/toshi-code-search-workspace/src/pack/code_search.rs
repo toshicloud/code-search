@@ -615,11 +615,20 @@ mod cancel_tests;
 #[path = "code_search_diff_tests.rs"]
 mod diff_tests;
 #[cfg(test)]
+#[path = "code_search_doc_class_tests.rs"]
+mod doc_class_tests;
+#[cfg(test)]
 #[path = "code_search_glob_tests.rs"]
 mod glob_tests;
+#[cfg(test)]
+#[path = "code_search_polymorphism_tests.rs"]
+mod polymorphism_tests;
 #[cfg(test)]
 #[path = "code_search_prewarm_coord_tests.rs"]
 mod prewarm_coord_tests;
 #[cfg(test)]
 #[path = "code_search_skeleton_tests.rs"]
 mod skeleton_tests;
+#[cfg(test)]
+#[path = "code_search_verify_tests.rs"]
+mod verify_tests;

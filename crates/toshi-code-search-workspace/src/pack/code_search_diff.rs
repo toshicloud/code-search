@@ -185,11 +185,15 @@ pub(crate) fn structured_diff(
     let mut body = removed;
     body.cut_to_lines(room);
     let mut dropped = 0;
+    // Which block shows each file, and what is verified by it.
+    let mut shown = Vec::new();
     for (at, path) in confirmed.iter().take(limit).enumerate() {
         let lead = if body.is_empty() { "" } else { "\n" };
-        let section = if let Some(impact) = impact::file_impact(search, path, under, scope) {
+        let mut verified = None;
+        let section = if let Some(impact) = impact::file_impact_of(search, path, under, scope) {
             let mut section = Answer::plain(lead);
-            section.append(impact);
+            section.append(impact.answer);
+            verified = Some((impact.rel, impact.related_tests));
             section
         } else if not_in_worktree.contains(path) {
             let (line, provenance) = scope.capture(|| {
@@ -206,6 +210,20 @@ pub(crate) fn structured_diff(
             dropped = total.min(limit) - at;
             body.truncated = true;
             break;
+        }
+        shown.extend(verified.map(|file| (body.blocks.len() - 1, file)));
+    }
+    // What verifies a file takes only the room the changed files themselves leave, so it never costs one its place.
+    let changed = impact::changed_symbols(search, &text, scope);
+    for (block, (rel, related_tests)) in shown {
+        let changed = changed.get(&rel).map(Vec::as_slice);
+        for (lines, provenance) in
+            impact::verify_file(search, &rel, &related_tests, changed, under, scope)
+        {
+            if body.len() + lines.len() <= room && body.has_path_room(&provenance) {
+                body.blocks[block].text.push_str(&lines);
+                body.blocks[block].provenance.absorb(provenance);
+            }
         }
     }
     if body.is_empty() {

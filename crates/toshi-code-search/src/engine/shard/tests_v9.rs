@@ -33,6 +33,7 @@ fn input<'a>(paths: &'a [String], text: &'a str) -> ShardInput<'a> {
             field_lens: [0; FIELD_COUNT],
             is_test_file: false,
             body_truncated: false,
+            class: Default::default(),
             fallback_symbols: &[],
             fallback_symbol_is_test: &[],
         })

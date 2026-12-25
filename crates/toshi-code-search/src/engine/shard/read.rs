@@ -8,6 +8,7 @@ use crate::sha256::sha256_bytes;
 
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::inflate_bytes_bounded;
+use super::super::doc_class::DocClass;
 use super::super::intern::TermInterner;
 use super::super::symbols::SymbolDef;
 use super::content_cache::ExternalContent;
@@ -202,6 +203,7 @@ pub struct ShardDoc<'a> {
     pub(crate) field_lens: [usize; FIELD_COUNT],
     pub(crate) is_test_file: bool,
     pub body_truncated: bool,
+    pub(crate) class: DocClass,
     pub(crate) content_deflated: bool,
     pub(crate) content_external: bool,
     content_off: usize,
@@ -570,6 +572,7 @@ impl ImmutableShard {
             field_lens,
             is_test_file: flags & FLAG_IS_TEST_FILE != 0,
             body_truncated: flags & FLAG_BODY_TRUNCATED != 0,
+            class: DocClass { generated: flags & FLAG_IS_GENERATED != 0, fixture: flags & FLAG_IS_FIXTURE != 0 },
             content_deflated,
             content_external,
             content_off,

@@ -6,6 +6,7 @@ use crate::sha256::sha256_bytes;
 
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::compress_content_bytes;
+use super::super::doc_class::DocClass;
 use super::super::intern::TermInterner;
 use super::super::symbols::SymbolDef;
 use super::graph_write::{ShardGraphInput, graph_section};
@@ -31,6 +32,7 @@ pub(crate) struct ShardDocInput<'a> {
     pub(crate) field_lens: [usize; FIELD_COUNT],
     pub(crate) is_test_file: bool,
     pub(crate) body_truncated: bool,
+    pub(crate) class: DocClass,
     pub(crate) fallback_symbols: &'a [SymbolDef],
     /// Whether each fallback symbol is test code: one per symbol, or none (each then `false`).
     pub(crate) fallback_symbol_is_test: &'a [bool],
@@ -295,6 +297,8 @@ fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool) -> Result<
         }
         flags |= if doc.is_test_file { FLAG_IS_TEST_FILE } else { 0 };
         flags |= if doc.body_truncated { FLAG_BODY_TRUNCATED } else { 0 };
+        flags |= if doc.class.generated { FLAG_IS_GENERATED } else { 0 };
+        flags |= if doc.class.fixture { FLAG_IS_FIXTURE } else { 0 };
         let (content_off, content_len) = if external_content && doc.sha256.is_some() {
             flags |= FLAG_CONTENT_EXTERNAL;
             (0, 0)

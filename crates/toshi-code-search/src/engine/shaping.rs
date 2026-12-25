@@ -540,6 +540,7 @@ mod tests {
             snippet_end_line: 1,
             total_lines: 0,
             is_test_file: false,
+            demoted: false,
         }
     }
 

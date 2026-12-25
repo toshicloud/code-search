@@ -24,6 +24,7 @@ mod depth2 {
             line,
             is_call: true,
             is_in_test: false,
+            is_implements: false,
         }
     }
 
@@ -172,6 +173,7 @@ mod file_impact {
             line,
             is_call: true,
             is_in_test: false,
+            is_implements: false,
         }
     }
 

@@ -208,6 +208,7 @@ pub(super) fn format_hits_index(
                 .collect();
             line.push_str(&format!(" [{}]", symbols.join(", ")));
         }
+        line.push_str(search.doc_class(&hit.path).tag());
         out.push_str(&clip(&line, LINE_BYTES));
         out.push('\n');
     }

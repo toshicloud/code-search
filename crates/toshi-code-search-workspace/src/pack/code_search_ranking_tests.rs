@@ -191,6 +191,7 @@ fn capped_broad_search_reports_omitted_directory_hints_even_when_the_hit_fits() 
             snippet_end_line: 1,
             total_lines: 1,
             is_test_file: false,
+            demoted: false,
         })
         .collect();
     let answer = |max_bytes| {
@@ -465,6 +466,7 @@ fn broad_fanout_widens_second_production_hit_after_an_interleaved_test_hit() {
             snippet_end_line: 1,
             total_lines: 4,
             is_test_file: *is_test,
+            demoted: false,
         })
         .collect();
     let fs = MemFs::default();
