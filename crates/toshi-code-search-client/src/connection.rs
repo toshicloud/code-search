@@ -94,8 +94,13 @@ impl Connection {
         config: &Arc<ClientConfig>,
         limits: SpawnLimits,
     ) -> io::Result<Self> {
-        let child = Command::new(bin)
-            .args(spawn_args_with_limits(config, limits))
+        let mut command = Command::new(bin);
+        command.args(spawn_args_with_limits(config, limits));
+        // Linux servers get a signal when their parent dies; on macOS they have to be told whom to watch.
+        if cfg!(target_os = "macos") {
+            command.args(["--parent-pid", &std::process::id().to_string()]);
+        }
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

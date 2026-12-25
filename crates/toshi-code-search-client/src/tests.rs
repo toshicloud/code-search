@@ -524,7 +524,8 @@ done
             &bin,
             r#"#!/bin/sh
 set -eu
-[ "$*" = "serve --idle-secs 120 --pool-capacity 3 --prewarm-max-bytes 33554432" ]
+if [ "$(uname)" = Darwin ]; then parent=" --parent-pid $PPID"; else parent=; fi
+[ "$*" = "serve --idle-secs 120 --pool-capacity 3 --prewarm-max-bytes 33554432$parent" ]
 while IFS=':,' read -r key id field method params; do
     case "$method" in
       '"ping"') printf '{"id":%s,"result":{"ok":true,"version":"0.1.4","protocol":1}}\n' "$id" ;;
@@ -559,7 +560,8 @@ done
             &bin,
             r#"#!/bin/sh
 set -eu
-[ "$*" = "serve --idle-secs 180" ]
+if [ "$(uname)" = Darwin ]; then parent=" --parent-pid $PPID"; else parent=; fi
+[ "$*" = "serve --idle-secs 180$parent" ]
 while IFS=':,' read -r key id field method params; do
     echo "$method" >> "$0.log"
     case "$method" in

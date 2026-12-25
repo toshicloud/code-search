@@ -1,11 +1,12 @@
 //! Bounded background code-search walks for daemon startup and CreateSession.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,38 @@ pub(crate) const SESSION_PREWARM_MAX_CONCURRENT: usize = 2;
 const SESSION_PREWARM_MAX_PENDING: usize = 16;
 /// Maximum number of recent canonical roots retained in the debounce map.
 const SESSION_PREWARM_MAX_RECENT: usize = 64;
+/// How long a shutdown waits for its threads to notice it before it leaves them behind.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A background thread that can be joined with a time limit.
+struct BackgroundThread {
+    handle: JoinHandle<()>,
+    /// Disconnected once the thread's work is over, however it ended.
+    done: mpsc::Receiver<()>,
+}
+
+impl BackgroundThread {
+    fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (running, done) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _running = running;
+                work();
+            })?;
+        Ok(Self { handle, done })
+    }
+
+    /// Join the thread if it ends by `deadline`; one that doesn't is left to run detached, and answers `false`.
+    fn join_by(self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if self.done.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+            return false;
+        }
+        let _ = self.handle.join();
+        true
+    }
+}
 
 /// Outcome of a non-blocking pre-warm enqueue request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,11 +157,11 @@ impl SessionPrewarmState {
     }
 }
 
-/// Ownership of join handles stays outside the runner so its last owner can always stop and join it.
+/// Ownership of join handles stays outside the runner so its last owner can always stop it, and join it unless it is stuck.
 pub(crate) struct SessionPrewarmer {
     runner: Arc<WalkRunner>,
     idle_advised: AtomicBool,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    handles: Mutex<Vec<BackgroundThread>>,
     max_concurrent: usize,
     max_pending: usize,
 }
@@ -212,7 +245,7 @@ impl SessionPrewarmer {
     /// Queue a walk of `cwd` that reads only what `policy` lets it. There is no walk without a policy.
     ///
     /// Enqueue performs no filesystem I/O. The state lock serializes spawning and handle registration
-    /// with shutdown, so even the last runner started is guaranteed to be joined.
+    /// with shutdown, so even the last runner started is stopped and waited for.
     pub(crate) fn enqueue_scoped(
         &self,
         cwd: &str,
@@ -250,9 +283,7 @@ impl SessionPrewarmer {
         });
         if state.runners < self.max_concurrent {
             let runner = Arc::clone(&self.runner);
-            let Ok(handle) = std::thread::Builder::new()
-                .name("code-search-prewarm".into())
-                .spawn(move || runner.run())
+            let Ok(handle) = BackgroundThread::spawn("code-search-prewarm", move || runner.run())
             else {
                 if state.runners == 0 {
                     state.pending.clear();
@@ -262,8 +293,8 @@ impl SessionPrewarmer {
             };
             state.runners += 1;
             let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-            for done in handles.extract_if(.., |h| h.is_finished()) {
-                let _ = done.join();
+            for done in handles.extract_if(.., |h| h.handle.is_finished()) {
+                let _ = done.handle.join();
             }
             handles.push(handle);
         }
@@ -271,6 +302,12 @@ impl SessionPrewarmer {
     }
 
     fn shutdown(&self) {
+        self.shutdown_timeout(SHUTDOWN_JOIN_TIMEOUT);
+    }
+
+    /// Cancel every walk and wait up to `timeout` for the runners; `false` where one was still busy and left behind.
+    fn shutdown_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         {
             let mut state = self
                 .runner
@@ -284,14 +321,10 @@ impl SessionPrewarmer {
             }
             self.runner.idle_cv.notify_all();
         }
-        for handle in self
-            .handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
-            let _ = handle.join();
-        }
+        let handles =
+            std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
+        // The first one still busy at the deadline has used up the others' time too.
+        handles.into_iter().all(|handle| handle.join_by(deadline))
     }
 }
 
@@ -708,9 +741,9 @@ impl RuntimeSingletons {
         }
     }
 
-    fn shutdown_if_started(&self) {
+    fn shutdown_if_started(&self, timeout: Duration) {
         if let Some(prewarmer) = self.prewarmer.get() {
-            prewarmer.shutdown();
+            prewarmer.shutdown_timeout(timeout);
         }
     }
 }
@@ -730,9 +763,11 @@ fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
     RUNTIME.session_prewarmer()
 }
 
+/// Stop the prewarmer and the idle reaper, waiting [`SHUTDOWN_JOIN_TIMEOUT`] for both together.
 pub(crate) fn shutdown_if_started() {
-    RUNTIME.shutdown_if_started();
-    reaper::shutdown_if_started();
+    let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+    RUNTIME.shutdown_if_started(SHUTDOWN_JOIN_TIMEOUT);
+    reaper::shutdown_if_started(deadline.saturating_duration_since(Instant::now()));
 }
 
 /// Unified non-blocking entry point used by both startup [`crate::disk::shared_code_search`] and `CreateSession(cwd)`.

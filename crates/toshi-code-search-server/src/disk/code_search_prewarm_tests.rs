@@ -1205,6 +1205,57 @@ mod pool_tests {
             assert!(before.elapsed() < Duration::from_secs(2));
         }
     }
+
+    #[test]
+    fn a_stuck_walk_or_reaper_pass_does_not_hold_up_shutdown() {
+        let dir = TempDir::new("stuck");
+        let (entered, stuck) = mpsc::channel();
+        // Neither looks at the cancel flag: each waits until the test is over.
+        let block = move || {
+            let (release, blocked) = mpsc::channel::<()>();
+            entered.send(release).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(10));
+        };
+        let block_walk = Mutex::new(block.clone());
+        let prewarmer = prewarmer(Arc::new(move |root| {
+            let block = block_walk.lock().unwrap().clone();
+            block();
+            WorkspaceCodeSearch::new(root)
+        }));
+        let runner = Arc::clone(&prewarmer.runner);
+        assert_eq!(
+            prewarmer.enqueue(dir.0.to_str().unwrap(), true),
+            EnqueueOutcome::Queued
+        );
+        let release_walk = stuck.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reaper = reaper::ReaperHandle::start(Duration::from_millis(1), block);
+        let release_reaper = stuck.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let limit = Duration::from_millis(150);
+        let before = Instant::now();
+        assert!(!prewarmer.shutdown_timeout(limit), "the walk is stuck");
+        assert!(!reaper.shutdown_timeout(limit), "the reaper is stuck");
+        let took = before.elapsed();
+        assert!(took >= limit * 2, "both were waited for: {took:?}");
+        assert!(took < Duration::from_secs(3), "both were left: {took:?}");
+        assert_eq!(runner.state.lock().unwrap().runners, 1, "still running");
+        assert_eq!(
+            prewarmer.enqueue(dir.0.to_str().unwrap(), true),
+            EnqueueOutcome::SkippedDisabled
+        );
+        // What was left behind is not waited for again.
+        let before = Instant::now();
+        drop(reaper);
+        prewarmer.shutdown();
+        assert!(before.elapsed() < Duration::from_millis(900));
+
+        drop((release_walk, release_reaper));
+        prewarmer.wait_idle();
+        assert!(
+            prewarmer.runner.pool.lookup_ready(&dir.0).is_none(),
+            "a walk cancelled by the shutdown publishes nothing"
+        );
+    }
 }
 
 mod tests {

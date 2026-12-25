@@ -131,7 +131,9 @@ impl DiskShardStore {
         }
     }
 
-    /// Drop expired weak entries and count snapshots still held by readers.
+    /// Drop expired weak entries and count snapshots still held by readers. Those are owned heap buffers, so nothing of
+    /// them is released here: a buffer is freed when its last reader drops it, and its pages go back to the OS when the
+    /// idle reaper then trims the allocator (`malloc_trim(0)`, or `malloc_zone_pressure_relief` on macOS).
     pub(crate) fn advise_idle_shards(&self) -> usize {
         #[cfg(unix)]
         {

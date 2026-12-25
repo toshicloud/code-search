@@ -47,8 +47,9 @@ pub trait IndexShardStore: Send + Sync {
         Vec::new()
     }
 
-    /// Hint to the OS that idle read-only file-backed shard pages may be released from resident memory
-    /// (transparently re-faulted on next access). Returns how many live mapped shards were advised.
+    /// Hint that the process is idle, so the store may let go of what no reader needs. Shards a reader still holds stay
+    /// readable: one kept as an owned heap buffer is freed only when its last reader drops it. Returns how many shards
+    /// are still held.
     fn advise_idle(&self) -> usize {
         0
     }
