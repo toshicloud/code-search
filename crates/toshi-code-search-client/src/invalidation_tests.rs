@@ -130,7 +130,7 @@ set -eu
 while IFS=':,' read -r key id field method params; do
     case "$method" in
       '"ping"')
-        printf '{"id":%s,"result":{"ok":true,"version":"0.1.2","protocol":1}}\n' "$id"
+        printf '{"id":%s,"result":{"ok":true,"version":"0.2.1","protocol":2}}\n' "$id"
         : > "$0.pinged"
         while [ ! -f "$0.go" ]; do sleep 0.01; done
         ;;

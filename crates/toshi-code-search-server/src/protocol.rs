@@ -8,7 +8,7 @@ use serde_json::Value;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Version of the request/reply protocol advertised by the `ping` handshake.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameRead {
