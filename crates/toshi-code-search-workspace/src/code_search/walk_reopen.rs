@@ -421,8 +421,8 @@ mod tests {
                 self.0.delete(at, digest)
             }
         }
-        let secrets = ["foo.env", "foo.env.ts", ".env.dist", "keys/id_rsa"];
-        let mut files: Vec<(String, String)> = secrets
+        let unread = ["foo.env", "foo.env.ts", ".env.dist", "keys/id_rsa"];
+        let mut files: Vec<(String, String)> = unread
             .iter()
             .map(|name| {
                 (
@@ -435,7 +435,7 @@ mod tests {
         let fs = Watched(DigestCountingFs::new(&files), RefCell::default());
         let mut index = WorkspaceCodeSearch::new("/w").unwrap();
         index.index_workspace(&fs, None).unwrap();
-        for name in secrets {
+        for name in unread {
             index.index_subtree(&fs, None, name).unwrap();
             assert_eq!(index.indexed_files(), 0, "{name}");
         }
@@ -443,7 +443,7 @@ mod tests {
         assert!(
             !read
                 .iter()
-                .any(|at| secrets.iter().any(|s| at.ends_with(s))),
+                .any(|at| unread.iter().any(|s| at.ends_with(s))),
             "{read:?}"
         );
         let mut index = WorkspaceCodeSearch::new("/w").unwrap();
@@ -453,7 +453,7 @@ mod tests {
         assert!(
             !touched
                 .iter()
-                .any(|at| secrets.iter().any(|s| at.ends_with(s))),
+                .any(|at| unread.iter().any(|s| at.ends_with(s))),
             "{touched:?}"
         );
         assert!(index.has_file(".env.example"));
