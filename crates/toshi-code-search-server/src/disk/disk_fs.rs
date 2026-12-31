@@ -414,10 +414,15 @@ impl DiskFs {
         self.verify_fallback_reads.fetch_add(1, Ordering::Relaxed);
         match self.read_with_now(path, now_ns) {
             Ok(contents) => {
-                if !expected.is_empty()
-                    && !contents.digest.is_empty()
-                    && contents.digest == expected
-                {
+                if expected.is_empty() {
+                    return DigestStatus::Drifted;
+                }
+                let actual = if contents.digest.is_empty() {
+                    toshi_code_search::sha256::sha256_prefixed(&contents.bytes)
+                } else {
+                    contents.digest
+                };
+                if actual == expected {
                     DigestStatus::Same
                 } else {
                     DigestStatus::Drifted
@@ -2036,5 +2041,45 @@ mod tests {
         assert!(small.entries.contains_key("r1"));
         assert!(!small.entries.contains_key("r2"));
         assert!(small.entries.contains_key("r3"));
+    }
+
+    #[test]
+    fn verify_digests_matches_fallback_parity_for_oversized_file() {
+        let folder = Folder::new();
+        let file = folder.0.join("oversized.rs");
+        let bytes = vec![b'a'; DEFAULT_MAX_FILE_BYTES + 1];
+        std::fs::write(&file, &bytes).unwrap();
+
+        let root = std::fs::canonicalize(&folder.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let path = format!("{root}/oversized.rs");
+        let disk = DiskFs::new(&root).unwrap();
+
+        let read = disk.read(&path).unwrap();
+        assert_eq!(read.bytes.len(), DEFAULT_MAX_FILE_BYTES + 1);
+        assert!(read.digest.is_empty());
+
+        let expected = toshi_code_search::sha256::sha256_prefixed(&read.bytes);
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        let checks = [
+            (path.as_str(), expected.as_str()),
+            (path.as_str(), wrong.as_str()),
+            (path.as_str(), ""),
+        ];
+        let via_fallback =
+            crate::workspace::pack::fs::verify_digests_via_read_batch(&disk, &checks);
+        let actual = disk.verify_digests(&checks);
+        assert_eq!(actual, via_fallback);
+        assert_eq!(
+            actual,
+            vec![
+                DigestStatus::Same,
+                DigestStatus::Drifted,
+                DigestStatus::Drifted,
+            ]
+        );
+        assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 0);
     }
 }
