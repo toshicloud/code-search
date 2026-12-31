@@ -1,4 +1,6 @@
-//! Stdio entry point for the warm code-search service.
+//! Stdio and Unix domain socket entry point for the warm code-search service.
+
+use std::path::PathBuf;
 
 pub use toshi_code_search_workspace as workspace;
 
@@ -7,6 +9,8 @@ pub mod outline;
 mod process_exit;
 pub mod protocol;
 pub mod server;
+#[cfg(unix)]
+mod socket;
 
 pub use server::ServeConfig;
 
@@ -15,7 +19,31 @@ enum Command {
     Serve(ServeConfig),
     /// Serve the process with this pid, which started this one.
     ServeParent(ServeConfig, u32),
+    /// Serve multiple local same-UID clients over a Unix domain socket.
+    ServeSocket(ServeConfig, PathBuf),
     Version,
+}
+
+fn strip_socket_equals(arg: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    const PREFIX: &[u8] = b"--socket=";
+    let rest = arg.as_encoded_bytes().strip_prefix(PREFIX)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(rest).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = rest;
+        arg.to_str()?
+            .strip_prefix("--socket=")
+            .map(std::ffi::OsString::from)
+    }
+}
+
+fn valid_socket_os_value(value: &std::ffi::OsStr) -> bool {
+    let bytes = value.as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
 }
 
 fn parse_args_with_env<I>(
@@ -38,7 +66,23 @@ where
     let mut pool_capacity: Option<usize> = None;
     let mut prewarm_max_bytes: Option<usize> = None;
     let mut parent_pid: Option<u32> = None;
+    let mut socket_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
+        if arg == "--socket" {
+            let value = args.next()?;
+            if !valid_socket_os_value(&value) {
+                return None;
+            }
+            socket_path = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = strip_socket_equals(&arg) {
+            if !valid_socket_os_value(&value) {
+                return None;
+            }
+            socket_path = Some(PathBuf::from(value));
+            continue;
+        }
         let flag = arg.to_str()?;
         let (name, inline) = flag
             .split_once('=')
@@ -73,6 +117,9 @@ where
             _ => return None,
         }
     }
+    if parent_pid.is_some() && socket_path.is_some() {
+        return None;
+    }
     let config = ServeConfig {
         idle_secs,
         pool_capacity: pool_capacity.unwrap_or_else(|| {
@@ -82,9 +129,11 @@ where
             disk::code_search_prewarm::parse_prewarm_max_bytes_env(prewarm_max_bytes_env)
         }),
     };
-    Some(match parent_pid {
-        Some(pid) => Command::ServeParent(config, pid),
-        None => Command::Serve(config),
+    Some(match (parent_pid, socket_path) {
+        (Some(pid), None) => Command::ServeParent(config, pid),
+        (None, Some(path)) => Command::ServeSocket(config, path),
+        (None, None) => Command::Serve(config),
+        (Some(_), Some(_)) => return None,
     })
 }
 
@@ -136,11 +185,25 @@ pub fn run() -> i32 {
             println!("toshi-code-search {}", env!("CARGO_PKG_VERSION"));
             return 0;
         }
+        Some(Command::ServeSocket(config, socket_path)) => {
+            // Do not install PR_SET_PDEATHSIG in socket mode: the shared daemon outlives
+            // whichever client auto-spawned it.
+            #[cfg(unix)]
+            {
+                return server::serve_socket_process(config, &socket_path);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (config, socket_path);
+                eprintln!("toshi-code-search: --socket is only supported on Unix platforms");
+                return 2;
+            }
+        }
         Some(Command::Serve(config)) => (config, None),
         Some(Command::ServeParent(config, pid)) => (config, Some(pid)),
         None => {
             eprintln!(
-                "usage: toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES] [--parent-pid PID]"
+                "usage: toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES] [--parent-pid PID | --socket PATH]"
             );
             return 2;
         }
@@ -397,6 +460,57 @@ mod tests {
     }
 
     #[test]
+    fn socket_flag_is_parsed_in_space_and_equals_forms() {
+        for form in [
+            &["serve", "--socket", "/run/user/1000/toshi/v1.sock"][..],
+            &["serve", "--socket=/run/user/1000/toshi/v1.sock"][..],
+            &[
+                "serve",
+                "--socket",
+                "/tmp/first.sock",
+                "--socket=/run/user/1000/toshi/v1.sock",
+            ][..],
+        ] {
+            assert_eq!(
+                parse_args_with_env(args(form), None, None),
+                Some(Command::ServeSocket(
+                    ServeConfig::default(),
+                    PathBuf::from("/run/user/1000/toshi/v1.sock"),
+                )),
+                "{form:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_flag_preserves_non_utf8_unix_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::ffi::OsStr::from_bytes(b"/tmp/dir-\xff/v1.sock");
+        let expected = Some(Command::ServeSocket(
+            ServeConfig::default(),
+            PathBuf::from(raw_path),
+        ));
+        assert_eq!(
+            parse_args_with_env(
+                vec![
+                    OsString::from("serve"),
+                    OsString::from("--socket"),
+                    raw_path.to_os_string(),
+                ],
+                None,
+                None,
+            ),
+            expected
+        );
+        let inline = std::ffi::OsStr::from_bytes(b"--socket=/tmp/dir-\xff/v1.sock").to_os_string();
+        assert_eq!(
+            parse_args_with_env(vec![OsString::from("serve"), inline], None, None),
+            expected
+        );
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         for bad in [
             &[][..],
@@ -415,7 +529,11 @@ mod tests {
             &["serve", "--prewarm-max-bytes"][..],
             &["serve", "--prewarm-max-bytes", "nope"][..],
             &["serve", "--prewarm-max-bytes", "-5"][..],
-            &["serve", "--prewarm-max-bytes", "99999999999999999999999999999"][..],
+            &[
+                "serve",
+                "--prewarm-max-bytes",
+                "99999999999999999999999999999",
+            ][..],
             &["serve", "--prewarm-max-bytes="][..],
             &["serve", "--parent-pid"][..],
             &["serve", "--parent-pid="][..],
@@ -423,6 +541,13 @@ mod tests {
             &["serve", "--parent-pid", "-1"][..],
             &["serve", "--parent-pid", "0"][..],
             &["serve", "--parent-pid", "4294967295"][..],
+            &["serve", "--socket"][..],
+            &["serve", "--socket="][..],
+            &["serve", "--socket", ""][..],
+            &["serve", "--socket", "/tmp/bad\0.sock"][..],
+            &["serve", "--socket=/tmp/bad\0.sock"][..],
+            &["serve", "--socket", "/tmp/a.sock", "--parent-pid", "42"][..],
+            &["serve", "--parent-pid=42", "--socket=/tmp/a.sock"][..],
         ] {
             assert_eq!(
                 parse_args_with_env(args(bad), None, None),

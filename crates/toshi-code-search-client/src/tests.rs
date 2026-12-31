@@ -346,23 +346,71 @@ fn rapid_restarts_are_refused_until_the_window_expires() {
         .unwrap();
 }
 
+#[test]
+fn default_user_socket_path_validates_xdg_runtime_dir_and_length() {
+    use std::path::Path;
+
+    assert_eq!(default_user_socket_path(None, "toshi-index"), None);
+    assert_eq!(
+        default_user_socket_path(Some(Path::new("")), "toshi-index"),
+        None
+    );
+    assert_eq!(
+        default_user_socket_path(Some(Path::new("relative/dir")), "toshi-index"),
+        None
+    );
+    assert_eq!(
+        default_user_socket_path(Some(Path::new("/run/user/1000/../tmp")), "toshi-index"),
+        None
+    );
+    for bad_subdir in ["", ".", "..", "a/b", "/abs", "a\\b", "sub\0dir", "sub/"] {
+        assert_eq!(
+            default_user_socket_path(Some(Path::new("/run/user/1000")), bad_subdir),
+            None,
+            "expected rejection for subdir={bad_subdir:?}"
+        );
+    }
+
+    let ok_base = Path::new("/run/user/1000");
+    assert_eq!(
+        default_user_socket_path(Some(ok_base), "toshi-index"),
+        Some(PathBuf::from("/run/user/1000/toshi-index/v1.sock"))
+    );
+
+    // Exact 100-byte socket path is accepted; 101-byte path is rejected.
+    // "/r/" (3) + subdir + "/v1.sock" (8) => subdir len 89 yields 100 bytes.
+    let exact_100 = "a".repeat(89);
+    let expected_100 = PathBuf::from(format!("/r/{exact_100}/v1.sock"));
+    assert_eq!(expected_100.as_os_str().as_encoded_bytes().len(), 100);
+    assert_eq!(
+        default_user_socket_path(Some(Path::new("/r")), &exact_100),
+        Some(expected_100)
+    );
+    let too_long_101 = "a".repeat(90);
+    assert_eq!(
+        default_user_socket_path(Some(Path::new("/r")), &too_long_101),
+        None
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
 
     struct Folder(PathBuf);
 
     impl Folder {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "code-search-client-{}-{}",
-                std::process::id(),
-                next_id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("tcs-cl-{}-{}", std::process::id(), next_id()));
             fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             Self(dir)
         }
     }
@@ -705,5 +753,571 @@ done
                 "shutdown"
             ]
         );
+    }
+
+    fn write_test_token(socket_path: &Path, token: &str) {
+        let mut name = socket_path.file_name().unwrap().to_os_string();
+        name.push(".token");
+        let token_path = socket_path.parent().unwrap().join(name);
+        fs::write(&token_path, format!("{token}\n")).expect("write test token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+    }
+
+    fn pgid_of(pid: u32) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read /proc stat");
+            let after_comm = stat.rsplit_once(')').expect("parse /proc stat comm").1;
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next().expect("state");
+            let _ppid = fields.next().expect("ppid");
+            fields.next().expect("pgrp").parse().expect("parse pgrp")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "pgid=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps pgid");
+            assert!(
+                out.status.success(),
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .expect("parse pgid")
+        }
+    }
+
+    const MOCK_DAEMON_SOCKET_ENV: &str = "TOSHI_TEST_MOCK_DAEMON_SOCKET";
+    const MOCK_DAEMON_STATE_ENV: &str = "TOSHI_TEST_MOCK_DAEMON_STATE";
+
+    /// Helper subprocess entry point invoked by `shared_socket_clients_*` tests via `current_exe`.
+    /// Does nothing during normal `cargo test` runs when the sentinel env var is unset.
+    #[test]
+    fn mock_socket_daemon_entry() {
+        let Ok(socket_path) = std::env::var(MOCK_DAEMON_SOCKET_ENV) else {
+            return;
+        };
+        let state_dir =
+            PathBuf::from(std::env::var(MOCK_DAEMON_STATE_ENV).expect("mock daemon state dir"));
+        let socket_path = PathBuf::from(socket_path);
+
+        // Atomic single-instance election without unsafe code: O_CREAT | O_EXCL.
+        let lock_path = state_dir.join("daemon.lock");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return,
+            Err(err) => panic!("mock daemon lock failed: {err}"),
+        }
+
+        let pid = std::process::id();
+        let token = Arc::new(format!("{pid:064x}"));
+        write_test_token(&socket_path, &token);
+        {
+            let mut winners = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(state_dir.join("winners.log"))
+                .expect("open winners log");
+            writeln!(winners, "{pid}").expect("record winner pid");
+        }
+
+        let listener = UnixListener::bind(&socket_path).expect("bind mock socket");
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).expect("chmod socket");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let bound_meta = fs::symlink_metadata(&socket_path).expect("stat bound socket");
+        let bound_id = (bound_meta.dev(), bound_meta.ino());
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let safety_deadline = Instant::now() + Duration::from_secs(30);
+
+        loop {
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                active_clients.fetch_add(1, Ordering::AcqRel);
+                let clients = active_clients.clone();
+                let token = token.clone();
+                thread::spawn(move || {
+                    struct Dec(Arc<AtomicUsize>);
+                    impl Drop for Dec {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _dec = Dec(clients);
+                    let Ok(mut writer) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            break;
+                        };
+                        let id = req["id"].as_u64().unwrap_or(0);
+                        let method = req["method"].as_str().unwrap_or("");
+                        let resp = match method {
+                            "ping" => json!({
+                                "id": id,
+                                "result": {
+                                    "ok": true,
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "protocol": PROTOCOL_VERSION,
+                                    "mode": "socket",
+                                    "token": *token,
+                                },
+                                "error": null,
+                            }),
+                            "search" => {
+                                let text = format!("daemon-pid-{pid}");
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "text": text,
+                                        "referenced_paths": [],
+                                        "provenance": {
+                                            "version": PROVENANCE_VERSION,
+                                            "complete": true,
+                                            "blocks": [{"start": 0, "end": text.len()}],
+                                        },
+                                    },
+                                    "error": null,
+                                })
+                            }
+                            "shutdown" => {
+                                let frame =
+                                    json!({"id": id, "result": {"ok": true}, "error": null});
+                                let _ = writeln!(writer, "{frame}");
+                                break;
+                            }
+                            _ => json!({"id": id, "result": {"ok": true}, "error": null}),
+                        };
+                        if writeln!(writer, "{resp}").is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            let still_bound = fs::symlink_metadata(&socket_path).is_ok_and(|meta| {
+                meta.file_type().is_socket() && (meta.dev(), meta.ino()) == bound_id
+            });
+            if (!still_bound && active_clients.load(Ordering::Acquire) == 0)
+                || Instant::now() >= safety_deadline
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = fs::write(state_dir.join("exited"), format!("{pid}\n"));
+    }
+
+    #[test]
+    fn shared_socket_clients_auto_spawn_one_daemon_and_share_it_across_disconnects() {
+        let folder = Folder::new();
+        let sock_dir = folder.0.join("r");
+        fs::create_dir(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = sock_dir.join("v1.sock");
+        assert!(socket_path.as_os_str().as_encoded_bytes().len() <= MAX_SOCKET_PATH_BYTES);
+
+        let state_dir = folder.0.join("st");
+        fs::create_dir(&state_dir).unwrap();
+        let current_exe = std::env::current_exe().expect("current test binary");
+        let bin = folder.0.join("mock-daemon");
+        install(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+sock=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --parent-pid|--parent-pid=*) exit 99 ;;
+      --socket) shift; sock="$1" ;;
+      --socket=*) sock="${{1#--socket=}}" ;;
+    esac
+    shift
+done
+[ -n "$sock" ] || exit 2
+export {MOCK_DAEMON_SOCKET_ENV}="$sock"
+export {MOCK_DAEMON_STATE_ENV}='{state}'
+exec '{exe}' --exact tests::unix::mock_socket_daemon_entry --test-threads=1
+"#,
+                state = state_dir.display(),
+                exe = current_exe.display(),
+            ),
+        );
+
+        let mut clients: Vec<CodeSearchClient> = (0..4)
+            .map(|_| {
+                let bin = bin.clone();
+                CodeSearchClient::new_with_socket(
+                    move || Some(bin.clone()),
+                    ClientConfig::default(),
+                    SpawnLimits::default(),
+                    Some(socket_path.clone()),
+                )
+            })
+            .collect();
+
+        // Run concurrent searches across all 4 clients on the fresh socket.
+        let mut replies = Vec::new();
+        thread::scope(|scope| {
+            let handles: Vec<_> = clients
+                .iter()
+                .enumerate()
+                .map(|(i, client)| {
+                    scope.spawn(move || {
+                        client
+                            .search(&search_request(&format!("q{i}")), &|| false)
+                            .expect("shared socket search succeeds")
+                    })
+                })
+                .collect();
+            for handle in handles {
+                replies.push(handle.join().unwrap().text);
+            }
+        });
+
+        let expected_pid = replies[0].clone();
+        assert!(expected_pid.starts_with("daemon-pid-"), "{expected_pid}");
+        for reply in &replies {
+            assert_eq!(reply, &expected_pid, "all clients must share one daemon");
+        }
+        let winners = fs::read_to_string(state_dir.join("winners.log")).expect("winners log");
+        let winner_lines: Vec<&str> = winners.lines().collect();
+        assert_eq!(
+            winner_lines.len(),
+            1,
+            "exactly one daemon should win socket election: {winners:?}"
+        );
+        // Verify the auto-spawned daemon runs in its own detached process group (process_group(0)).
+        let daemon_pid: u32 = winner_lines[0].trim().parse().expect("parse daemon pid");
+        let daemon_pgid = pgid_of(daemon_pid);
+        let self_pgid = pgid_of(std::process::id());
+        assert_eq!(
+            daemon_pgid, daemon_pid,
+            "spawned daemon must lead its own process group"
+        );
+        assert_ne!(
+            daemon_pgid, self_pgid,
+            "spawned daemon must be detached from caller's process group"
+        );
+
+        // Drop 1 client; remaining 3 must keep working on the exact same daemon.
+        drop(clients.remove(0));
+        thread::scope(|scope| {
+            let handles: Vec<_> = clients
+                .iter()
+                .enumerate()
+                .map(|(i, client)| {
+                    scope.spawn(move || {
+                        client
+                            .search(&search_request(&format!("after-drop-{i}")), &|| false)
+                            .expect("remaining client still works after peer disconnect")
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap().text, expected_pid);
+            }
+        });
+
+        // Drop all clients and remove the socket directory; daemon must exit cleanly.
+        drop(clients);
+        fs::remove_dir_all(&sock_dir).expect("remove socket dir");
+        let exited_marker = state_dir.join("exited");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited_marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "shared daemon did not exit cleanly after socket dir removal"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn shared_socket_falls_back_to_stdio_when_socket_dir_is_unusable() {
+        let folder = Folder::new();
+        let bin = folder.0.join("mock");
+        install(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+    case "$arg" in
+      --socket|--socket=*) exit 1 ;;
+    esac
+done
+while IFS=':,' read -r key id field method params; do
+    case "$method" in
+      '"ping"') printf '{{"id":%s,"result":{{"ok":true,"version":"{ver}","protocol":2,"mode":"stdio"}}}}\n' "$id" ;;
+      '"search"') printf '{{"id":%s,"result":{{"text":"stdio-fallback","referenced_paths":[],"provenance":{{"version":1,"complete":true,"blocks":[{{"start":0,"end":14}}]}}}},"error":null}}\n' "$id" ;;
+      '"shutdown"')
+        printf '{{"id":%s,"result":{{"ok":true}},"error":null}}\n' "$id"
+        exit 0 ;;
+      *) exit 1 ;;
+    esac
+done
+"#,
+                ver = env!("CARGO_PKG_VERSION"),
+            ),
+        );
+
+        // Case 1: socket daemon rejects unusable directory -> transparent stdio fallback.
+        let bad_dir = folder.0.join("world");
+        fs::create_dir(&bad_dir).unwrap();
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let bad_sock = bad_dir.join("v1.sock");
+        let bin1 = bin.clone();
+        let client1 = CodeSearchClient::new_with_socket(
+            move || Some(bin1.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(bad_sock),
+        );
+        let reply1 = client1
+            .search(&search_request("fallback"), &|| false)
+            .unwrap();
+        assert_eq!(reply1.text, "stdio-fallback");
+        client1.shutdown();
+
+        // Case 2: overlong (>100 bytes) socket path -> immediate stdio fallback.
+        let overlong = PathBuf::from(format!("/{}/v1.sock", "x".repeat(MAX_SOCKET_PATH_BYTES)));
+        let bin2 = bin.clone();
+        let client2 = CodeSearchClient::new_with_socket(
+            move || Some(bin2.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(overlong),
+        );
+        let reply2 = client2.search(&search_request("long"), &|| false).unwrap();
+        assert_eq!(reply2.text, "stdio-fallback");
+        client2.shutdown();
+
+        // Case 3: running daemon with mismatched version -> refuses reuse and falls back to stdio.
+        let sock_dir = folder.0.join("mv");
+        fs::create_dir(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mismatch_sock = sock_dir.join("v1.sock");
+        let valid_token = "a".repeat(64);
+        write_test_token(&mismatch_sock, &valid_token);
+        let listener = UnixListener::bind(&mismatch_sock).unwrap();
+        fs::set_permissions(&mismatch_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let server_token = valid_token.clone();
+        let server_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok()
+                    && let Ok(req) = serde_json::from_str::<Value>(&line)
+                {
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let reply = json!({
+                        "id": id,
+                        "result": {
+                            "ok": true,
+                            "version": "0.0.1-mismatch",
+                            "protocol": 2,
+                            "token": server_token,
+                        },
+                        "error": null,
+                    });
+                    let _ = writeln!(writer, "{reply}");
+                }
+            }
+        });
+        let bin3 = bin.clone();
+        let client3 = CodeSearchClient::new_with_socket(
+            move || Some(bin3.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(mismatch_sock),
+        );
+        let reply3 = client3
+            .search(&search_request("mismatch"), &|| false)
+            .unwrap();
+        assert_eq!(reply3.text, "stdio-fallback");
+        client3.shutdown();
+        server_thread.join().unwrap();
+
+        // Case 4: running daemon with mismatched session token -> refuses reuse, never sends
+        // search RPC to the socket, and falls back to stdio.
+        let tok_dir = folder.0.join("tm");
+        fs::create_dir(&tok_dir).unwrap();
+        fs::set_permissions(&tok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let tok_sock = tok_dir.join("v1.sock");
+        write_test_token(&tok_sock, &"b".repeat(64));
+        let tok_listener = UnixListener::bind(&tok_sock).unwrap();
+        fs::set_permissions(&tok_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let saw_non_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_non_ping_srv = saw_non_ping.clone();
+        let tok_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = tok_listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if let Ok(req) = serde_json::from_str::<Value>(&line) {
+                        if req["method"].as_str() != Some("ping") {
+                            saw_non_ping_srv.store(true, Ordering::Relaxed);
+                        }
+                        let id = req["id"].as_u64().unwrap_or(0);
+                        let reply = json!({
+                            "id": id,
+                            "result": {
+                                "ok": true,
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "protocol": PROTOCOL_VERSION,
+                                "token": "c".repeat(64),
+                            },
+                            "error": null,
+                        });
+                        let _ = writeln!(writer, "{reply}");
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let bin4 = bin.clone();
+        let client4 = CodeSearchClient::new_with_socket(
+            move || Some(bin4.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(tok_sock),
+        );
+        let reply4 = client4
+            .search(&search_request("token-check"), &|| false)
+            .unwrap();
+        assert_eq!(reply4.text, "stdio-fallback");
+        client4.shutdown();
+        tok_thread.join().unwrap();
+        assert!(
+            !saw_non_ping.load(Ordering::Relaxed),
+            "client must never send search RPCs after token mismatch"
+        );
+
+        // Case 5: world-writable (0o666) socket inode inside a 0o700 dir -> refused before connect.
+        let perm_dir = folder.0.join("pm");
+        fs::create_dir(&perm_dir).unwrap();
+        fs::set_permissions(&perm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let perm_sock = perm_dir.join("v1.sock");
+        write_test_token(&perm_sock, &"d".repeat(64));
+        let _perm_listener = UnixListener::bind(&perm_sock).unwrap();
+        fs::set_permissions(&perm_sock, fs::Permissions::from_mode(0o666)).unwrap();
+        let bin5 = bin.clone();
+        let client5 = CodeSearchClient::new_with_socket(
+            move || Some(bin5.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(perm_sock),
+        );
+        let reply5 = client5
+            .search(&search_request("bad-sock-mode"), &|| false)
+            .unwrap();
+        assert_eq!(reply5.text, "stdio-fallback");
+        client5.shutdown();
+
+        // Case 6: wedged/silent listener (accepts or holds socket without replying to ping) ->
+        // bounded by ping_timeout, falls back to stdio, and shutdown completes promptly.
+        let hang_dir = folder.0.join("hg");
+        fs::create_dir(&hang_dir).unwrap();
+        fs::set_permissions(&hang_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_sock = hang_dir.join("v1.sock");
+        write_test_token(&hang_sock, &"e".repeat(64));
+        let hang_listener = UnixListener::bind(&hang_sock).unwrap();
+        fs::set_permissions(&hang_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let hang_thread = thread::spawn(move || {
+            let _accepted = hang_listener.accept();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let fast_cfg = ClientConfig {
+            ping_timeout: Duration::from_millis(200),
+            ..ClientConfig::default()
+        };
+        let start = Instant::now();
+        let bin6 = bin.clone();
+        let client6 = CodeSearchClient::new_with_socket(
+            move || Some(bin6.clone()),
+            fast_cfg.clone(),
+            SpawnLimits::default(),
+            Some(hang_sock),
+        );
+        let reply6 = client6
+            .search(&search_request("wedged-ping"), &|| false)
+            .unwrap();
+        assert_eq!(reply6.text, "stdio-fallback");
+        client6.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "wedged socket fallback took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = stop_tx.send(());
+        hang_thread.join().unwrap();
+
+        // Case 7: slow-drip peer sending 1 byte every 50ms must not extend a 200ms ping_timeout.
+        let drip_dir = folder.0.join("dr");
+        fs::create_dir(&drip_dir).unwrap();
+        fs::set_permissions(&drip_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let drip_sock = drip_dir.join("v1.sock");
+        let drip_token = "f".repeat(64);
+        write_test_token(&drip_sock, &drip_token);
+        let drip_listener = UnixListener::bind(&drip_sock).unwrap();
+        fs::set_permissions(&drip_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let drip_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = drip_listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                // Drip 1 byte every 50ms (>3s total if allowed to finish).
+                let payload = format!(
+                    "{{\"id\":1,\"result\":{{\"ok\":true,\"version\":\"{}\",\"protocol\":2,\"token\":\"{}\"}}}}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    drip_token
+                );
+                for byte in payload.as_bytes() {
+                    if stream.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let drip_start = Instant::now();
+        let client7 = CodeSearchClient::new_with_socket(
+            move || Some(bin.clone()),
+            fast_cfg,
+            SpawnLimits::default(),
+            Some(drip_sock),
+        );
+        let reply7 = client7
+            .search(&search_request("slow-drip"), &|| false)
+            .unwrap();
+        assert_eq!(reply7.text, "stdio-fallback");
+        let drip_elapsed = drip_start.elapsed();
+        client7.shutdown();
+        assert!(
+            drip_elapsed < Duration::from_millis(1200),
+            "slow-drip peer extended ping_timeout: {drip_elapsed:?}"
+        );
+        drip_thread.join().unwrap();
     }
 }

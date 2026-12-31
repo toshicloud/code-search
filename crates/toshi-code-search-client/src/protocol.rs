@@ -2,6 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -381,23 +385,79 @@ pub(crate) fn frame(id: u64, method: &str, params: impl Serialize) -> Result<Vec
     Ok(output.0)
 }
 
-pub(crate) fn read_responses(stdout: impl Read, pending: &Pending) -> io::Result<()> {
-    let mut input = BufReader::new(stdout);
-    let mut line = Vec::new();
+pub(crate) fn read_one_response(
+    input: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<RpcResponse> {
+    line.clear();
+    input
+        .by_ref()
+        .take(MAX_FRAME_BYTES as u64 + 1)
+        .read_until(b'\n', line)?;
+    if line.pop() != Some(b'\n') {
+        return Err(io::Error::other(
+            "incomplete or oversized code search frame",
+        ));
+    }
+    serde_json::from_slice(line).map_err(Into::into)
+}
+
+/// Read one bounded JSON-RPC response frame from `reader` before an absolute `deadline`,
+/// updating `SO_RCVTIMEO` before each read so a slow-drip peer cannot extend the deadline.
+#[cfg(unix)]
+pub(crate) fn read_one_unix_response_before(
+    reader: &mut BufReader<UnixStream>,
+    line: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<RpcResponse> {
+    line.clear();
     loop {
-        line.clear();
-        input
-            .by_ref()
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if line.pop() != Some(b'\n') {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ping response timed out",
+            ));
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
             return Err(io::Error::other(
                 "incomplete or oversized code search frame",
             ));
         }
-        let response: RpcResponse = serde_json::from_slice(&line)?;
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let count = end.unwrap_or(chunk.len());
+        if count > MAX_FRAME_BYTES - line.len() {
+            return Err(io::Error::other(
+                "incomplete or oversized code search frame",
+            ));
+        }
+        line.extend_from_slice(&chunk[..count]);
+        reader.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            return serde_json::from_slice(line).map_err(Into::into);
+        }
+    }
+}
+
+pub(crate) fn read_responses_buffered(
+    mut input: impl BufRead,
+    pending: &Pending,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        let response = read_one_response(&mut input, &mut line)?;
         if let Some(reply) = lock(pending).remove(&response.id) {
             let _ = reply.send(Ok(response));
         }
     }
+}
+
+pub(crate) fn read_responses(stdout: impl Read, pending: &Pending) -> io::Result<()> {
+    read_responses_buffered(BufReader::new(stdout), pending)
 }

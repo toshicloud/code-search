@@ -196,22 +196,19 @@ fn sessions_under_different_policies_never_share_an_index_in_either_order() {
 
 #[test]
 fn a_prewarm_request_without_a_policy_queues_nothing() {
-    let server = Server {
-        queue: Mutex::default(),
-        ready: Condvar::new(),
-        in_flight: AtomicUsize::new(0),
-        last_activity: Mutex::new(Instant::now()),
-        writer: Mutex::new(io::stdout()),
-        cache: new_server_cache(),
-        freshness: DiskFreshnessStore::default(),
-    };
+    let server = Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES, None);
+    let sink = ReplySink::new(io::sink());
     let ask = |params| {
         let request = Request {
             id: 1,
             method: "prewarm".into(),
             params,
         };
-        server.dispatch(request).unwrap().unwrap().result
+        server
+            .dispatch(STDIO_CONN_ID, &sink, request)
+            .unwrap()
+            .unwrap()
+            .result
     };
     assert_eq!(
         ask(json!({"cwd": "/w"})),
