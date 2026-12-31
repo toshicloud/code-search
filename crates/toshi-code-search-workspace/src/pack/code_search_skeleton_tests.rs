@@ -432,3 +432,344 @@ fn proto_wgsl_trace_resolves_imported_messages_and_shader_call_and_type_edges() 
         );
     }
 }
+
+mod indexless_fast_path_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    use crate::code_search::{CodeSearchCache, PrewarmCoordinator, WorkspaceCodeSearch};
+    use crate::pack::code_search::{
+        CodeSearchArgs, CodeSearchServices, run_code_search, run_code_search_with_cancel,
+    };
+    use crate::pack::fs::test_fs::MemFs;
+    use crate::pack::fs::{Contents, DigestStatus, Fs, Stat};
+    use crate::{FsError, ReadPolicy};
+
+    /// `Fs` wrapper counting `list` / `list_batch`, `stat`, and `read` calls independently.
+    struct CountingFs {
+        inner: MemFs,
+        lists: AtomicUsize,
+        stats: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl CountingFs {
+        fn new(inner: MemFs) -> Self {
+            Self {
+                inner,
+                lists: AtomicUsize::new(0),
+                stats: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn list_count(&self) -> usize {
+            self.lists.load(Ordering::Relaxed)
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Fs for CountingFs {
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            self.stats.fetch_add(1, Ordering::Relaxed);
+            self.inner.stat(path)
+        }
+
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(path)
+        }
+
+        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            self.inner.list(path)
+        }
+
+        fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
+            self.lists.fetch_add(paths.len(), Ordering::Relaxed);
+            self.inner.list_batch(paths)
+        }
+
+        fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+            self.inner.verify_digests(checks)
+        }
+
+        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+            self.inner.write(path, bytes, if_digest)
+        }
+
+        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+            self.inner.delete(path, if_digest)
+        }
+    }
+
+    struct PanicOnWaitCoord;
+
+    impl PrewarmCoordinator for PanicOnWaitCoord {
+        fn lookup_ready(
+            &self,
+            _: &str,
+            _: Option<&ReadPolicy>,
+        ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
+            None
+        }
+
+        fn wait_or_cancel_in_flight(
+            &self,
+            _: &str,
+            _: Option<&ReadPolicy>,
+            _: &dyn Fn() -> bool,
+        ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
+            panic!("indexless skeleton fast path must not wait on in-flight prewarm")
+        }
+    }
+
+    fn fixture_files() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "/ws/src/alpha.rs",
+                "pub struct Alpha;\npub fn alpha(x: usize) -> usize {\n    x + 1\n}\n",
+            ),
+            (
+                "/ws/src/deep/beta.rs",
+                "pub fn beta() -> bool {\n    true\n}\n",
+            ),
+            ("/ws/src/other.rs", "pub fn untouched_sibling() {}\n"),
+            ("/ws/notes.md", "# Title\n\nBody\n"),
+            ("/ws/.env", "API_KEY=super_secret_env\n"),
+            ("/ws/private/key.rs", "pub fn private_secret() {}\n"),
+        ]
+    }
+
+    #[test]
+    fn cold_skeleton_on_explicit_query_and_path_prefix_does_zero_lists_and_matches_warm() {
+        let files = fixture_files();
+        let warm_fs = MemFs::new(&files);
+        let warm = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+        warm.write()
+            .unwrap()
+            .index_workspace(&warm_fs, None)
+            .unwrap();
+
+        let cases = [
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs".into(),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "./src/alpha.rs src/deep/beta.rs notes.md".into(),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs,src/deep/beta.rs".into(),
+                limit: Some(1),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                path_prefix: Some("src/alpha.rs".into()),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs".into(),
+                max_bytes: Some(256),
+                ..Default::default()
+            },
+        ];
+
+        for args in cases {
+            let cold_fs = CountingFs::new(MemFs::new(&files));
+            let cold = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+            let cache =
+                CodeSearchCache::default().with_prewarm_coordinator(Arc::new(PanicOnWaitCoord));
+
+            let cold_done = run_code_search_with_cancel(
+                CodeSearchServices::indexes(&cold, &cache),
+                &args,
+                &cold_fs,
+                "s1",
+                None,
+                Some("/ws"),
+                &|| false,
+            )
+            .expect("cold indexless skeleton succeeds");
+
+            let warm_done = run_code_search(
+                &warm,
+                &CodeSearchCache::default(),
+                &args,
+                &warm_fs,
+                "s1",
+                None,
+                Some("/ws"),
+            )
+            .expect("warm skeleton succeeds");
+
+            assert_eq!(
+                cold_fs.list_count(),
+                0,
+                "indexless skeleton must perform ZERO list() calls for {args:?}"
+            );
+            assert!(
+                !cold_fs.inner.touched("/ws/src/other.rs"),
+                "must not touch sibling files for {args:?}: {:?}",
+                cold_fs.inner.calls()
+            );
+            assert_eq!(
+                cold_done.text, warm_done.text,
+                "outline mismatch for {args:?}"
+            );
+            assert_eq!(
+                cold_done.blocks, warm_done.blocks,
+                "provenance mismatch for {args:?}"
+            );
+            assert_eq!(
+                cold_done.truncated, warm_done.truncated,
+                "truncated mismatch for {args:?}"
+            );
+            assert!(
+                !cold.read().unwrap().is_workspace_indexed(),
+                "indexless skeleton must not walk or mark workspace indexed"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_skeleton_enforces_policy_env_gitignore_and_symlink_escape_denials() {
+        let mut files = fixture_files();
+        files.push(("/ws/.gitignore", "ignored.rs\n"));
+        files.push(("/ws/ignored.rs", "pub fn gitignored_fn() {}\n"));
+        files.push(("/ws/escape.rs", "pub fn linked_outside() {}\n"));
+
+        let policy = ReadPolicy {
+            read_denies: vec!["/ws/private/**".into()],
+            ..Default::default()
+        };
+
+        // 1. Denied policy path, `.env`, gitignored file, and symlink escape never leak.
+        for target in [".env", "private/key.rs", "ignored.rs", "escape.rs"] {
+            let mem = MemFs::new(&files).with_links(&[("/ws/escape.rs", "/outside/escape.rs")]);
+            let fs = CountingFs::new(mem);
+            let cold = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+            let args = CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: target.into(),
+                ..Default::default()
+            };
+            let out = run_code_search(
+                &cold,
+                &CodeSearchCache::default(),
+                &args,
+                &fs,
+                "s1",
+                Some(&policy),
+                Some("/ws"),
+            )
+            .expect("returns no-match cleanly");
+            assert!(
+                out.text
+                    .starts_with("No matching readable files found for skeleton."),
+                "{target}: {}",
+                out.text
+            );
+            for secret in [
+                "super_secret_env",
+                "private_secret",
+                "gitignored_fn",
+                "linked_outside",
+            ] {
+                assert!(!out.text.contains(secret), "{target} leaked {secret}");
+            }
+            assert!(
+                !fs.inner.touched("/ws/.env") && !fs.inner.touched("/ws/private/key.rs"),
+                "{target} touched denied path: {:?}",
+                fs.inner.calls()
+            );
+        }
+
+        // 2. Allowed file with active deny policy still uses zero-list fast path.
+        let fs = CountingFs::new(MemFs::new(&files));
+        let cold = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+        let args = CodeSearchArgs {
+            mode: Some("skeleton".into()),
+            query: "src/alpha.rs".into(),
+            ..Default::default()
+        };
+        let out = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            Some(&policy),
+            Some("/ws"),
+        )
+        .unwrap();
+        assert_eq!(fs.list_count(), 0);
+        assert!(out.text.contains("fn alpha"), "{}", out.text);
+        assert!(fs.read_count() <= 2); // .gitignore + src/alpha.rs
+    }
+
+    #[test]
+    fn cold_skeleton_falls_through_cleanly_for_directories_and_missing_files() {
+        let files = fixture_files();
+        let fs = CountingFs::new(MemFs::new(&files));
+        let cold = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+
+        // Missing file falls through and emits nearest-path suggestion.
+        let missing = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpa.rs".into(),
+                ..Default::default()
+            },
+            &fs,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert!(
+            missing.text.contains("nearest indexed paths: src/alpha.rs"),
+            "{}",
+            missing.text
+        );
+        assert!(
+            fs.list_count() > 0,
+            "missing file fell through to indexed walk"
+        );
+
+        // Directory query falls through and outlines every file in `src/`.
+        let dir_fs = CountingFs::new(MemFs::new(&files));
+        let dir_cold = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+        let dir = run_code_search(
+            &dir_cold,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src".into(),
+                ..Default::default()
+            },
+            &dir_fs,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert!(
+            dir.text.contains("src/alpha.rs") && dir.text.contains("src/deep/beta.rs"),
+            "{}",
+            dir.text
+        );
+        assert!(dir_fs.list_count() > 0);
+    }
+}

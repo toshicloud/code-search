@@ -51,9 +51,20 @@ impl Coordinator {
     }
 
     fn ask(self: &Arc<Self>, startup: &Index, fs: &MemFs, policy: Option<&ReadPolicy>) -> Outcome {
+        self.ask_with_mode(startup, fs, policy, None)
+    }
+
+    fn ask_with_mode(
+        self: &Arc<Self>,
+        startup: &Index,
+        fs: &MemFs,
+        policy: Option<&ReadPolicy>,
+        mode: Option<&str>,
+    ) -> Outcome {
         let cache = CodeSearchCache::default().with_prewarm_coordinator(self.clone());
         let args = CodeSearchArgs {
             query: "prewarm_needle".into(),
+            mode: mode.map(str::to_owned),
             ..Default::default()
         };
         run_code_search_with_cancel(
@@ -196,6 +207,25 @@ fn ready_pool_checks_policy_and_reads_back_changed_and_deleted_hits_without_walk
 
 #[test]
 fn pending_publishes_to_startup_or_pool_without_a_foreground_walk() {
+    // Trace queries always join an in-flight prewarm before touching the filesystem.
+    for startup_root in ["/w", "/startup"] {
+        let index = empty("/w");
+        let startup = if startup_root == "/w" {
+            index.clone()
+        } else {
+            empty(startup_root)
+        };
+        let coord = Coordinator::new(Publication::Pending(index));
+        let fs = MemFs::new(&[FILE]);
+        let text = coord
+            .ask_with_mode(&startup, &fs, None, Some("trace"))
+            .unwrap()
+            .text;
+        assert!(text.contains("live.rs"), "{text}");
+        assert_eq!(coord.calls(), (usize::from(startup_root != "/w"), 1));
+        assert!(!fs.touched("list "), "{:?}", fs.calls());
+    }
+    // Small-repo auto queries fall below the lazy threshold and still join the in-flight prewarm.
     for startup_root in ["/w", "/startup"] {
         let index = empty("/w");
         let startup = if startup_root == "/w" {
@@ -208,20 +238,88 @@ fn pending_publishes_to_startup_or_pool_without_a_foreground_walk() {
         let text = coord.ask(&startup, &fs, None).unwrap().text;
         assert!(text.contains("live.rs"), "{text}");
         assert_eq!(coord.calls(), (usize::from(startup_root != "/w"), 1));
-        assert!(!fs.touched("list "), "{:?}", fs.calls());
     }
 }
 
 #[test]
 fn cancellation_during_either_wait_never_starts_a_walk() {
+    // Trace queries wait before touching the filesystem, so cancellation leaves zero FS calls.
+    for startup_root in ["/w", "/startup"] {
+        let coord = Coordinator::new(Publication::Cancel);
+        let fs = MemFs::new(&[FILE]);
+        let outcome = coord.ask_with_mode(&empty(startup_root), &fs, None, Some("trace"));
+        assert_eq!(outcome, Err(Failure::Host(FsError::cancelled())));
+        assert_eq!(coord.calls(), (usize::from(startup_root != "/w"), 1));
+        assert!(fs.calls().is_empty());
+    }
+    // Small-repo auto queries also cancel cleanly when joining the deferred prewarm wait.
     for startup_root in ["/w", "/startup"] {
         let coord = Coordinator::new(Publication::Cancel);
         let fs = MemFs::new(&[FILE]);
         let outcome = coord.ask(&empty(startup_root), &fs, None);
         assert_eq!(outcome, Err(Failure::Host(FsError::cancelled())));
         assert_eq!(coord.calls(), (usize::from(startup_root != "/w"), 1));
-        assert!(fs.calls().is_empty());
+        assert!(fs.reads().is_empty());
     }
+}
+
+#[test]
+fn cold_auto_search_above_lazy_threshold_skips_in_flight_wait_and_triggers_background_prewarm() {
+    let _guard = super::lazy::LazyMinFilesGuard::set(4);
+    struct NonBlockingCoord {
+        waits: AtomicUsize,
+        bg: AtomicUsize,
+    }
+    impl PrewarmCoordinator for NonBlockingCoord {
+        fn lookup_ready(&self, _: &str, _: Option<&ReadPolicy>) -> Option<Index> {
+            None
+        }
+        fn wait_or_cancel_in_flight(
+            &self,
+            _: &str,
+            _: Option<&ReadPolicy>,
+            _: &dyn Fn() -> bool,
+        ) -> Option<Index> {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            panic!("cold lazy search must not block on wait_or_cancel_in_flight")
+        }
+        fn start_background_prewarm(&self, root: &str, policy: Option<&ReadPolicy>) {
+            assert_eq!(root, "/w");
+            assert!(policy.is_some());
+            self.bg.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut files = vec![("/w/live.rs".to_owned(), FILE.1.to_owned())];
+    for i in 0..5 {
+        files.push((format!("/w/f{i}.rs"), format!("pub fn other_{i}() {{}}\n")));
+    }
+    let fs = MemFs::from_owned(&files);
+    let coord = Arc::new(NonBlockingCoord {
+        waits: AtomicUsize::new(0),
+        bg: AtomicUsize::new(0),
+    });
+    let cache = CodeSearchCache::default().with_prewarm_coordinator(coord.clone());
+    let policy = ReadPolicy::default();
+    let args = CodeSearchArgs {
+        query: "prewarm_needle".into(),
+        ..Default::default()
+    };
+    for startup_root in ["/w", "/startup"] {
+        let out = run_code_search_with_cancel(
+            CodeSearchServices::indexes(&empty(startup_root), &cache),
+            &args,
+            &fs,
+            "s1",
+            Some(&policy),
+            Some("/w"),
+            &|| false,
+        )
+        .unwrap();
+        assert!(out.text.contains("live.rs"), "{startup_root}: {}", out.text);
+    }
+    assert_eq!(coord.waits.load(Ordering::Relaxed), 0);
+    assert_eq!(coord.bg.load(Ordering::Relaxed), 2);
 }
 
 #[test]

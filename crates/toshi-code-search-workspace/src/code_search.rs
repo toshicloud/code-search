@@ -58,6 +58,7 @@ pub use denied_cache::{EditPrep, PreparedChange, PreparedEdit};
 use walk::READ_CHUNK;
 use walk::{GITIGNORE, empty_index};
 pub use walk::{IndexStats, WALK_CANCELLED, is_walk_cancelled};
+pub(crate) use walk::{is_junk_dir, is_obvious_binary_ext, parse_sha256_digest};
 
 /// The largest file indexed unless [`WorkspaceCodeSearch::with_max_file_bytes`] says otherwise.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1024 * 1024;

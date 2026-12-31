@@ -48,6 +48,10 @@ pub trait PrewarmCoordinator: Send + Sync {
         policy: Option<&ReadPolicy>,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>>;
+
+    /// Trigger a best-effort asynchronous background prewarm of `canonical_root` under `policy`
+    /// without blocking the caller. Defaults to a no-op.
+    fn start_background_prewarm(&self, _canonical_root: &str, _policy: Option<&ReadPolicy>) {}
 }
 
 /// The live indexes of the workspaces sessions search outside the startup root, one per session, sandbox policy

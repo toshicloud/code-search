@@ -1051,6 +1051,46 @@ mod pool_tests {
         );
     }
 
+    #[test]
+    fn start_background_prewarm_requires_policy_and_warms_asynchronously() {
+        let dir = TempDir::new("bg-prewarm");
+        let root = dir.0.to_str().unwrap();
+        std::fs::write(dir.0.join("lib.rs"), "pub fn bg_prewarm_symbol() {}\n").unwrap();
+        let walks = Arc::new(AtomicUsize::new(0));
+        let walks_cb = Arc::clone(&walks);
+        let prewarmer = Arc::new(prewarmer(Arc::new(move |r| {
+            walks_cb.fetch_add(1, Ordering::AcqRel);
+            WorkspaceCodeSearch::new(r)
+        })));
+        let coord = BundlePrewarmCoordinator(Arc::clone(&prewarmer));
+
+        // Without a policy, background prewarm walks nothing.
+        coord.start_background_prewarm(root, None);
+        prewarmer.wait_idle();
+        assert_eq!(walks.load(Ordering::Acquire), 0);
+        assert!(
+            coord
+                .lookup_ready(root, Some(&ReadPolicy::default()))
+                .is_none()
+        );
+
+        // With a policy, background prewarm runs asynchronously and populates the ready pool.
+        let policy = ReadPolicy::default();
+        coord.start_background_prewarm(root, Some(&policy));
+        prewarmer.wait_idle();
+        assert_eq!(walks.load(Ordering::Acquire), 1);
+        let ready = coord
+            .lookup_ready(root, Some(&policy))
+            .expect("background prewarm published ready workspace");
+        assert!(
+            !ready
+                .read()
+                .unwrap()
+                .search("bg_prewarm_symbol", 5)
+                .is_empty()
+        );
+    }
+
     fn paused_prewarm(root: &str) -> (Arc<SessionPrewarmer>, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, start) = mpsc::channel();
         let (release, resume) = mpsc::channel();
