@@ -177,7 +177,7 @@ enum LazySectionBuf {
         off: usize,
         len: usize,
         raw_len: usize,
-        inflated: Arc<OnceLock<Arc<[u8]>>>,
+        inflated: Arc<OnceLock<Option<Arc<[u8]>>>>,
     },
 }
 
@@ -208,18 +208,20 @@ impl LazySectionBuf {
         ))
     }
 
-    fn as_slice<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
+    fn as_slice<'a>(&'a self, data: &'a [u8]) -> Option<&'a [u8]> {
         match self {
-            Self::Mapped { off, len } => &data[*off..*off + *len],
-            Self::Deflated { off, len, raw_len, inflated } => {
-                inflated.get_or_init(|| {
-                    let section = &data[*off..*off + *len];
-                    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&section[8..], *raw_len)
-                        .expect("pre-validated deflated section must inflate");
-                    debug_assert_eq!(out.len(), *raw_len);
-                    Arc::from(out)
+            Self::Mapped { off, len } => slice_at(data, *off, *len),
+            Self::Deflated { off, len, raw_len, inflated } => inflated
+                .get_or_init(|| {
+                    let section = slice_at(data, *off, *len)?;
+                    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(
+                        section.get(8..)?,
+                        *raw_len,
+                    )
+                    .ok()?;
+                    (out.len() == *raw_len).then(|| Arc::from(out))
                 })
-            }
+                .as_deref(),
         }
     }
 
@@ -227,7 +229,9 @@ impl LazySectionBuf {
     fn owned_bytes(&self) -> usize {
         match self {
             Self::Mapped { .. } => 0,
-            Self::Deflated { inflated, .. } => inflated.get().map_or(0, |b| b.len()),
+            Self::Deflated { inflated, .. } => {
+                inflated.get().and_then(Option::as_deref).map_or(0, <[u8]>::len)
+            }
         }
     }
 }
@@ -582,12 +586,16 @@ impl ImmutableShard {
     }
 
     pub(crate) fn trigram_df(&self, trigram: u32) -> u32 {
-        self.trigrams.df(self.trigrams_buf.as_slice(self.data()), trigram)
+        let Some(bytes) = self.trigrams_buf.as_slice(self.data()) else {
+            return 0;
+        };
+        self.trigrams.df(bytes, trigram)
     }
 
     /// Sorted base ids to search, including docs without a complete trigram index.
     pub(crate) fn trigram_candidates(&self, query: &TrigramQuery) -> Option<Vec<u32>> {
-        self.trigrams.candidates(self.trigrams_buf.as_slice(self.data()), self.doc_count, query)
+        let bytes = self.trigrams_buf.as_slice(self.data())?;
+        self.trigrams.candidates(bytes, self.doc_count, query)
     }
 
     pub(crate) fn trigram_entry_count(&self) -> usize {

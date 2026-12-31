@@ -212,11 +212,15 @@ impl<'a> DocRef<'a> {
         }
     }
 
-    pub(super) fn content(self) -> Cow<'a, str> {
+    pub(super) fn content_opt(self) -> Option<Cow<'a, str>> {
         match self {
-            Self::Delta(doc) => doc.content.as_cow(),
-            Self::Base(base, id) => base.shard.content(id).unwrap_or_default(),
+            Self::Delta(doc) => Some(doc.content.as_cow()),
+            Self::Base(base, id) => base.shard.content(id),
         }
+    }
+
+    pub(super) fn content(self) -> Cow<'a, str> {
+        self.content_opt().unwrap_or_default()
     }
 
     pub(super) fn content_arc(self) -> Option<Arc<str>> {

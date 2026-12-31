@@ -70,10 +70,12 @@ fn name_tokens(name: &str) -> Option<Vec<String>> {
     (!tokens.is_empty() && !tokens.iter().any(|t| is_hex_hash_token(t))).then_some(tokens)
 }
 
-/// A file the census must read, of either layer: its path, borrowed from the index, and its text.
+/// A file the census must read, of either layer: its path, borrowed from the index, its text, and
+/// whether reading its content failed (e.g. a transient external-content read miss).
 pub(in super::super) struct CensusDoc<'a> {
     pub(in super::super) path: CensusPath<'a>,
     pub(in super::super) text: Cow<'a, str>,
+    pub(in super::super) unreadable: bool,
 }
 
 /// A census file's path, which outlives the [`CensusDoc`] it is read from.
@@ -88,9 +90,14 @@ impl<'a> CensusPath<'a> {
 
 impl<'a> CensusDoc<'a> {
     fn of(doc: DocRef<'a>) -> Self {
+        let (text, unreadable) = match doc.content_opt() {
+            Some(text) => (text, false),
+            None => (Cow::Borrowed(""), true),
+        };
         Self {
             path: CensusPath(doc.path()),
-            text: doc.content(),
+            text,
+            unreadable,
         }
     }
 }
@@ -112,7 +119,7 @@ fn inflate_docs<'a>(
     let inflate = |chunk: &[(DocKey, DocRef<'a>)]| {
         chunk.iter().filter_map(|&(key, doc)| {
             let doc = CensusDoc::of(doc);
-            keep(key, &doc.text).then_some(doc)
+            (doc.unreadable || keep(key, &doc.text)).then_some(doc)
         }).collect::<Vec<_>>()
     };
     if refs.len() < 32 {

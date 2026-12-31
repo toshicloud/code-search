@@ -834,11 +834,19 @@ impl CodeSearchIndex {
         }
         // Only the files that can name the symbol are inflated; the census still counts and resolves over every admitted one.
         let texts = self.census_candidates(path, symbol, reported, &admitted);
-        let docs = texts.iter().map(|d| (d.path.as_str(), &*d.text, self.find(d.path.as_str()).and_then(DocRef::sha256)));
-        let report = caller_check::census_with_hashes(
+        let docs = texts.iter().filter(|d| !d.unreadable).map(|d| {
+            (d.path.as_str(), &*d.text, self.find(d.path.as_str()).and_then(DocRef::sha256))
+        });
+        let mut report = caller_check::census_with_hashes(
             self.graph_view(), Some(&compiler_edges_guard), path, symbol, reported, &admitted, docs,
         );
-        self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).insert(version, key, report.clone());
+        for d in texts.iter().filter(|d| d.unreadable) {
+            report.mark_unverified(Some(d.path.as_str().to_owned()), 0);
+        }
+        // Never cache reports with unverified files (including transient external-content read failures).
+        if report.unverified_files == 0 {
+            self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).insert(version, key, report.clone());
+        }
         report
     }
 

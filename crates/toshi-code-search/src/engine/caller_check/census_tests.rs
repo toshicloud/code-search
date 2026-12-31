@@ -275,3 +275,99 @@ fn caller_check_report_cache_hits_and_invalidates_on_scope_reported_and_mutation
     assert_eq!(after_edges, after_remove);
     assert_eq!(index.caller_check_cache_stats(), (2, 6));
 }
+
+#[test]
+fn caller_check_never_caches_transient_external_content_read_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::shard_store::{ContentBacking, InMemoryShardStore, IndexShardStore, ShardBytes};
+
+    struct FlakyBacking {
+        files: BTreeMap<String, String>,
+        fail_caller: AtomicBool,
+    }
+
+    impl ContentBacking for FlakyBacking {
+        fn read_verified(&self, _root: &str, path: &str, expected: &[u8; 32]) -> Option<String> {
+            if self.fail_caller.load(Ordering::Relaxed) && path == "src/caller.rs" {
+                return None;
+            }
+            let text = self.files.get(path)?;
+            (crate::sha256::sha256_bytes(text.as_bytes()) == *expected).then(|| text.clone())
+        }
+    }
+
+    struct BackingStore {
+        shards: InMemoryShardStore,
+        backing: Arc<FlakyBacking>,
+    }
+
+    impl IndexShardStore for BackingStore {
+        fn load_shard(&self, key: &str) -> Option<ShardBytes> {
+            self.shards.load_shard(key)
+        }
+
+        fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
+            self.shards.store_shard(key, bytes)
+        }
+
+        fn content_backing(&self) -> Option<Arc<dyn ContentBacking>> {
+            Some(self.backing.clone())
+        }
+    }
+
+    let files = BTreeMap::from([
+        ("src/def.rs".to_owned(), "pub fn flaky_target() {}\n".to_owned()),
+        ("src/caller.rs".to_owned(), "fn run() { flaky_target(); }\n".to_owned()),
+    ]);
+    let backing = Arc::new(FlakyBacking { files: files.clone(), fail_caller: AtomicBool::new(false) });
+    let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
+
+    let mut index = CodeSearchIndex::new();
+    for (path, text) in &files {
+        assert!(index.upsert_file(path, text));
+    }
+    let key = content_hash_hex(b"caller-check-flaky-external");
+    assert!(index.seal_to_shard_in(&store, &key, Some("/workspace")));
+
+    let symbol = index
+        .symbols_in("src/def.rs")
+        .iter()
+        .find(|s| s.name == "flaky_target")
+        .cloned()
+        .expect("definition");
+    // Empty reported graph so `src/caller.rs` is an unreported caller candidate (not in must_keep).
+    let reported = super::SymbolGraph::default();
+
+    // Transient read failure on `src/caller.rs`: must mark unverified, stay incomplete, and NOT cache.
+    backing.fail_caller.store(true, Ordering::Relaxed);
+    let failed = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
+    assert!(!failed.complete, "{failed:?}");
+    assert_eq!(failed.unverified_files, 1, "{failed:?}");
+    assert!(
+        failed.frontier.iter().any(|s| {
+            s.path == "src/caller.rs" && s.reason == super::FrontierReason::UnreadableOrDrifted
+        }),
+        "{failed:?}"
+    );
+    assert_eq!(index.caller_check_cache_stats(), (0, 1));
+
+    // Restore reads without mutating the index: repeat call must miss and detect the unaccounted caller.
+    backing.fail_caller.store(false, Ordering::Relaxed);
+    let recovered = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
+    assert!(!recovered.complete, "{recovered:?}");
+    assert_eq!(recovered.unverified_files, 0, "{recovered:?}");
+    assert!(
+        recovered.frontier.iter().any(|s| {
+            s.path == "src/caller.rs" && s.reason == super::FrontierReason::UnaccountedCall
+        }),
+        "{recovered:?}"
+    );
+    assert_eq!(index.caller_check_cache_stats(), (0, 2));
+
+    // Now that all files read cleanly with 0 unverified files, repeating hits the report cache.
+    let cached = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
+    assert_eq!(cached, recovered);
+    assert_eq!(index.caller_check_cache_stats(), (1, 2));
+}
