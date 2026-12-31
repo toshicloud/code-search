@@ -160,6 +160,8 @@ fn caller_check_hits_parse_cache_on_repeat_and_misses_on_content_change() {
     assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), Some(0));
     assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v1), Some(0));
 
+    // Clear the report cache so the repeat call exercises the underlying parse cache directly.
+    index.clear_caller_check_cache();
     let (hits_before, _) = parse_cache::test_stats();
     let second = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
     let (hits_after, _) = parse_cache::test_stats();
@@ -188,4 +190,88 @@ fn caller_check_hits_parse_cache_on_repeat_and_misses_on_content_change() {
     assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, def_src), Some(2));
     assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), Some(2));
     assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v2), Some(0));
+}
+
+#[test]
+fn caller_check_report_cache_hits_and_invalidates_on_scope_reported_and_mutations() {
+    use super::super::compiler_edges::{CompilerEdge, CompilerEdgeKind, EdgeSource};
+
+    let mut index = CodeSearchIndex::new();
+    assert!(index.upsert_file("src/def.rs", "pub fn cache_target() {}\n"));
+    assert!(index.upsert_file("src/a.rs", "fn run_a() { cache_target(); }\n"));
+    assert!(index.upsert_file("src/b.rs", "fn run_b() { cache_target(); }\n"));
+
+    let symbol = index
+        .symbols_in("src/def.rs")
+        .iter()
+        .find(|s| s.name == "cache_target")
+        .cloned()
+        .expect("definition");
+    let reported_all = index.symbol_graph(
+        "src/def.rs",
+        &symbol,
+        super::super::graph::GraphCaps::TRACE,
+        |_| true,
+    );
+
+    assert_eq!(index.caller_check_cache_stats(), (0, 0));
+
+    // First call misses and populates the cache.
+    let first = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert!(first.complete, "{first:?}");
+    assert_eq!(index.caller_check_cache_stats(), (0, 1));
+
+    // Identical repeat call hits the cache without re-running census.
+    let second = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert_eq!(second, first);
+    assert_eq!(index.caller_check_cache_stats(), (1, 1));
+
+    // Different `allow_path` predicate misses and returns the scoped verdict.
+    let scoped = index.caller_check("src/def.rs", &symbol, &reported_all, |p| p != "src/b.rs");
+    assert!(scoped.complete, "{scoped:?}");
+    assert_eq!(scoped.scanned_files, 2);
+    assert_eq!(first.scanned_files, 3);
+    assert_eq!(index.caller_check_cache_stats(), (1, 2));
+
+    // Different `reported` graph misses and reports the unaccounted callers.
+    let empty_reported = super::SymbolGraph::default();
+    let unreported = index.caller_check("src/def.rs", &symbol, &empty_reported, |_| true);
+    assert!(!unreported.complete, "{unreported:?}");
+    assert_eq!(unreported.total_open_sites, 2);
+    assert_eq!(index.caller_check_cache_stats(), (1, 3));
+
+    // `upsert_file` bumps content_version and invalidates cached reports.
+    assert!(index.upsert_file("src/c.rs", "fn run_c() { cache_target(); }\n"));
+    let after_upsert = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert!(!after_upsert.complete, "{after_upsert:?}");
+    assert_eq!(after_upsert.scanned_files, 4);
+    assert_eq!(index.caller_check_cache_stats(), (1, 4));
+
+    // Repeat after upsert hits again.
+    let after_upsert_hit = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert_eq!(after_upsert_hit, after_upsert);
+    assert_eq!(index.caller_check_cache_stats(), (2, 4));
+
+    // `remove_file` bumps content_version and invalidates cached reports.
+    assert!(index.remove_file("src/c.rs"));
+    let after_remove = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert!(after_remove.complete, "{after_remove:?}");
+    assert_eq!(after_remove.scanned_files, 3);
+    assert_eq!(index.caller_check_cache_stats(), (2, 5));
+
+    // `record_compiler_edges` bumps content_version and invalidates cached reports.
+    index.record_compiler_edges([CompilerEdge {
+        caller_path: "src/a.rs".into(),
+        caller_line: 1,
+        caller_symbol: Some("run_a".into()),
+        callee_path: "src/def.rs".into(),
+        callee_line: 1,
+        callee_symbol: "cache_target".into(),
+        kind: CompilerEdgeKind::Calls,
+        source: EdgeSource::Lsp,
+        confidence: 95,
+    }]);
+    let after_edges = index.caller_check("src/def.rs", &symbol, &reported_all, |_| true);
+    assert_eq!(after_edges, after_remove);
+    assert_eq!(index.caller_check_cache_stats(), (2, 6));
 }

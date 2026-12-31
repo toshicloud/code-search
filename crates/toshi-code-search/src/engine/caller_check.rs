@@ -233,6 +233,7 @@ impl CallerCheckReport {
 /// path the caller's `allow_path` admits (the files read, counted and resolved against); `docs` is the path and
 /// content of each of them that can name the symbol, and a file left out of it must name neither the symbol nor an alias.
 /// `compiler_edges` only ever adds supertypes, so it can open a mention and never account for one.
+#[cfg(test)]
 pub(super) fn census<'d>(
     graph: GraphView<'_>,
     compiler_edges: Option<&CompilerEdgeStore>,
@@ -242,8 +243,31 @@ pub(super) fn census<'d>(
     allowed: &HashSet<&'d str>,
     docs: impl IntoIterator<Item = (&'d str, &'d str)>,
 ) -> CallerCheckReport {
-    let mut docs: Vec<(&str, &str)> = docs.into_iter().collect();
-    docs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    census_with_hashes(
+        graph,
+        compiler_edges,
+        path,
+        symbol,
+        reported,
+        allowed,
+        docs.into_iter().map(|(p, text)| (p, text, None)),
+    )
+}
+
+/// Like [`census`], carrying each document's precomputed SHA-256 digest into the parse cache when available.
+pub(super) fn census_with_hashes<'d>(
+    graph: GraphView<'_>,
+    compiler_edges: Option<&CompilerEdgeStore>,
+    path: &str,
+    symbol: &SymbolDef,
+    reported: &SymbolGraph,
+    allowed: &HashSet<&'d str>,
+    docs: impl IntoIterator<Item = (&'d str, &'d str, Option<[u8; 32]>)>,
+) -> CallerCheckReport {
+    let mut raw_docs: Vec<(&str, &str, Option<[u8; 32]>)> = docs.into_iter().collect();
+    raw_docs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let docs: Vec<(&str, &str)> = raw_docs.iter().map(|&(p, text, _)| (p, text)).collect();
+    let hashes: Vec<Option<[u8; 32]>> = raw_docs.iter().map(|&(_, _, hash)| hash).collect();
     let container = graph.container_of(path, symbol);
     let def_idx = docs.binary_search_by_key(&path, |d| d.0).ok().filter(|_| symbol.kind == SymbolKind::Function);
     let sig_slot = TargetSigSlot::default();
@@ -275,10 +299,10 @@ pub(super) fn census<'d>(
             );
             sig_slot.publish(sig);
             // The parser's language cache is still empty: extraction set its own language.
-            scans.push((i, census.scan_file(&mut parser, docs[i], Parse::Definition(tree))));
+            scans.push((i, census.scan_file(&mut parser, docs[i], hashes[i], Parse::Definition(tree))));
         }
         while let Some(&i) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            scans.push((i, census.scan_file(&mut parser, docs[i], Parse::Fresh)));
+            scans.push((i, census.scan_file(&mut parser, docs[i], hashes[i], Parse::Fresh)));
         }
         scans
     };
@@ -316,8 +340,8 @@ struct ScanParser {
 }
 
 impl ScanParser {
-    fn parse(&mut self, lang: AstLang, content: &str) -> Option<Tree> {
-        parse_cache::parse_cached(lang, content, || {
+    fn parse(&mut self, lang: AstLang, content: &str, precomputed_sha256: Option<[u8; 32]>) -> Option<Tree> {
+        parse_cache::parse_cached_with_hash(lang, content, precomputed_sha256, || {
             if self.last_lang != Some(lang) {
                 self.last_lang = None;
                 self.inner.set_language(&lang.grammar()).ok()?;
@@ -418,11 +442,17 @@ impl Census<'_> {
     fn scan_chunk(&mut self, docs: &[(&str, &str)], slots: &mut [FileScan]) {
         let mut parser = ScanParser::default();
         for (&doc, slot) in docs.iter().zip(slots) {
-            *slot = self.scan_file(&mut parser, doc, Parse::Fresh);
+            *slot = self.scan_file(&mut parser, doc, None, Parse::Fresh);
         }
     }
 
-    fn scan_file(&mut self, parser: &mut ScanParser, (doc_path, content): (&str, &str), parse: Parse) -> FileScan {
+    fn scan_file(
+        &mut self,
+        parser: &mut ScanParser,
+        (doc_path, content): (&str, &str),
+        precomputed_sha256: Option<[u8; 32]>,
+        parse: Parse,
+    ) -> FileScan {
         self.doc_imports.take();
         let mut report = FileScan::default();
         let name = self.symbol.name.as_str();
@@ -450,7 +480,7 @@ impl Census<'_> {
             return report;
         };
         let tree = match parse {
-            Parse::Fresh => parser.parse(lang, content),
+            Parse::Fresh => parser.parse(lang, content, precomputed_sha256),
             Parse::Definition(tree) => tree,
         };
         let Some(tree) = tree else {

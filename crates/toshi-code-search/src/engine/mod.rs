@@ -11,7 +11,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use sha2::{Digest, Sha256};
 
 pub mod ast;
 mod ast_langs;
@@ -278,6 +281,96 @@ struct IndexedDoc {
     pub(super) fallback_symbol_is_test: Box<[bool]>,
 }
 
+const CALLER_CHECK_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CallerCheckCacheKey {
+    path: String,
+    symbol_name: String,
+    symbol_kind: SymbolKind,
+    start_line: usize,
+    end_line: usize,
+    admitted_digest: [u8; 32],
+    reported_digest: [u8; 32],
+}
+
+#[derive(Debug, Default)]
+struct CallerCheckCache {
+    version: u64,
+    clock: u64,
+    entries: HashMap<CallerCheckCacheKey, (u64, CallerCheckReport)>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl CallerCheckCache {
+    fn get(&mut self, version: u64, key: &CallerCheckCacheKey) -> Option<CallerCheckReport> {
+        if version < self.version {
+            return None;
+        }
+        if version > self.version {
+            self.entries.clear();
+            self.version = version;
+            return None;
+        }
+        let (last_used, report) = self.entries.get_mut(key)?;
+        self.clock += 1;
+        *last_used = self.clock;
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some(report.clone())
+    }
+
+    fn insert(&mut self, version: u64, key: CallerCheckCacheKey, report: CallerCheckReport) {
+        if version < self.version {
+            return;
+        }
+        if version > self.version {
+            self.entries.clear();
+            self.version = version;
+        }
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= CALLER_CHECK_CACHE_MAX_ENTRIES
+            && let Some(victim) = self.entries.iter().min_by_key(|(_, (used, _))| *used).map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&victim);
+        }
+        self.clock += 1;
+        self.entries.insert(key, (self.clock, report));
+    }
+}
+
+fn hash_admitted_paths(admitted: &HashSet<&str>) -> [u8; 32] {
+    let mut sorted: Vec<&str> = admitted.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut h = Sha256::new();
+    h.update((sorted.len() as u64).to_le_bytes());
+    for p in sorted {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    h.finalize().into()
+}
+
+fn hash_reported_edges(reported: &SymbolGraph) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for edges in [reported.callers.as_slice(), reported.tests.as_slice()] {
+        let mut pairs: Vec<(&str, usize)> = edges.iter().map(|e| (e.path.as_str(), e.line)).collect();
+        pairs.sort_unstable();
+        h.update((pairs.len() as u64).to_le_bytes());
+        for (path, line) in pairs {
+            h.update((path.len() as u64).to_le_bytes());
+            h.update(path.as_bytes());
+            h.update((line as u64).to_le_bytes());
+        }
+    }
+    h.finalize().into()
+}
+
 /// Live, incremental, field-weighted BM25 code search index: a sealed base shard, where there is one, under the
 /// delta every edit goes to (the internal overlay layer).
 #[derive(Debug, Default)]
@@ -296,6 +389,8 @@ pub struct CodeSearchIndex {
     body_index: FieldIndex,
     graph: graph::CallGraph,
     compiler_edges: RwLock<CompilerEdgeStore>,
+    content_version: AtomicU64,
+    caller_check_cache: Mutex<CallerCheckCache>,
 }
 
 impl CodeSearchIndex {
@@ -404,6 +499,7 @@ impl CodeSearchIndex {
 
         self.path_to_id.insert(doc.path.clone(), doc_id);
         self.docs.insert(doc_id, doc);
+        self.bump_content_version();
 
         true
     }
@@ -412,6 +508,7 @@ impl CodeSearchIndex {
     /// base (dropped once no base doc is left live).
     pub fn remove_file(&mut self, path: &str) -> bool {
         self.compiler_edges_mut().invalidate_file(path);
+        self.bump_content_version();
         self.graph.remove_file(path);
         let in_base = self.base.as_mut().is_some_and(|base| base.lookup_live(path).is_some_and(|id| base.tombstone(id)));
         if self.base.as_ref().is_some_and(|base| base.live_doc_count() == 0) {
@@ -516,6 +613,7 @@ impl CodeSearchIndex {
         self.doc_header_index.shrink_to_fit();
         self.body_index.shrink_to_fit();
         self.graph.shrink_to_fit();
+        self.caller_check_cache.get_mut().unwrap_or_else(PoisonError::into_inner).entries.shrink_to_fit();
     }
 
     /// Whether `path` is generated code or a fixture; neither where it is not indexed.
@@ -564,8 +662,26 @@ impl CodeSearchIndex {
         self.compiler_edges.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn bump_content_version(&self) {
+        self.content_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn caller_check_cache_stats(&self) -> (u64, u64) {
+        let cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        (cache.hits, cache.misses)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_caller_check_cache(&self) {
+        self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).entries.clear();
+    }
+
     pub fn record_compiler_edges(&self, edges: impl IntoIterator<Item = CompilerEdge>) -> usize {
-        self.compiler_edges_mut().insert_edges(edges)
+        let mut store = self.compiler_edges_mut();
+        let inserted = store.insert_edges(edges);
+        self.bump_content_version();
+        inserted
     }
 
     pub fn mark_compiler_edges_harvested(&self, rel: &str, symbol: &str, digest: &str) {
@@ -596,7 +712,9 @@ impl CodeSearchIndex {
             return Ok(0);
         }
         store.mark_scip_ingested(digest, scope_key);
-        Ok(store.insert_edges(edges))
+        let inserted = store.insert_edges(edges);
+        self.bump_content_version();
+        Ok(inserted)
     }
 
     /// The call graph across the live base docs, where there is a base, and the delta.
@@ -693,10 +811,35 @@ impl CodeSearchIndex {
             return CallerCheckReport::unverified(Some(path.to_owned()));
         }
         let admitted: HashSet<&str> = self.live_docs().map(|(_, d)| d.path()).filter(|p| allow_path(p)).collect();
+        let compiler_edges_guard = self.compiler_edges();
+        let version = self.content_version.load(Ordering::Acquire);
+        let key = CallerCheckCacheKey {
+            path: path.to_owned(),
+            symbol_name: symbol.name.clone(),
+            symbol_kind: symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            admitted_digest: hash_admitted_paths(&admitted),
+            reported_digest: hash_reported_edges(reported),
+        };
+        {
+            let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.get(version, &key) {
+                return hit;
+            }
+            #[cfg(test)]
+            {
+                cache.misses += 1;
+            }
+        }
         // Only the files that can name the symbol are inflated; the census still counts and resolves over every admitted one.
         let texts = self.census_candidates(path, symbol, reported, &admitted);
-        let docs = texts.iter().map(|d| (d.path.as_str(), &*d.text));
-        caller_check::census(self.graph_view(), Some(&self.compiler_edges()), path, symbol, reported, &admitted, docs)
+        let docs = texts.iter().map(|d| (d.path.as_str(), &*d.text, self.find(d.path.as_str()).and_then(DocRef::sha256)));
+        let report = caller_check::census_with_hashes(
+            self.graph_view(), Some(&compiler_edges_guard), path, symbol, reported, &admitted, docs,
+        );
+        self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).insert(version, key, report.clone());
+        report
     }
 
     /// Every indexed path `allow_path` admits, sorted.

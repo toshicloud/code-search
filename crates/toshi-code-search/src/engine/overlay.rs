@@ -605,6 +605,7 @@ impl CodeSearchIndex {
         self.doc_header_index = FieldIndex::default();
         self.body_index = FieldIndex::default();
         self.graph = CallGraph::default();
+        self.bump_content_version();
         true
     }
 
@@ -722,6 +723,7 @@ impl CodeSearchIndex {
                 return None;
             }
             self.base = Some(base);
+            self.bump_content_version();
             return Some((matched_paths, live_base_bytes, key.clone()));
         }
         None
@@ -745,6 +747,7 @@ impl CodeSearchIndex {
             return false;
         }
         self.base = Some(BaseLayer::new(shard));
+        self.bump_content_version();
         true
     }
 

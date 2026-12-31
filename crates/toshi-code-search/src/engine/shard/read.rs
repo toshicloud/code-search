@@ -168,6 +168,70 @@ impl SectionBuf {
     }
 }
 
+/// A deflated section verified at open time whose temporary inflated buffer is dropped immediately,
+/// retaining zero extra heap bytes until the first read materializes and shares it across clones.
+#[derive(Clone)]
+enum LazySectionBuf {
+    Mapped { off: usize, len: usize },
+    Deflated {
+        off: usize,
+        len: usize,
+        raw_len: usize,
+        inflated: Arc<OnceLock<Arc<[u8]>>>,
+    },
+}
+
+impl LazySectionBuf {
+    fn open_and_validate<T>(
+        data: &[u8],
+        (off, len, deflated): (usize, usize, bool),
+        validate: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<(Self, T)> {
+        if !deflated {
+            let parsed = validate(slice_at(data, off, len)?)?;
+            return Some((Self::Mapped { off, len }, parsed));
+        }
+        let section = slice_at(data, off, len)?;
+        let raw_len = usize_at(section, 0)?;
+        if !(1..=MAX_SECTION_RAW_BYTES).contains(&raw_len) {
+            return None;
+        }
+        let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&section[8..], raw_len).ok()?;
+        if out.len() != raw_len {
+            return None;
+        }
+        let parsed = validate(&out)?;
+        // Drop `out` right after open-time validation so the shard retains 0 inflated bytes until first read.
+        Some((
+            Self::Deflated { off, len, raw_len, inflated: Arc::new(OnceLock::new()) },
+            parsed,
+        ))
+    }
+
+    fn as_slice<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Mapped { off, len } => &data[*off..*off + *len],
+            Self::Deflated { off, len, raw_len, inflated } => {
+                inflated.get_or_init(|| {
+                    let section = &data[*off..*off + *len];
+                    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&section[8..], *raw_len)
+                        .expect("pre-validated deflated section must inflate");
+                    debug_assert_eq!(out.len(), *raw_len);
+                    Arc::from(out)
+                })
+            }
+        }
+    }
+
+    /// Retained inflated bytes; `0` until a deflated section is materialized by a read.
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Mapped { .. } => 0,
+            Self::Deflated { inflated, .. } => inflated.get().map_or(0, |b| b.len()),
+        }
+    }
+}
+
 /// A shard opened over its bytes, every section's place checked and kept.
 #[derive(Clone)]
 pub struct ImmutableShard {
@@ -188,7 +252,7 @@ pub struct ImmutableShard {
     terms_buf: SectionBuf,
     fields_buf: SectionBuf,
     graph_buf: SectionBuf,
-    trigrams_buf: SectionBuf,
+    trigrams_buf: LazySectionBuf,
     terms: StringTable,
     fields: [Field; FIELD_COUNT],
     graph: ShardGraph,
@@ -435,7 +499,9 @@ impl ImmutableShard {
         let terms = StringTable::open(terms_buf.as_slice(data), 0, terms_buf.len())?;
         let fields_buf = SectionBuf::open(data, fields)?;
         let graph_buf = SectionBuf::open(data, graph)?;
-        let trigrams_buf = SectionBuf::open(data, trigrams)?;
+        let (trigrams_buf, trigrams) = LazySectionBuf::open_and_validate(data, trigrams, |slice| {
+            open_trigrams(slice, 0, slice.len(), doc_count)
+        })?;
         let records_len = doc_count.checked_mul(DOC_RECORD_LEN)?;
         if records_len > docs.1 {
             return None;
@@ -457,7 +523,7 @@ impl ImmutableShard {
             terms,
             fields: Self::open_fields(fields_buf.as_slice(data), (0, fields_buf.len()), doc_count, terms.count())?,
             graph: ShardGraph::open(graph_buf.as_slice(data), 0, graph_buf.len(), doc_count)?,
-            trigrams: open_trigrams(trigrams_buf.as_slice(data), 0, trigrams_buf.len(), doc_count)?,
+            trigrams,
             terms_buf,
             fields_buf,
             graph_buf,
@@ -539,10 +605,26 @@ impl ImmutableShard {
     /// Where the shard's bytes lie and how many are charged to one shared mapping, inflated section buffers included.
     pub(crate) fn mapping_identity(&self) -> (usize, usize) {
         let data = self.data();
-        let owned = [&self.terms_buf, &self.fields_buf, &self.graph_buf, &self.trigrams_buf]
-            .into_iter()
-            .fold(0usize, |sum, buf| sum.saturating_add(buf.owned_bytes()));
+        let owned = self
+            .terms_buf
+            .owned_bytes()
+            .saturating_add(self.fields_buf.owned_bytes())
+            .saturating_add(self.graph_buf.owned_bytes())
+            .saturating_add(self.trigrams_buf.owned_bytes());
         (data.as_ptr() as usize, data.len().saturating_add(owned))
+    }
+
+    /// Retained heap bytes owned by this shard: inflated section buffers (lazy trigrams count
+    /// only once materialized), formatted hash strings, and cached external file content.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.terms_buf
+            .owned_bytes()
+            .saturating_add(self.fields_buf.owned_bytes())
+            .saturating_add(self.graph_buf.owned_bytes())
+            .saturating_add(self.trigrams_buf.owned_bytes())
+            .saturating_add(self.hash_cache_bytes())
+            .saturating_add(self.external_cache_bytes())
     }
 
     /// Every symbol record's name in range and on character boundaries, its kind known, its flag a bool.
