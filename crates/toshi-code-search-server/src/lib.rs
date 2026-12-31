@@ -24,6 +24,28 @@ enum Command {
     Version,
 }
 
+fn strip_socket_equals(arg: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    const PREFIX: &[u8] = b"--socket=";
+    let rest = arg.as_encoded_bytes().strip_prefix(PREFIX)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(rest).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = rest;
+        arg.to_str()?
+            .strip_prefix("--socket=")
+            .map(std::ffi::OsString::from)
+    }
+}
+
+fn valid_socket_os_value(value: &std::ffi::OsStr) -> bool {
+    let bytes = value.as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
 fn parse_args_with_env<I>(
     args: I,
     pool_capacity_env: Option<&str>,
@@ -46,6 +68,21 @@ where
     let mut parent_pid: Option<u32> = None;
     let mut socket_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
+        if arg == "--socket" {
+            let value = args.next()?;
+            if !valid_socket_os_value(&value) {
+                return None;
+            }
+            socket_path = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = strip_socket_equals(&arg) {
+            if !valid_socket_os_value(&value) {
+                return None;
+            }
+            socket_path = Some(PathBuf::from(value));
+            continue;
+        }
         let flag = arg.to_str()?;
         let (name, inline) = flag
             .split_once('=')
@@ -76,12 +113,6 @@ where
                     return None;
                 }
                 parent_pid = Some(pid);
-            }
-            "--socket" => {
-                if value.is_empty() || value.contains('\0') {
-                    return None;
-                }
-                socket_path = Some(PathBuf::from(value));
             }
             _ => return None,
         }
@@ -449,6 +480,34 @@ mod tests {
                 "{form:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_flag_preserves_non_utf8_unix_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::ffi::OsStr::from_bytes(b"/tmp/dir-\xff/v1.sock");
+        let expected = Some(Command::ServeSocket(
+            ServeConfig::default(),
+            PathBuf::from(raw_path),
+        ));
+        assert_eq!(
+            parse_args_with_env(
+                vec![
+                    OsString::from("serve"),
+                    OsString::from("--socket"),
+                    raw_path.to_os_string(),
+                ],
+                None,
+                None,
+            ),
+            expected
+        );
+        let inline = std::ffi::OsStr::from_bytes(b"--socket=/tmp/dir-\xff/v1.sock").to_os_string();
+        assert_eq!(
+            parse_args_with_env(vec![OsString::from("serve"), inline], None, None),
+            expected
+        );
     }
 
     #[test]

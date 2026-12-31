@@ -755,6 +755,42 @@ done
         );
     }
 
+    fn write_test_token(socket_path: &Path, token: &str) {
+        let mut name = socket_path.file_name().unwrap().to_os_string();
+        name.push(".token");
+        let token_path = socket_path.parent().unwrap().join(name);
+        fs::write(&token_path, format!("{token}\n")).expect("write test token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+    }
+
+    fn pgid_of(pid: u32) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read /proc stat");
+            let after_comm = stat.rsplit_once(')').expect("parse /proc stat comm").1;
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next().expect("state");
+            let _ppid = fields.next().expect("ppid");
+            fields.next().expect("pgrp").parse().expect("parse pgrp")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "pgid=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps pgid");
+            assert!(
+                out.status.success(),
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .expect("parse pgid")
+        }
+    }
+
     const MOCK_DAEMON_SOCKET_ENV: &str = "TOSHI_TEST_MOCK_DAEMON_SOCKET";
     const MOCK_DAEMON_STATE_ENV: &str = "TOSHI_TEST_MOCK_DAEMON_STATE";
 
@@ -782,6 +818,8 @@ done
         }
 
         let pid = std::process::id();
+        let token = Arc::new(format!("{pid:064x}"));
+        write_test_token(&socket_path, &token);
         {
             let mut winners = fs::OpenOptions::new()
                 .create(true)
@@ -792,6 +830,7 @@ done
         }
 
         let listener = UnixListener::bind(&socket_path).expect("bind mock socket");
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).expect("chmod socket");
         listener.set_nonblocking(true).expect("nonblocking");
         let bound_meta = fs::symlink_metadata(&socket_path).expect("stat bound socket");
         let bound_id = (bound_meta.dev(), bound_meta.ino());
@@ -803,6 +842,7 @@ done
                 let _ = stream.set_nonblocking(false);
                 active_clients.fetch_add(1, Ordering::AcqRel);
                 let clients = active_clients.clone();
+                let token = token.clone();
                 thread::spawn(move || {
                     struct Dec(Arc<AtomicUsize>);
                     impl Drop for Dec {
@@ -835,6 +875,7 @@ done
                                     "version": env!("CARGO_PKG_VERSION"),
                                     "protocol": PROTOCOL_VERSION,
                                     "mode": "socket",
+                                    "token": *token,
                                 },
                                 "error": null,
                             }),
@@ -956,10 +997,23 @@ exec '{exe}' --exact tests::unix::mock_socket_daemon_entry --test-threads=1
             assert_eq!(reply, &expected_pid, "all clients must share one daemon");
         }
         let winners = fs::read_to_string(state_dir.join("winners.log")).expect("winners log");
+        let winner_lines: Vec<&str> = winners.lines().collect();
         assert_eq!(
-            winners.lines().count(),
+            winner_lines.len(),
             1,
             "exactly one daemon should win socket election: {winners:?}"
+        );
+        // Verify the auto-spawned daemon runs in its own detached process group (process_group(0)).
+        let daemon_pid: u32 = winner_lines[0].trim().parse().expect("parse daemon pid");
+        let daemon_pgid = pgid_of(daemon_pid);
+        let self_pgid = pgid_of(std::process::id());
+        assert_eq!(
+            daemon_pgid, daemon_pid,
+            "spawned daemon must lead its own process group"
+        );
+        assert_ne!(
+            daemon_pgid, self_pgid,
+            "spawned daemon must be detached from caller's process group"
         );
 
         // Drop 1 client; remaining 3 must keep working on the exact same daemon.
@@ -1060,7 +1114,11 @@ done
         fs::create_dir(&sock_dir).unwrap();
         fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let mismatch_sock = sock_dir.join("v1.sock");
+        let valid_token = "a".repeat(64);
+        write_test_token(&mismatch_sock, &valid_token);
         let listener = UnixListener::bind(&mismatch_sock).unwrap();
+        fs::set_permissions(&mismatch_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let server_token = valid_token.clone();
         let server_thread = thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 let mut writer = stream.try_clone().unwrap();
@@ -1072,15 +1130,21 @@ done
                     let id = req["id"].as_u64().unwrap_or(0);
                     let reply = json!({
                         "id": id,
-                        "result": {"ok": true, "version": "0.0.1-mismatch", "protocol": 2},
+                        "result": {
+                            "ok": true,
+                            "version": "0.0.1-mismatch",
+                            "protocol": 2,
+                            "token": server_token,
+                        },
                         "error": null,
                     });
                     let _ = writeln!(writer, "{reply}");
                 }
             }
         });
+        let bin3 = bin.clone();
         let client3 = CodeSearchClient::new_with_socket(
-            move || Some(bin.clone()),
+            move || Some(bin3.clone()),
             ClientConfig::default(),
             SpawnLimits::default(),
             Some(mismatch_sock),
@@ -1091,5 +1155,120 @@ done
         assert_eq!(reply3.text, "stdio-fallback");
         client3.shutdown();
         server_thread.join().unwrap();
+
+        // Case 4: running daemon with mismatched session token -> refuses reuse, never sends
+        // search RPC to the socket, and falls back to stdio.
+        let tok_dir = folder.0.join("tm");
+        fs::create_dir(&tok_dir).unwrap();
+        fs::set_permissions(&tok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let tok_sock = tok_dir.join("v1.sock");
+        write_test_token(&tok_sock, &"b".repeat(64));
+        let tok_listener = UnixListener::bind(&tok_sock).unwrap();
+        fs::set_permissions(&tok_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let saw_non_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_non_ping_srv = saw_non_ping.clone();
+        let tok_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = tok_listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if let Ok(req) = serde_json::from_str::<Value>(&line) {
+                        if req["method"].as_str() != Some("ping") {
+                            saw_non_ping_srv.store(true, Ordering::Relaxed);
+                        }
+                        let id = req["id"].as_u64().unwrap_or(0);
+                        let reply = json!({
+                            "id": id,
+                            "result": {
+                                "ok": true,
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "protocol": PROTOCOL_VERSION,
+                                "token": "c".repeat(64),
+                            },
+                            "error": null,
+                        });
+                        let _ = writeln!(writer, "{reply}");
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let bin4 = bin.clone();
+        let client4 = CodeSearchClient::new_with_socket(
+            move || Some(bin4.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(tok_sock),
+        );
+        let reply4 = client4
+            .search(&search_request("token-check"), &|| false)
+            .unwrap();
+        assert_eq!(reply4.text, "stdio-fallback");
+        client4.shutdown();
+        tok_thread.join().unwrap();
+        assert!(
+            !saw_non_ping.load(Ordering::Relaxed),
+            "client must never send search RPCs after token mismatch"
+        );
+
+        // Case 5: world-writable (0o666) socket inode inside a 0o700 dir -> refused before connect.
+        let perm_dir = folder.0.join("pm");
+        fs::create_dir(&perm_dir).unwrap();
+        fs::set_permissions(&perm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let perm_sock = perm_dir.join("v1.sock");
+        write_test_token(&perm_sock, &"d".repeat(64));
+        let _perm_listener = UnixListener::bind(&perm_sock).unwrap();
+        fs::set_permissions(&perm_sock, fs::Permissions::from_mode(0o666)).unwrap();
+        let bin5 = bin.clone();
+        let client5 = CodeSearchClient::new_with_socket(
+            move || Some(bin5.clone()),
+            ClientConfig::default(),
+            SpawnLimits::default(),
+            Some(perm_sock),
+        );
+        let reply5 = client5
+            .search(&search_request("bad-sock-mode"), &|| false)
+            .unwrap();
+        assert_eq!(reply5.text, "stdio-fallback");
+        client5.shutdown();
+
+        // Case 6: wedged/silent listener (accepts or holds socket without replying to ping) ->
+        // bounded by ping_timeout, falls back to stdio, and shutdown completes promptly.
+        let hang_dir = folder.0.join("hg");
+        fs::create_dir(&hang_dir).unwrap();
+        fs::set_permissions(&hang_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_sock = hang_dir.join("v1.sock");
+        write_test_token(&hang_sock, &"e".repeat(64));
+        let hang_listener = UnixListener::bind(&hang_sock).unwrap();
+        fs::set_permissions(&hang_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let hang_thread = thread::spawn(move || {
+            let _accepted = hang_listener.accept();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let fast_cfg = ClientConfig {
+            ping_timeout: Duration::from_millis(200),
+            ..ClientConfig::default()
+        };
+        let start = Instant::now();
+        let client6 = CodeSearchClient::new_with_socket(
+            move || Some(bin.clone()),
+            fast_cfg,
+            SpawnLimits::default(),
+            Some(hang_sock),
+        );
+        let reply6 = client6
+            .search(&search_request("wedged-ping"), &|| false)
+            .unwrap();
+        assert_eq!(reply6.text, "stdio-fallback");
+        client6.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "wedged socket fallback took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = stop_tx.send(());
+        hang_thread.join().unwrap();
     }
 }

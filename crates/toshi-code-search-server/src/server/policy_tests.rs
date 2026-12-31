@@ -196,7 +196,7 @@ fn sessions_under_different_policies_never_share_an_index_in_either_order() {
 
 #[test]
 fn a_prewarm_request_without_a_policy_queues_nothing() {
-    let server = Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES);
+    let server = Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES, None);
     let sink = ReplySink::new(io::sink());
     let ask = |params| {
         let request = Request {

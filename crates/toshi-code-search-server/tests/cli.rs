@@ -443,7 +443,15 @@ mod unix_socket {
         let mut clients: Vec<UnixStream> =
             (0..4).map(|_| connect_ready(&sock, &mut daemon)).collect();
 
-        // Ping reports socket mode, protocol, and version.
+        // Ping reports socket mode, protocol, version, and private 0600 session token.
+        let token_path = run_dir.join("v1.sock.token");
+        let token_meta = fs::symlink_metadata(&token_path).expect("token file exists");
+        assert!(token_meta.file_type().is_file());
+        assert_eq!(token_meta.permissions().mode() & 0o777, 0o600);
+        let disk_token = fs::read_to_string(&token_path).expect("read token");
+        let disk_token = disk_token.trim();
+        assert_eq!(disk_token.len(), 64);
+
         let ping = rpc_call(
             &mut clients[0],
             &serde_json::json!({"id": 1, "method": "ping", "params": {}}),
@@ -454,6 +462,7 @@ mod unix_socket {
         assert_eq!(ping["result"]["version"], VERSION);
         assert_eq!(ping["result"]["protocol"], u64::from(PROTOCOL_VERSION));
         assert_eq!(ping["result"]["mode"], "socket");
+        assert_eq!(ping["result"]["token"], disk_token);
 
         // All 4 clients concurrently issue searches using the exact same request id = 1.
         let sandbox = serde_json::json!({"read_denies": [], "read_exceptions": []});
@@ -593,5 +602,102 @@ mod unix_socket {
         fs::remove_file(&sock).expect("unlink socket");
         let first_status = first.wait_exit().expect("first daemon exits after unlink");
         assert!(first_status.success());
+        assert!(
+            !dir.0.join("v1.sock.token").exists(),
+            "clean exit must remove published token file"
+        );
+    }
+
+    #[test]
+    fn socket_mode_stalled_client_never_blocks_shared_workers_for_other_clients() {
+        let dir = SocketTempDir::new("stall");
+        let project = dir.0.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("lib.rs"),
+            "pub fn stalled_peer_needle() -> usize { 7 }\n",
+        )
+        .unwrap();
+        let sock = dir.0.join("v1.sock");
+
+        let daemon = Command::new(EXE)
+            .args([
+                "serve",
+                "--idle-secs",
+                "60",
+                "--socket",
+                sock.to_str().unwrap(),
+            ])
+            .env("HOME", &dir.0)
+            .env("XDG_CACHE_HOME", dir.0.join("cache"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn socket daemon");
+        let mut daemon = DaemonGuard::new(daemon);
+
+        // Client A connects, pipelines >4 MiB of large error-producing replies + searches,
+        // and NEVER reads a single byte from its socket.
+        let mut stalled = connect_ready(&sock, &mut daemon);
+        stalled
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .expect("set stalled write timeout");
+        let stalled_feeder = std::thread::spawn(move || {
+            let big = "x".repeat(32 * 1024);
+            let bad_frame = format!(
+                "{{\"id\":1,\"method\":\"cancel\",\"params\":{{\"request_id\":\"{big}\"}}}}\n"
+            );
+            for _ in 0..128 {
+                if stalled.write_all(bad_frame.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            // Hold the unread socket open briefly while Client B runs.
+            std::thread::sleep(Duration::from_millis(400));
+            drop(stalled);
+        });
+
+        // Client B runs searches concurrently and must complete promptly without stalling.
+        let mut healthy = connect_ready(&sock, &mut daemon);
+        let sandbox = serde_json::json!({"read_denies": [], "read_exceptions": []});
+        let start = Instant::now();
+        for req_id in 1..=10u64 {
+            let reply = rpc_call(
+                &mut healthy,
+                &serde_json::json!({
+                    "id": req_id,
+                    "method": "search",
+                    "params": {
+                        "args": {"query": "stalled_peer_needle"},
+                        "cwd": &project,
+                        "session_id": "healthy",
+                        "sandbox": &sandbox,
+                    }
+                }),
+            );
+            assert_eq!(reply["id"], req_id, "{reply}");
+            assert!(reply["error"].is_null(), "{reply}");
+            assert!(
+                reply["result"]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("stalled_peer_needle"),
+                "{reply}"
+            );
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "healthy client stalled behind unread peer: {:?}",
+            start.elapsed()
+        );
+
+        drop(healthy);
+        stalled_feeder.join().expect("join stalled feeder");
+        fs::remove_file(&sock).expect("unlink socket");
+        let status = daemon
+            .wait_exit()
+            .expect("daemon must exit cleanly after stalled client");
+        assert!(status.success(), "expected clean exit, got {status}");
     }
 }

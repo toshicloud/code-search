@@ -381,23 +381,36 @@ pub(crate) fn frame(id: u64, method: &str, params: impl Serialize) -> Result<Vec
     Ok(output.0)
 }
 
-pub(crate) fn read_responses(stdout: impl Read, pending: &Pending) -> io::Result<()> {
-    let mut input = BufReader::new(stdout);
+pub(crate) fn read_one_response(
+    input: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<RpcResponse> {
+    line.clear();
+    input
+        .by_ref()
+        .take(MAX_FRAME_BYTES as u64 + 1)
+        .read_until(b'\n', line)?;
+    if line.pop() != Some(b'\n') {
+        return Err(io::Error::other(
+            "incomplete or oversized code search frame",
+        ));
+    }
+    serde_json::from_slice(line).map_err(Into::into)
+}
+
+pub(crate) fn read_responses_buffered(
+    mut input: impl BufRead,
+    pending: &Pending,
+) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
-        line.clear();
-        input
-            .by_ref()
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if line.pop() != Some(b'\n') {
-            return Err(io::Error::other(
-                "incomplete or oversized code search frame",
-            ));
-        }
-        let response: RpcResponse = serde_json::from_slice(&line)?;
+        let response = read_one_response(&mut input, &mut line)?;
         if let Some(reply) = lock(pending).remove(&response.id) {
             let _ = reply.send(Ok(response));
         }
     }
+}
+
+pub(crate) fn read_responses(stdout: impl Read, pending: &Pending) -> io::Result<()> {
+    read_responses_buffered(BufReader::new(stdout), pending)
 }

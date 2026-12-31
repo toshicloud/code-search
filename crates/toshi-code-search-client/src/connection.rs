@@ -1,13 +1,21 @@
 //! Transport ownership (stdio child process or shared Unix domain socket),
-//! `ping` handshake negotiation, and pipe draining.
+//! peer ownership/token verification, `ping` handshake negotiation, and pipe draining.
 
 #[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::io::BufReader;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
 #[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -16,13 +24,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::protocol::{PROTOCOL_VERSION, frame, read_responses};
+use crate::protocol::{PROTOCOL_VERSION, RpcResponse, frame, read_responses};
+#[cfg(unix)]
+use crate::protocol::{read_one_response, read_responses_buffered};
 use crate::{
     Action, ClientConfig, Dispatch, MAX_SOCKET_PATH_BYTES, Pending, QUEUE_SIZE, SpawnLimits, lock,
     next_id,
 };
 
 const STDERR_LIMIT: usize = 4096;
+#[cfg(unix)]
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const MAX_TOKEN_FILE_BYTES: u64 = 256;
 
 #[derive(Default)]
 struct Stderr {
@@ -131,12 +145,193 @@ fn validate_socket_path(socket_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn token_path_for(socket_path: &Path) -> Option<PathBuf> {
+    let parent = socket_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let mut name = socket_path.file_name()?.to_os_string();
+    name.push(".token");
+    Some(parent.join(name))
+}
+
+#[cfg(unix)]
+enum PreConnect {
+    /// Socket, private parent dir, ownership, and `.token` file all passed verification.
+    Ready(String),
+    /// Parent dir is safe (or leaf missing for daemon to create) and socket/token is not ready yet.
+    NeedsSpawn,
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) pre-connect validation of parent directory, socket inode,
+/// ownership, and private `<socket_name>.token` file before connecting or sending any RPC.
+#[cfg(unix)]
+fn inspect_before_connect(socket_path: &Path) -> io::Result<PreConnect> {
+    let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path missing parent directory",
+        ));
+    };
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PreConnect::NeedsSpawn),
+        Err(err) => return Err(err),
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket parent is a symlink or not a directory",
+        ));
+    }
+    if (parent_meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket parent directory is not private (mode & 0o077 != 0)",
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let self_uid = fs::metadata("/proc/self")?.uid();
+        if parent_meta.uid() != self_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket parent directory is not owned by current effective UID",
+            ));
+        }
+    }
+
+    let sock_meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PreConnect::NeedsSpawn),
+        Err(err) => return Err(err),
+    };
+    if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket path is a symlink or not a Unix socket",
+        ));
+    }
+    if (sock_meta.mode() & 0o077) != 0 || sock_meta.uid() != parent_meta.uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket inode has unsafe permissions or mismatched owner",
+        ));
+    }
+
+    let Some(token_path) = token_path_for(socket_path) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid socket file name",
+        ));
+    };
+    let token_meta = match fs::symlink_metadata(&token_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PreConnect::NeedsSpawn),
+        Err(err) => return Err(err),
+    };
+    if token_meta.file_type().is_symlink() || !token_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket token path is a symlink or not a regular file",
+        ));
+    }
+    if (token_meta.mode() & 0o077) != 0 || token_meta.uid() != parent_meta.uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket token file has unsafe permissions or mismatched owner",
+        ));
+    }
+    if token_meta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "socket token file exceeds size limit",
+        ));
+    }
+    let raw = fs::read_to_string(&token_path)?;
+    let token = raw.trim_end_matches(['\r', '\n']);
+    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "socket token file has invalid format",
+        ));
+    }
+    Ok(PreConnect::Ready(token.to_owned()))
+}
+
+#[cfg(unix)]
+fn connect_unix_bounded(socket_path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Unix socket connect timed out",
+        ));
+    }
+    let path = socket_path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("search-sock-connect".into())
+        .spawn(move || {
+            let res = UnixStream::connect(&path);
+            let _ = tx.send(res);
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Unix socket connect timed out",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "Unix socket connect helper terminated unexpectedly",
+        )),
+    }
+}
+
+#[cfg(unix)]
 fn reap_detached_child(mut child: Child) {
     let _ = thread::Builder::new()
         .name("search-daemon-reaper".into())
         .spawn(move || {
             let _ = child.wait();
         });
+}
+
+fn validate_ping_response(
+    response: RpcResponse,
+    label: &str,
+    expected_version: Option<&str>,
+    expected_token: Option<&str>,
+) -> io::Result<()> {
+    let result = response.result.unwrap_or_default();
+    if result.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION)) {
+        let protocol = result
+            .get("protocol")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "missing".into());
+        return Err(io::Error::other(format!(
+            "incompatible {label} protocol {protocol}; expected {PROTOCOL_VERSION}"
+        )));
+    }
+    if let Some(want_ver) = expected_version
+        && result.get("version").and_then(Value::as_str) != Some(want_ver)
+    {
+        let version = result
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        return Err(io::Error::other(format!(
+            "incompatible {label} version {version}; expected {want_ver}"
+        )));
+    }
+    if let Some(want_token) = expected_token
+        && result.get("token").and_then(Value::as_str) != Some(want_token)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{label} socket token mismatch"),
+        ));
+    }
+    if response.error.is_some() || result.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(io::Error::other(format!("invalid {label} ping response")));
+    }
+    Ok(())
 }
 
 impl Connection {
@@ -167,19 +362,28 @@ impl Connection {
         socket_path: &Path,
     ) -> io::Result<Self> {
         validate_socket_path(socket_path)?;
-        let stream = match UnixStream::connect(socket_path) {
-            Ok(stream) => stream,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                Self::spawn_and_connect_unix(bin, config, limits, socket_path)?
+        let deadline = Instant::now() + config.ping_timeout;
+        let (stream, expected_token) = match inspect_before_connect(socket_path)? {
+            PreConnect::Ready(token) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match connect_unix_bounded(socket_path, remaining) {
+                    Ok(stream) => (stream, token),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        Self::spawn_and_connect_unix(bin, config, limits, socket_path, deadline)?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            Err(err) => return Err(err),
+            PreConnect::NeedsSpawn => {
+                Self::spawn_and_connect_unix(bin, config, limits, socket_path, deadline)?
+            }
         };
-        Self::attach_unix(stream, dispatch, config)
+        Self::attach_unix(stream, dispatch, config, &expected_token, deadline)
     }
 
     #[cfg(unix)]
@@ -188,16 +392,17 @@ impl Connection {
         config: &ClientConfig,
         limits: SpawnLimits,
         socket_path: &Path,
-    ) -> io::Result<UnixStream> {
-        let mut child = Some(
-            Command::new(bin)
-                .args(spawn_socket_args(config, limits, socket_path))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-        let deadline = Instant::now() + config.ping_timeout;
+        deadline: Instant,
+    ) -> io::Result<(UnixStream, String)> {
+        let mut command = Command::new(bin);
+        command
+            .args(spawn_socket_args(config, limits, socket_path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Detach from caller's process group so terminal SIGINT never kills the shared daemon.
+            .process_group(0);
+        let mut child = Some(command.spawn()?);
         let backoffs_ms = [10u64, 20, 40, 80, 100];
         let mut attempt = 0usize;
         let result = loop {
@@ -207,8 +412,18 @@ impl Connection {
             if !remaining.is_zero() {
                 thread::sleep(delay.min(remaining));
             }
-            match UnixStream::connect(socket_path) {
-                Ok(stream) => break Ok(stream),
+            let connect_attempt = match inspect_before_connect(socket_path) {
+                Ok(PreConnect::Ready(token)) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    connect_unix_bounded(socket_path, rem).map(|stream| (stream, token))
+                }
+                Ok(PreConnect::NeedsSpawn) => {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "socket not ready"))
+                }
+                Err(err) => break Err(err),
+            };
+            match connect_attempt {
+                Ok(pair) => break Ok(pair),
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -241,12 +456,45 @@ impl Connection {
 
     #[cfg(unix)]
     fn attach_unix(
-        stream: UnixStream,
+        mut stream: UnixStream,
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
+        expected_token: &str,
+        deadline: Instant,
     ) -> io::Result<Self> {
-        let read_stream = stream.try_clone()?;
-        let write_stream = stream.try_clone()?;
+        let ping_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50))
+            .min(config.ping_timeout);
+        stream.set_read_timeout(Some(ping_budget))?;
+        stream.set_write_timeout(Some(ping_budget))?;
+
+        let ping = next_id();
+        let bytes = frame(ping, "ping", json!({})).expect("fixed ping frame");
+        stream.write_all(&bytes)?;
+
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = Vec::new();
+        let response = read_one_response(&mut reader, &mut line)?;
+        if response.id != ping {
+            return Err(io::Error::other(format!(
+                "unexpected {} ping response id",
+                config.binary_label
+            )));
+        }
+        validate_ping_response(
+            response,
+            &config.binary_label,
+            Some(env!("CARGO_PKG_VERSION")),
+            Some(expected_token),
+        )?;
+
+        // Clear the handshake read timeout BEFORE spawning the long-lived reader thread so
+        // an in-progress blocking read never inherits the short ping timeout.
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
+
+        let mut write_stream = stream.try_clone()?;
         let (writer, frames) = mpsc::sync_channel(QUEUE_SIZE);
         let mut connection = Self {
             transport: Transport::Unix(stream),
@@ -255,7 +503,29 @@ impl Connection {
             stderr: Stderr::default(),
             config: config.clone(),
         };
-        if let Err(err) = connection.start_io(read_stream, write_stream, dispatch, frames, true) {
+        let reading = connection.pending.clone();
+        let writing = connection.pending.clone();
+        let reader_done = dispatch.clone();
+        let writer_done = dispatch.clone();
+        let spawn_res = thread::Builder::new()
+            .name("search-reader".into())
+            .spawn(move || {
+                let _ = read_responses_buffered(reader, &reading);
+                let _ = reader_done.send(Action::Closed(reading));
+            })
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("search-writer".into())
+                    .spawn(move || {
+                        for frame in frames {
+                            if write_stream.write_all(&frame).is_err() {
+                                let _ = writer_done.send(Action::Closed(writing));
+                                break;
+                            }
+                        }
+                    })
+            });
+        if let Err(err) = spawn_res {
             connection.stop();
             return Err(err);
         }
@@ -293,7 +563,7 @@ impl Connection {
         if let Err(err) = connection
             .stderr
             .drain(stderr_pipe)
-            .and_then(|()| connection.start_io(stdout, stdin, dispatch, frames, false))
+            .and_then(|()| connection.start_stdio_io(stdout, stdin, dispatch, frames))
         {
             connection.stop();
             return Err(io::Error::other(
@@ -303,13 +573,12 @@ impl Connection {
         Ok(connection)
     }
 
-    fn start_io<R, W>(
+    fn start_stdio_io<R, W>(
         &mut self,
         reader: R,
         mut writer: W,
         dispatch: &Dispatch,
         frames: mpsc::Receiver<Vec<u8>>,
-        require_exact_version: bool,
     ) -> io::Result<()>
     where
         R: Read + Send + 'static,
@@ -349,37 +618,7 @@ impl Connection {
             .recv_timeout(self.config.ping_timeout)
             .map_err(|err| io::Error::other(format!("ping failed: {err}")))?
             .map_err(io::Error::other)?;
-        let result = response.result.unwrap_or_default();
-        if result.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION)) {
-            let protocol = result
-                .get("protocol")
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "missing".into());
-            return Err(io::Error::other(format!(
-                "incompatible {} protocol {protocol}; expected {PROTOCOL_VERSION}",
-                self.config.binary_label
-            )));
-        }
-        if require_exact_version
-            && result.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
-        {
-            let version = result
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or("missing");
-            return Err(io::Error::other(format!(
-                "incompatible {} version {version}; expected {}",
-                self.config.binary_label,
-                env!("CARGO_PKG_VERSION")
-            )));
-        }
-        if response.error.is_some() || result.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(io::Error::other(format!(
-                "invalid {} ping response",
-                self.config.binary_label
-            )));
-        }
-        Ok(())
+        validate_ping_response(response, &self.config.binary_label, None, None)
     }
 
     pub(crate) fn shutdown(mut self) {

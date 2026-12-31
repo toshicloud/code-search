@@ -1,25 +1,30 @@
 //! Secure per-user Unix domain socket listener, single-instance lock election,
-//! and same-UID peer authentication for shared `toshi-code-search serve --socket` daemons.
+//! private session token publication, and same-UID peer authentication for
+//! shared `toshi-code-search serve --socket` daemons.
 
 use std::ffi::{CStr, CString, OsStr};
+use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Safe cross-platform byte ceiling for `sockaddr_un.sun_path` (104 on macOS, 108 on Linux).
 pub(crate) const MAX_SOCKET_PATH_BYTES: usize = 100;
 
-const LOCK_FILE_MODE: libc::c_uint = 0o600;
+const PRIVATE_FILE_MODE: libc::c_uint = 0o600;
 const DIR_OPEN_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const LOCK_OPEN_FLAGS: libc::c_int =
     libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const TOKEN_TMP_OPEN_FLAGS: libc::c_int =
+    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// Result of attempting to elect this process as the owner of a socket path.
 pub(crate) enum BindOutcome {
@@ -39,18 +44,30 @@ pub(crate) enum AcceptResult {
     WouldBlock,
 }
 
-/// Bound Unix domain socket together with its exclusive instance lock file.
+/// Bound Unix domain socket together with its pinned parent directory, session token,
+/// and exclusive instance lock file.
 ///
-/// The lock file remains open until after [`Drop`] checks `(dev, ino)` and
-/// unlinks the socket path, preventing races with newly spawned daemons.
+/// The lock file remains open until after [`Drop`] checks `(dev, ino)` relative to
+/// `dir_fd` and unlinks both the socket and token file via `unlinkat`, preventing
+/// races with newly spawned daemons or replaced ancestor directories.
 pub(crate) struct BoundSocket {
     listener: UnixListener,
+    dir_fd: OwnedFd,
+    sock_name: CString,
+    token_name: CString,
     path: PathBuf,
     bound_id: (u64, u64),
+    token_id: (u64, u64),
+    token: String,
     _lock_file: File,
 }
 
 impl BoundSocket {
+    /// Session token written to `<socket_name>.token` (`0o600`) and returned in `"ping"`.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
     /// Wait up to `timeout` for incoming connections to become readable on the listener.
     pub(crate) fn poll_readable(&self, timeout: Duration) -> io::Result<bool> {
         let mut pfd = libc::pollfd {
@@ -93,8 +110,16 @@ impl BoundSocket {
         }
     }
 
-    /// Whether the socket path on disk still refers to the exact `(dev, ino)` we bound.
+    /// Whether the socket entry inside our pinned `dir_fd` AND the visible path still
+    /// refer to the exact `(dev, ino)` we bound.
     pub(crate) fn still_bound(&self) -> bool {
+        let pinned_ok =
+            fstatat_nofollow(self.dir_fd.as_raw_fd(), &self.sock_name).is_ok_and(|st| {
+                (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK && stat_id(&st) == self.bound_id
+            });
+        if !pinned_ok {
+            return false;
+        }
         fs::symlink_metadata(&self.path).is_ok_and(|meta| {
             meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.bound_id
         })
@@ -103,16 +128,26 @@ impl BoundSocket {
 
 impl Drop for BoundSocket {
     fn drop(&mut self) {
-        // `_lock_file` is still held open while `Drop::drop` runs, so checking `(dev, ino)`
-        // and unlinking here cannot race with another daemon binding the same socket path.
-        if self.still_bound() {
-            let _ = fs::remove_file(&self.path);
-        }
+        // Anchor all cleanup strictly to `self.dir_fd` while `_lock_file` is still held,
+        // never performing path-based unlink that could follow a replaced ancestor symlink.
+        unlink_if_matching(
+            &self.dir_fd,
+            &self.sock_name,
+            libc::S_IFSOCK,
+            Some(self.bound_id),
+        );
+        unlink_if_matching(
+            &self.dir_fd,
+            &self.token_name,
+            libc::S_IFREG,
+            Some(self.token_id),
+        );
     }
 }
 
 /// Validate `socket_path`, pin its private `0o700` parent directory, acquire the single-instance
-/// `.lock` via non-blocking `flock`, clean up any stale socket file, and bind the listener.
+/// `.lock` via non-blocking `flock`, publish `<socket_name>.token` (`0o600`), clean up any stale
+/// socket file, and bind the listener with `0o600` mode anchored to `dir_fd`.
 pub(crate) fn bind(socket_path: &Path) -> io::Result<BindOutcome> {
     let (parent, file_name) = validate_socket_path(socket_path)?;
     let (dir_fd, dir_id) = open_or_create_private_parent(parent)?;
@@ -123,51 +158,75 @@ pub(crate) fn bind(socket_path: &Path) -> io::Result<BindOutcome> {
     }
 
     let c_sock_name = os_str_to_cstring(file_name)?;
-    remove_stale_socket(&dir_fd, &c_sock_name)?;
-    verify_parent_unchanged(parent, dir_id)?;
+    let c_token_name = suffixed_cstring(file_name, b".token")?;
+    let token = generate_session_token()?;
+    let token_id = write_token_file(&dir_fd, file_name, &c_token_name, &token)?;
 
-    // Reject if `socket_path` resolves to something outside `dir_fd` (e.g. a swapped ancestor).
-    match fs::symlink_metadata(socket_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "socket path resolved unexpectedly outside pinned parent directory",
+    let bind_result = (|| -> io::Result<(UnixListener, (u64, u64))> {
+        remove_stale_socket(&dir_fd, &c_sock_name)?;
+        verify_parent_unchanged(parent, dir_id)?;
+
+        // Reject if `socket_path` resolves to something outside `dir_fd` (e.g. a swapped ancestor).
+        match fs::symlink_metadata(socket_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "socket path resolved unexpectedly outside pinned parent directory",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+
+        let listener = UnixListener::bind(socket_path)?;
+        let st_before_chmod = fstatat_nofollow(dir_fd.as_raw_fd(), &c_sock_name)?;
+        if (st_before_chmod.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return Err(io::Error::other(
+                "bound entry in pinned parent directory is not a Unix socket",
             ));
         }
-        Err(err) => return Err(err),
-    }
-
-    let listener = UnixListener::bind(socket_path)?;
-    let bind_result = (|| -> io::Result<(u64, u64)> {
-        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let bound_id = stat_id(&st_before_chmod);
         let meta = fs::symlink_metadata(socket_path)?;
-        if !meta.file_type().is_socket() {
-            return Err(io::Error::other("bound path is not a Unix socket"));
-        }
-        let bound_id = (meta.dev(), meta.ino());
-        let st = fstatat_nofollow(dir_fd.as_raw_fd(), &c_sock_name)?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK || stat_id(&st) != bound_id {
+        if !meta.file_type().is_socket() || (meta.dev(), meta.ino()) != bound_id {
             return Err(io::Error::other(
                 "bound socket inode does not match pinned parent directory",
             ));
         }
-        Ok(bound_id)
+
+        fchmodat_socket(&dir_fd, &c_sock_name)?;
+        let st_after_chmod = fstatat_nofollow(dir_fd.as_raw_fd(), &c_sock_name)?;
+        if (st_after_chmod.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+            || stat_id(&st_after_chmod) != bound_id
+            || st_after_chmod.st_uid != current_euid()
+            || (st_after_chmod.st_mode & 0o077) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bound socket failed post-chmod ownership or permission check",
+            ));
+        }
+        listener.set_nonblocking(true)?;
+        Ok((listener, bound_id))
     })();
 
-    let bound_id = match bind_result {
-        Ok(id) => id,
+    let (listener, bound_id) = match bind_result {
+        Ok(pair) => pair,
         Err(err) => {
-            let _ = unlink_if_socket(&dir_fd, &c_sock_name);
+            unlink_if_matching(&dir_fd, &c_sock_name, libc::S_IFSOCK, None);
+            unlink_if_matching(&dir_fd, &c_token_name, libc::S_IFREG, Some(token_id));
             return Err(err);
         }
     };
 
     Ok(BindOutcome::Bound(BoundSocket {
         listener,
+        dir_fd,
+        sock_name: c_sock_name,
+        token_name: c_token_name,
         path: socket_path.to_path_buf(),
         bound_id,
+        token_id,
+        token,
         _lock_file: lock_file,
     }))
 }
@@ -321,18 +380,15 @@ fn verify_parent_unchanged(parent: &Path, expected_id: (u64, u64)) -> io::Result
 }
 
 fn open_lock_file(dir_fd: &OwnedFd, socket_name: &OsStr) -> io::Result<File> {
-    let mut lock_bytes = socket_name.as_bytes().to_vec();
-    lock_bytes.extend_from_slice(b".lock");
-    let c_lock = CString::new(lock_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "lock name contains NUL byte"))?;
+    let c_lock = suffixed_cstring(socket_name, b".lock")?;
     // SAFETY: `c_lock` is NUL-terminated and `dir_fd` is an open directory descriptor;
-    // `LOCK_FILE_MODE` is passed as `c_uint` matching C varargs promotion for `mode_t`.
+    // `PRIVATE_FILE_MODE` is passed as `c_uint` matching C varargs promotion for `mode_t`.
     let fd = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
             c_lock.as_ptr(),
             LOCK_OPEN_FLAGS,
-            LOCK_FILE_MODE,
+            PRIVATE_FILE_MODE,
         )
     };
     if fd < 0 {
@@ -377,6 +433,137 @@ fn try_lock_exclusive(lock_file: &File) -> io::Result<bool> {
     }
 }
 
+fn generate_session_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Atomically publish `token` at `<socket_name>.token` (`0o600`) inside the pinned `dir_fd`.
+fn write_token_file(
+    dir_fd: &OwnedFd,
+    socket_name: &OsStr,
+    c_token_name: &CStr,
+    token: &str,
+) -> io::Result<(u64, u64)> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp_suffix = format!(".t.{}.{seq}", std::process::id());
+    let c_tmp = suffixed_cstring(socket_name, tmp_suffix.as_bytes())?;
+
+    // SAFETY: `c_tmp` is NUL-terminated and `dir_fd` is our pinned private directory;
+    // `PRIVATE_FILE_MODE` is passed as `c_uint` matching C varargs promotion for `mode_t`.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            TOKEN_TMP_OPEN_FLAGS,
+            PRIVATE_FILE_MODE,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened exclusively and has no other owner.
+    let mut tmp_file = unsafe { File::from_raw_fd(fd) };
+    let write_res = (|| -> io::Result<(u64, u64)> {
+        // SAFETY: `tmp_file` is an open regular file descriptor; enforce 0600 explicitly.
+        if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        tmp_file.write_all(token.as_bytes())?;
+        tmp_file.write_all(b"\n")?;
+        tmp_file.flush()?;
+        let st = fstat_fd(tmp_file.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_uid != current_euid()
+            || (st.st_mode & 0o077) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "token file has unsafe ownership or permissions",
+            ));
+        }
+        Ok(stat_id(&st))
+    })();
+
+    let token_id = match write_res {
+        Ok(id) => id,
+        Err(err) => {
+            drop(tmp_file);
+            // SAFETY: `c_tmp` is NUL-terminated and `dir_fd` is our pinned private directory.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+    };
+    drop(tmp_file);
+
+    // SAFETY: `c_tmp` and `c_token_name` are NUL-terminated names in `dir_fd`.
+    let rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_token_name.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: `c_tmp` is NUL-terminated and `dir_fd` is our pinned private directory.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+
+    let st = fstatat_nofollow(dir_fd.as_raw_fd(), c_token_name)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || stat_id(&st) != token_id
+        || st.st_uid != current_euid()
+        || (st.st_mode & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "published token file changed unexpectedly",
+        ));
+    }
+    Ok(token_id)
+}
+
+fn fchmodat_socket(dir_fd: &OwnedFd, c_sock_name: &CStr) -> io::Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // Linux rejects AT_SYMLINK_NOFOLLOW on fchmodat with ENOTSUP; `dir_fd` is already pinned
+    // at 0700 under our exclusive flock and `c_sock_name` was verified S_IFSOCK via fstatat.
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let flags = 0;
+
+    // SAFETY: `c_sock_name` is NUL-terminated and `dir_fd` is our pinned private directory.
+    let rc = unsafe { libc::fchmodat(dir_fd.as_raw_fd(), c_sock_name.as_ptr(), 0o600, flags) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn remove_stale_socket(dir_fd: &OwnedFd, c_sock_name: &CStr) -> io::Result<()> {
     match fstatat_nofollow(dir_fd.as_raw_fd(), c_sock_name) {
         Ok(st) => {
@@ -401,17 +588,21 @@ fn remove_stale_socket(dir_fd: &OwnedFd, c_sock_name: &CStr) -> io::Result<()> {
     }
 }
 
-fn unlink_if_socket(dir_fd: &OwnedFd, c_sock_name: &CStr) -> io::Result<()> {
-    if let Ok(st) = fstatat_nofollow(dir_fd.as_raw_fd(), c_sock_name)
-        && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+fn unlink_if_matching(
+    dir_fd: &OwnedFd,
+    name: &CStr,
+    expected_kind: libc::mode_t,
+    expected_id: Option<(u64, u64)>,
+) {
+    if let Ok(st) = fstatat_nofollow(dir_fd.as_raw_fd(), name)
+        && (st.st_mode & libc::S_IFMT) == expected_kind
+        && expected_id.is_none_or(|id| stat_id(&st) == id)
     {
-        // SAFETY: `c_sock_name` is NUL-terminated and `dir_fd` is our pinned private directory.
-        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_sock_name.as_ptr(), 0) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        // SAFETY: `name` is NUL-terminated and `dir_fd` is our pinned private directory.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0);
         }
     }
-    Ok(())
 }
 
 fn is_same_uid_peer(stream: &UnixStream) -> bool {
@@ -489,6 +680,13 @@ fn os_str_to_cstring(value: &OsStr) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
 }
 
+fn suffixed_cstring(base: &OsStr, suffix: &[u8]) -> io::Result<CString> {
+    let mut bytes = base.as_bytes().to_vec();
+    bytes.extend_from_slice(suffix);
+    CString::new(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL byte"))
+}
+
 fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
     let mut st = MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: `st` points to writable memory for `libc::stat`.
@@ -526,6 +724,7 @@ fn stat_id(st: &libc::stat) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TempDir(PathBuf);
@@ -562,6 +761,10 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+        assert!(
+            !dir.0.join("v1.sock.token").exists(),
+            "failed bind must clean up published token file"
+        );
     }
 
     #[test]
@@ -575,9 +778,10 @@ mod tests {
     }
 
     #[test]
-    fn creates_missing_leaf_dir_with_0700_and_cleans_up_socket_on_drop() {
+    fn creates_missing_leaf_dir_with_0700_publishes_0600_token_and_cleans_up_on_drop() {
         let dir = TempDir::new("leaf");
         let sock = dir.0.join("sub/v1.sock");
+        let token_path = dir.0.join("sub/v1.sock.token");
         let bound = match bind(&sock).expect("bind in new leaf") {
             BindOutcome::Bound(bound) => bound,
             BindOutcome::AlreadyRunning => panic!("unexpected lock contention"),
@@ -590,8 +794,18 @@ mod tests {
         assert_eq!(parent_mode, 0o700);
         let sock_mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(sock_mode, 0o600);
+        let token_meta = fs::symlink_metadata(&token_path).unwrap();
+        assert!(token_meta.file_type().is_file());
+        assert_eq!(token_meta.permissions().mode() & 0o777, 0o600);
+        let disk_token = fs::read_to_string(&token_path).unwrap();
+        assert_eq!(disk_token.trim(), bound.token());
+        assert_eq!(bound.token().len(), 64);
         assert!(bound.still_bound());
         drop(bound);
         assert!(!sock.exists(), "clean drop must unlink owned socket");
+        assert!(
+            !token_path.exists(),
+            "clean drop must unlink owned token file"
+        );
     }
 }

@@ -6,8 +6,12 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::BufReader;
 use std::io::{self, Write};
 #[cfg(unix)]
+use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::Weak;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,7 +57,9 @@ const MAX_SOCKET_PENDING_SEARCHES: usize = 64;
 #[cfg(unix)]
 const MAX_SOCKET_CLIENTS: usize = 64;
 #[cfg(unix)]
-const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SOCKET_CLIENT_REPLY_QUEUE: usize = 64;
+#[cfg(unix)]
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTLINE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 /// The most hits a reply offers for follow-up by position.
 const MAX_HIT_SEEDS: usize = 3;
@@ -77,28 +83,92 @@ impl ServeMode {
     }
 }
 
-struct ReplySink {
-    writer: Mutex<Box<dyn Write + Send>>,
+fn write_response_bounded<W: Write>(writer: &mut W, resp: &Response) -> io::Result<()> {
+    match write_response(writer, resp) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
+            writer,
+            &Response::error(resp.id, "frame_too_large", "response exceeds frame limit"),
+        ),
+        result => result,
+    }
+}
+
+enum ReplySink {
+    Direct(Mutex<Box<dyn Write + Send>>),
+    #[cfg(unix)]
+    Channel {
+        tx: mpsc::SyncSender<Response>,
+        stream: UnixStream,
+        server: Weak<Server>,
+        conn_id: u64,
+    },
 }
 
 impl ReplySink {
     fn new<W: Write + Send + 'static>(writer: W) -> Arc<Self> {
-        Arc::new(Self {
-            writer: Mutex::new(Box::new(writer)),
-        })
+        Arc::new(Self::Direct(Mutex::new(Box::new(writer))))
+    }
+
+    #[cfg(unix)]
+    fn socket(
+        server: &Arc<Server>,
+        conn_id: u64,
+        write_stream: UnixStream,
+    ) -> io::Result<Arc<Self>> {
+        let shutdown_stream = write_stream.try_clone()?;
+        write_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
+        let (tx, rx) = mpsc::sync_channel::<Response>(SOCKET_CLIENT_REPLY_QUEUE);
+        let writer_server = Arc::downgrade(server);
+        let mut writer = write_stream;
+        thread::Builder::new()
+            .name(format!("search-writer-{conn_id}"))
+            .spawn(move || {
+                for resp in rx {
+                    if write_response_bounded(&mut writer, &resp).is_err() {
+                        let _ = writer.shutdown(Shutdown::Both);
+                        if let Some(srv) = writer_server.upgrade() {
+                            srv.cancel_connection(conn_id);
+                        }
+                        break;
+                    }
+                }
+                let _ = writer.shutdown(Shutdown::Both);
+            })?;
+        Ok(Arc::new(Self::Channel {
+            tx,
+            stream: shutdown_stream,
+            server: Arc::downgrade(server),
+            conn_id,
+        }))
     }
 
     fn send(&self, resp: Response) -> io::Result<()> {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match write_response(&mut *writer, &resp) {
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
-                &mut *writer,
-                &Response::error(resp.id, "frame_too_large", "response exceeds frame limit"),
-            ),
-            result => result,
+        match self {
+            Self::Direct(writer) => {
+                let mut writer = writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                write_response_bounded(&mut *writer, &resp)
+            }
+            #[cfg(unix)]
+            Self::Channel {
+                tx,
+                stream,
+                server,
+                conn_id,
+            } => match tx.try_send(resp) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(_) | mpsc::TrySendError::Disconnected(_)) => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    if let Some(srv) = server.upgrade() {
+                        srv.cancel_connection(*conn_id);
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "client reply queue full or closed",
+                    ))
+                }
+            },
         }
     }
 }
@@ -176,10 +246,11 @@ struct Server {
     freshness: disk::freshness::DiskFreshnessStore,
     mode: ServeMode,
     max_pending: usize,
+    socket_token: Option<String>,
 }
 
 impl Server {
-    fn new(mode: ServeMode, max_pending: usize) -> Self {
+    fn new(mode: ServeMode, max_pending: usize, socket_token: Option<String>) -> Self {
         Self {
             queue: Mutex::default(),
             ready: Condvar::new(),
@@ -189,6 +260,7 @@ impl Server {
             freshness: disk::freshness::DiskFreshnessStore::default(),
             mode,
             max_pending,
+            socket_token,
         }
     }
 
@@ -329,12 +401,21 @@ impl Server {
             ));
         }
         let result = match method.as_str() {
-            "ping" => json!({
-                "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL_VERSION,
-                "mode": self.mode.as_str(),
-            }),
+            "ping" => match &self.socket_token {
+                Some(token) => json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "protocol": PROTOCOL_VERSION,
+                    "mode": self.mode.as_str(),
+                    "token": token,
+                }),
+                None => json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "protocol": PROTOCOL_VERSION,
+                    "mode": self.mode.as_str(),
+                }),
+            },
             "prewarm" => {
                 let params: PrewarmParams = decode(id, params)?;
                 match params.sandbox {
@@ -532,7 +613,7 @@ pub(crate) fn serve_socket_process(config: ServeConfig, socket_path: &Path) -> i
 fn serve_until(config: ServeConfig, exit: &ExitDeadline, parent_gone: Option<ParentGone>) -> i32 {
     disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
     let idle_secs = config.idle_secs;
-    let server = Arc::new(Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES));
+    let server = Arc::new(Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES, None));
     let sink = ReplySink::new(io::stdout());
     for _ in 0..MAX_SEARCHES {
         let server = server.clone();
@@ -653,8 +734,9 @@ fn handle_socket_client(
     let Ok(write_stream) = stream.try_clone() else {
         return;
     };
-    let _ = write_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
-    let sink = ReplySink::new(write_stream);
+    let Ok(sink) = ReplySink::socket(&server, conn_id, write_stream) else {
+        return;
+    };
     let mut reader = BufReader::new(stream);
     loop {
         let incoming = match read_line_capped(&mut reader, MAX_FRAME_BYTES) {
@@ -703,7 +785,11 @@ fn serve_socket_until(config: ServeConfig, socket_path: &Path, exit: &ExitDeadli
     };
     disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
     let idle_secs = config.idle_secs;
-    let server = Arc::new(Server::new(ServeMode::Socket, MAX_SOCKET_PENDING_SEARCHES));
+    let server = Arc::new(Server::new(
+        ServeMode::Socket,
+        MAX_SOCKET_PENDING_SEARCHES,
+        Some(bound.token().to_owned()),
+    ));
     for _ in 0..MAX_SOCKET_SEARCHES {
         let server = server.clone();
         thread::spawn(move || server.process_queue());
