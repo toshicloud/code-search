@@ -746,6 +746,23 @@ impl RuntimeSingletons {
             prewarmer.shutdown_timeout(timeout);
         }
     }
+
+    fn cancel_prewarms_and_evict_other_roots(&self, keep_root: &Path, paths: &[&str]) {
+        let resolved: Vec<_> = paths
+            .iter()
+            .filter_map(|path| resolve_existing_prefix(Path::new(path)))
+            .collect();
+        let covers = |root: &Path| {
+            paths.iter().any(|path| Path::new(path).starts_with(root))
+                || resolved.iter().any(|path| path.starts_with(root))
+        };
+        if let Some(prewarmer) = self.prewarmer.get() {
+            prewarmer.runner.cancel_covering(&covers);
+        }
+        if let Some(pool) = self.pool.get() {
+            pool.evict_other_roots(keep_root, &covers);
+        }
+    }
 }
 
 static RUNTIME: RuntimeSingletons = RuntimeSingletons::new();
@@ -753,6 +770,10 @@ static RUNTIME: RuntimeSingletons = RuntimeSingletons::new();
 /// Apply the process-wide shared pool capacity and pre-warm byte ceiling.
 pub(crate) fn configure_limits(pool_capacity: usize, prewarm_max_bytes: usize) {
     RUNTIME.configure_limits(pool_capacity, prewarm_max_bytes);
+}
+
+pub(crate) fn cancel_prewarms_and_evict_other_roots(keep_root: &Path, paths: &[&str]) {
+    RUNTIME.cancel_prewarms_and_evict_other_roots(keep_root, paths);
 }
 
 pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {

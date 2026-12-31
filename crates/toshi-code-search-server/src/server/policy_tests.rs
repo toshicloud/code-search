@@ -488,3 +488,142 @@ fn an_answer_over_budget_drops_whole_blocks_and_never_a_path_it_still_names() {
     }
     assert!(clipped_by_paths, "some answer met the path budget");
 }
+
+#[test]
+fn sandbox_checked_fs_batch_methods_match_single_item_policy_subtree_and_secret_semantics() {
+    let repo = TempRepo::new("batch-fs");
+    repo.write("sub/ok1.rs", "pub fn one() {}\n");
+    repo.write("sub/ok2.rs", "pub fn two() {}\n");
+    repo.write("sub/denied.rs", "pub fn denied() {}\n");
+    repo.write("sub/nested/inside.rs", "pub fn inside() {}\n");
+    repo.write("sub/.env", "SECRET=hunter2\n");
+    repo.write("other/outside.rs", "pub fn outside() {}\n");
+    repo.write(".gitignore", "*.tmp\n");
+
+    let link_parent = TempRepo::new("batch-fs-link");
+    let linked = link_parent.path().join("alias");
+    symlink(repo.path(), &linked).unwrap();
+
+    let real_root = repo.path().to_str().unwrap().to_owned();
+    let req_root = linked.to_str().unwrap().to_owned();
+    let wire = SandboxReadPolicyWire {
+        read_denies: vec!["sub/denied.rs".into()],
+        read_exceptions: vec![],
+    };
+    let policy = effective_policy(&wire, &req_root, repo.path()).unwrap();
+    let search_root = repo.path().join("sub");
+    let checked = SandboxCheckedFs {
+        disk: disk::DiskFs::open_readable(&real_root, Some(&policy)).unwrap(),
+        policy: Some(&policy),
+        requested_root: req_root.clone(),
+        real_root: real_root.clone(),
+        search_root: &search_root,
+    };
+
+    let p = |rel: &str| format!("{req_root}/{rel}");
+    let paths = [
+        p("sub/ok1.rs"),
+        p("sub/denied.rs"),
+        p("sub/.env"),
+        p("other/outside.rs"),
+        p(".gitignore"),
+        p("sub/missing.rs"),
+        p("sub/ok2.rs"),
+    ];
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+    // stat_batch matches stat in exact order, rebasing Stat.path back to requested_root.
+    let stats = checked.stat_batch(&refs);
+    assert_eq!(stats.len(), refs.len());
+    for (path, batch_res) in refs.iter().zip(&stats) {
+        let single = checked.stat(path);
+        match (&single, batch_res) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "stat mismatch for {path}"),
+            (Err(a), Err(b)) => assert_eq!(a.kind, b.kind, "stat err mismatch for {path}"),
+            _ => panic!("stat batch vs single differed for {path}: {single:?} vs {batch_res:?}"),
+        }
+    }
+    assert_eq!(stats[0].as_ref().unwrap().as_ref().unwrap().path, paths[0]);
+    assert_eq!(
+        stats[1].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        stats[2].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        stats[3].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert!(stats[4].as_ref().unwrap().is_some());
+    assert!(stats[5].as_ref().unwrap().is_none());
+    assert_eq!(stats[6].as_ref().unwrap().as_ref().unwrap().path, paths[6]);
+
+    // read_batch matches read in exact order.
+    let reads = checked.read_batch(&refs);
+    assert_eq!(reads.len(), refs.len());
+    for (path, batch_res) in refs.iter().zip(&reads) {
+        let single = checked.read(path);
+        match (&single, batch_res) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "read mismatch for {path}"),
+            (Err(a), Err(b)) => assert_eq!(a.kind, b.kind, "read err mismatch for {path}"),
+            _ => panic!("read batch vs single differed for {path}: {single:?} vs {batch_res:?}"),
+        }
+    }
+
+    // list_batch matches list in exact order and rebases entry paths.
+    let dirs = [p("sub"), p("other"), p("sub/nested")];
+    let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let lists = checked.list_batch(&dir_refs);
+    assert_eq!(lists.len(), dir_refs.len());
+    for (dir, batch_res) in dir_refs.iter().zip(&lists) {
+        let single = checked.list(dir);
+        match (single, batch_res) {
+            (Ok(mut a), Ok(b)) => {
+                let mut b = b.clone();
+                a.sort_by(|x, y| x.path.cmp(&y.path));
+                b.sort_by(|x, y| x.path.cmp(&y.path));
+                assert_eq!(a, b, "list mismatch for {dir}");
+                for entry in &b {
+                    assert!(
+                        entry.path.starts_with(&req_root),
+                        "expected rebased entry under {req_root}, got {}",
+                        entry.path
+                    );
+                }
+            }
+            (Err(a), Err(b)) => assert_eq!(a.kind, b.kind, "list err mismatch for {dir}"),
+            (a, b) => panic!("list batch vs single differed for {dir}: {a:?} vs {b:?}"),
+        }
+    }
+    assert_eq!(
+        lists[1].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+
+    // verify_digests enforces denials per-path while verifying allowed digests in parallel.
+    let ok1_digest = reads[0].as_ref().unwrap().digest.clone();
+    let ok2_digest = reads[6].as_ref().unwrap().digest.clone();
+    let checks = [
+        (refs[0], ok1_digest.as_str()),
+        (refs[0], "sha256:0000"),
+        (refs[1], "sha256:0000"),
+        (refs[2], "sha256:0000"),
+        (refs[3], "sha256:0000"),
+        (refs[5], "sha256:0000"),
+        (refs[6], ok2_digest.as_str()),
+    ];
+    assert_eq!(
+        checked.verify_digests(&checks),
+        vec![
+            DigestStatus::Same,
+            DigestStatus::Drifted,
+            DigestStatus::Denied,
+            DigestStatus::Denied,
+            DigestStatus::Denied,
+            DigestStatus::Missing,
+            DigestStatus::Same,
+        ]
+    );
+}

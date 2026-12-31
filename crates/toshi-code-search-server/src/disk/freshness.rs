@@ -28,6 +28,7 @@ const MAX_FRESHNESS_CHANGES: usize = 128;
 struct FileSig {
     len: u64,
     mtime_ns: i128,
+    ctime_ns: i128,
     ino: u64,
 }
 
@@ -46,6 +47,8 @@ struct Snapshot {
     dirs: BTreeMap<String, FileSig>,
     meta_files: BTreeMap<String, Option<MetaSig>>,
     pending_paths: BTreeSet<String>,
+    force_sync: bool,
+    force_sync_seq: u64,
 }
 
 type SnapshotEntry = (Weak<RwLock<WorkspaceCodeSearch>>, Snapshot);
@@ -64,21 +67,26 @@ impl DiskFreshnessStore {
 
     /// Mark explicit `paths` invalidated for `search` at `real_root` so the next search
     /// re-checks and re-indexes them if they still exist on disk.
+    /// Returns `true` if a matching snapshot was updated, or `false` if the caller must reset.
     pub fn mark_invalidated(
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
         real_root: &Path,
         paths: &[PathBuf],
+        expected_generation: u64,
         new_generation: u64,
-    ) {
+    ) -> bool {
         let key = Arc::as_ptr(search) as usize;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, (weak, _)| weak.strong_count() > 0);
         let Some((weak, snap)) = entries.get_mut(&key) else {
-            return;
+            return false;
         };
-        if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search)) || snap.real_root != real_root {
-            return;
+        if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search))
+            || snap.real_root != real_root
+            || snap.generation != expected_generation
+        {
+            return false;
         }
         snap.generation = new_generation;
         for path in paths {
@@ -88,11 +96,44 @@ impl DiskFreshnessStore {
             let rel_str = rel.to_string_lossy().into_owned();
             if rel_str.is_empty() || rel_str.ends_with(".gitignore") {
                 entries.remove(&key);
-                return;
+                return false;
             }
             snap.files.remove(&rel_str);
             snap.pending_paths.insert(rel_str);
         }
+        true
+    }
+
+    /// Mark an already-indexed snapshot for `search` at `real_root` to run a full metadata
+    /// and racy-window verification pass on the next [`Self::sync_if_indexed`], preserving
+    /// the warm index instead of resetting it.
+    /// Returns `true` only if an up-to-date snapshot exists for `(search, real_root, generation)`.
+    pub fn mark_force_sync(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        real_root: &Path,
+        generation: u64,
+    ) -> bool {
+        let key = Arc::as_ptr(search) as usize;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let Some((weak, snap)) = entries.get_mut(&key) else {
+            return false;
+        };
+        if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search))
+            || snap.real_root != real_root
+            || snap.generation != generation
+        {
+            return false;
+        }
+        snap.force_sync = true;
+        snap.force_sync_seq = snap.force_sync_seq.wrapping_add(1);
+        true
+    }
+
+    /// Drop any freshness snapshot for `search` alone.
+    pub fn remove_search(&self, search: &Arc<RwLock<WorkspaceCodeSearch>>) {
+        self.remove(search);
     }
 
     /// Synchronize an already-indexed `WorkspaceCodeSearch` with on-disk edits, creations,
@@ -117,9 +158,15 @@ impl DiskFreshnessStore {
             return;
         };
         let sync_now_ns = now_ns();
+        let seen_seq = snapshot.force_sync_seq;
+        let was_force_sync = snapshot.force_sync;
         let outcome = check_changes(search, &snapshot, real_root, disk, policy);
         match outcome {
-            CheckOutcome::Clean => {}
+            CheckOutcome::Clean => {
+                if was_force_sync {
+                    self.finish_force_sync(search, seen_seq, sync_now_ns);
+                }
+            }
             CheckOutcome::Reset => {
                 {
                     let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
@@ -134,7 +181,7 @@ impl DiskFreshnessStore {
                     self.remove(search);
                     return;
                 };
-                self.put(search, next_snap);
+                self.put_synced(search, next_snap, seen_seq);
             }
         }
     }
@@ -288,9 +335,55 @@ impl DiskFreshnessStore {
                     dirs,
                     meta_files,
                     pending_paths: BTreeSet::new(),
+                    force_sync: false,
+                    force_sync_seq: 0,
                 },
             );
         }
+    }
+
+    fn finish_force_sync(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        seen_seq: u64,
+        synced_at_ns: i128,
+    ) {
+        let key = Arc::as_ptr(search) as usize;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let Some((weak, snap)) = entries.get_mut(&key) else {
+            return;
+        };
+        if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search)) {
+            return;
+        }
+        if snap.force_sync_seq == seen_seq {
+            snap.force_sync = false;
+            snap.captured_at_ns = synced_at_ns;
+        }
+    }
+
+    fn put_synced(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        mut snap: Snapshot,
+        seen_seq: u64,
+    ) {
+        let key = Arc::as_ptr(search) as usize;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        if let Some((weak, existing)) = entries.get(&key)
+            && weak.upgrade().is_some_and(|w| Arc::ptr_eq(&w, search))
+            && existing.force_sync
+            && existing.force_sync_seq != seen_seq
+        {
+            snap.force_sync = true;
+            snap.force_sync_seq = existing.force_sync_seq;
+        } else {
+            snap.force_sync = false;
+            snap.force_sync_seq = seen_seq;
+        }
+        entries.insert(key, (Arc::downgrade(search), snap));
     }
 
     fn get_matching(
@@ -361,7 +454,9 @@ fn check_changes(
             (None, None) => false,
             (Some(_), None) | (None, Some(_)) => true,
             (Some(old), Some(sig)) if old.sig != sig => true,
-            (Some(old), Some(sig)) if track_hash && is_racy(sig, snap.captured_at_ns) => {
+            (Some(old), Some(sig))
+                if track_hash && (snap.force_sync || is_racy(sig, snap.captured_at_ns)) =>
+            {
                 hash_file(&abs) != Some(old.hash)
             }
             (Some(_), Some(_)) => false,
@@ -677,6 +772,7 @@ fn now_ns() -> i128 {
 
 fn is_racy(sig: FileSig, captured_at_ns: i128) -> bool {
     sig.mtime_ns.saturating_add(RACY_WINDOW_NS) >= captured_at_ns
+        || sig.ctime_ns.saturating_add(RACY_WINDOW_NS) >= captured_at_ns
 }
 
 fn join_rel(dir_rel: &str, name: &str) -> String {
@@ -689,9 +785,11 @@ fn join_rel(dir_rel: &str, name: &str) -> String {
 
 fn meta_sig_from(meta: &fs::Metadata) -> FileSig {
     let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
     FileSig {
         len: meta.len(),
         mtime_ns,
+        ctime_ns,
         ino: meta.ino(),
     }
 }

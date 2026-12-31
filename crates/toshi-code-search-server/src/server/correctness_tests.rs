@@ -351,3 +351,134 @@ fn invalidate_empty_paths_resets_and_waits_for_concurrent_read_lock() {
     assert!(!after.is_error);
     assert!(after.text.contains("a.rs"), "{after:?}");
 }
+
+#[test]
+fn invalidate_empty_paths_preserves_warm_index_and_syncs_same_second_same_length_edit() {
+    let _pool_lock = disk::shared_pool_test_lock();
+    let repo = TempRepo::new("inv-inc");
+    repo.write("a.rs", "pub fn alpha_one() -> i32 { 1 }\n");
+    repo.write("b.rs", "pub fn untouched_sym() -> i32 { 2 }\n");
+
+    let cache = new_server_cache();
+    let freshness = disk::freshness::DiskFreshnessStore::default();
+    let sandbox = Some(SandboxReadPolicyWire::default());
+
+    let warm = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "alpha_one"}),
+        sandbox.clone(),
+    );
+    assert!(!warm.is_error);
+    assert!(warm.text.contains("a.rs"), "{warm:?}");
+
+    let shared_before = disk::existing_shared_code_searches(repo.path())
+        .pop()
+        .expect("shared index");
+    let gen_before = shared_before.read().unwrap().generation();
+    assert!(shared_before.read().unwrap().is_workspace_indexed());
+
+    // Same-length in-place overwrite within the same second (racy window), followed by empty-paths invalidate.
+    let replacement = "pub fn omega_two() -> i32 { 2 }\n";
+    assert_eq!(replacement.len(), "pub fn alpha_one() -> i32 { 1 }\n".len());
+    repo.write("a.rs", replacement);
+    invalidate(
+        &cache,
+        &freshness,
+        InvalidateParams {
+            root: repo.path().to_str().unwrap().to_owned(),
+            paths: vec![],
+        },
+    );
+
+    // The warm shared index MUST stay pooled and indexed (no full cold reset!).
+    let shared_after = disk::existing_shared_code_searches(repo.path())
+        .pop()
+        .expect("shared index remains in pool");
+    assert!(
+        Arc::ptr_eq(&shared_before, &shared_after),
+        "empty-paths invalidate must preserve the warm shared index entry"
+    );
+    assert!(
+        shared_after.read().unwrap().is_workspace_indexed(),
+        "empty-paths invalidate with active snapshot must not wipe the warm index"
+    );
+    assert_eq!(
+        shared_after.read().unwrap().generation(),
+        gen_before,
+        "invalidate only marks force_sync without resetting"
+    );
+
+    // Next search must immediately reflect the same-second same-length edit via incremental freshness sync.
+    let found_new = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "omega_two"}),
+        sandbox.clone(),
+    );
+    assert!(!found_new.is_error);
+    assert!(found_new.text.contains("a.rs"), "{found_new:?}");
+
+    let gone_old = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "alpha_one"}),
+        sandbox.clone(),
+    );
+    assert!(!gone_old.is_error);
+    assert!(
+        gone_old.text.contains("No indexed file matches"),
+        "old symbol must not remain after incremental sync: {gone_old:?}"
+    );
+    assert!(
+        shared_after.read().unwrap().is_workspace_indexed(),
+        "index stayed warm across incremental sync"
+    );
+
+    // Verify a no-op empty-paths invalidate leaves the warm index intact without resetting or changing generation.
+    let gen_after_edit = shared_after.read().unwrap().generation();
+    invalidate(
+        &cache,
+        &freshness,
+        InvalidateParams {
+            root: repo.path().to_str().unwrap().to_owned(),
+            paths: vec![],
+        },
+    );
+    let unchanged = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "untouched_sym"}),
+        sandbox.clone(),
+    );
+    assert!(!unchanged.is_error);
+    assert!(unchanged.text.contains("b.rs"), "{unchanged:?}");
+    assert_eq!(shared_after.read().unwrap().generation(), gen_after_edit);
+
+    // Verify .gitignore change after empty-paths invalidate still resets cleanly and drops newly ignored files.
+    repo.write(".gitignore", "a.rs\n");
+    invalidate(
+        &cache,
+        &freshness,
+        InvalidateParams {
+            root: repo.path().to_str().unwrap().to_owned(),
+            paths: vec![],
+        },
+    );
+    let ignored = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "omega_two"}),
+        sandbox,
+    );
+    assert!(!ignored.is_error);
+    assert!(
+        ignored.text.contains("No indexed file matches"),
+        ".gitignore change must trigger reset and drop ignored file: {ignored:?}"
+    );
+}
