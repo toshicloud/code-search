@@ -534,6 +534,16 @@ impl CodeSearchCache {
         if let Some(coord) = &self.prewarm {
             coord.invalidate_paths(&paths);
         }
+        self.evict_other_sessions_local(session, paths)
+    }
+
+    /// Like [`Self::evict_other_sessions`], but only evicts this cache's per-session entries
+    /// without invalidating the shared [`PrewarmCoordinator`] pool.
+    pub fn evict_other_sessions_local<'a>(
+        &self,
+        session: &str,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
         let paths: Vec<String> = paths
             .into_iter()
             .filter_map(|raw| path::absolute(raw).ok())

@@ -22,7 +22,7 @@ use crate::workspace::{
         code_search::{
             CancellableFs, code_search_args, resolve_search_folder, run_code_search_with_cancel,
         },
-        fs::{Contents, Fs, Stat},
+        fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found},
         provenance::Provenance,
         sandbox_fs,
     },
@@ -479,30 +479,60 @@ fn invalidate(
             })
             .collect()
     };
-    let mut reset_done = whole_workspace;
-    for search in disk::existing_shared_code_searches(&real) {
+    let touches_gitignore = paths.iter().any(|p| p.ends_with(".gitignore"));
+    let shared_indexes = disk::existing_shared_code_searches(&real);
+    let mut preserved_shared = false;
+    for search in &shared_indexes {
+        if whole_workspace && !touches_gitignore {
+            let preserved = {
+                let index = search
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                index.is_workspace_indexed()
+                    && freshness.mark_force_sync(search, &real, index.generation())
+            };
+            if preserved {
+                preserved_shared = true;
+                continue;
+            }
+        }
         let mut index = search
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if whole_workspace || paths.iter().any(|p| p.ends_with(".gitignore")) {
+        if whole_workspace || touches_gitignore {
             index.reset();
-            reset_done = true;
+            freshness.remove_search(search);
         } else {
+            let old_gen = index.generation();
             for path in &paths {
                 index.remove_path(&path.to_string_lossy());
             }
             let new_gen = index.generation();
-            drop(index);
-            freshness.mark_invalidated(&search, &real, &paths, new_gen);
+            if freshness.mark_invalidated(search, &real, &paths, old_gen, new_gen) {
+                preserved_shared = true;
+            } else {
+                index.reset();
+                freshness.remove_search(search);
+            }
         }
     }
-    if reset_done {
+    if shared_indexes.is_empty() && (whole_workspace || touches_gitignore) {
         freshness.clear_root(&real);
     }
-    // This notification has no originating session. Two distinct exclusions also
-    // evict unnamed sessions. The coordinator drops overlapping pools and walks.
-    for except in ["", "invalidate"] {
-        cache.evict_other_sessions(except, paths.iter().filter_map(|path| path.to_str()));
+    let path_strs: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+    if preserved_shared {
+        disk::cancel_prewarms_and_evict_other_roots(&real, &path_strs);
+        // This notification has no originating session. Two distinct exclusions also
+        // evict unnamed sessions from the per-session cache without dropping preserved pools.
+        for except in ["", "invalidate"] {
+            cache.evict_other_sessions_local(except, path_strs.iter().copied());
+        }
+    } else {
+        // This notification has no originating session. Two distinct exclusions also
+        // evict unnamed sessions. The coordinator drops overlapping pools and walks.
+        for except in ["", "invalidate"] {
+            cache.evict_other_sessions(except, path_strs.iter().copied());
+        }
     }
 }
 
@@ -579,6 +609,13 @@ impl SandboxCheckedFs<'_> {
         Ok(real)
     }
 
+    fn dir_path<'a>(&self, path: &'a str) -> Result<std::borrow::Cow<'a, str>, FsError> {
+        self.check_both(path)?;
+        let real = self.disk_path(path);
+        self.check_subtree(&real)?;
+        Ok(real)
+    }
+
     fn disk_path<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
         if self.requested_root != self.real_root
             && let Some(real) = rebase(path, &self.requested_root, &self.real_root)
@@ -602,14 +639,71 @@ impl Fs for SandboxCheckedFs<'_> {
         Ok(stat)
     }
 
+    fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Option<Result<Option<Stat>, FsError>>> =
+            (0..paths.len()).map(|_| None).collect();
+        let mut allowed = Vec::with_capacity(paths.len());
+        for (idx, &path) in paths.iter().enumerate() {
+            match self.file_path(path) {
+                Ok(real) => allowed.push((idx, path, real)),
+                Err(error) => out[idx] = Some(Err(error)),
+            }
+        }
+        if !allowed.is_empty() {
+            let real_paths: Vec<&str> = allowed.iter().map(|(_, _, real)| real.as_ref()).collect();
+            let results = self.disk.stat_batch(&real_paths);
+            for ((idx, orig, real), res) in allowed.into_iter().zip(results) {
+                let res = res.map(|mut stat| {
+                    if let Some(entry) = &mut stat
+                        && entry.path == real
+                        && real != orig
+                    {
+                        entry.path = orig.to_owned();
+                    }
+                    stat
+                });
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|slot| slot.expect("every path answered"))
+            .collect()
+    }
+
     fn read(&self, path: &str) -> Result<Contents, FsError> {
         self.disk.read(&self.file_path(path)?)
     }
 
+    fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Option<Result<Contents, FsError>>> =
+            (0..paths.len()).map(|_| None).collect();
+        let mut allowed = Vec::with_capacity(paths.len());
+        for (idx, &path) in paths.iter().enumerate() {
+            match self.file_path(path) {
+                Ok(real) => allowed.push((idx, real)),
+                Err(error) => out[idx] = Some(Err(error)),
+            }
+        }
+        if !allowed.is_empty() {
+            let real_paths: Vec<&str> = allowed.iter().map(|(_, real)| real.as_ref()).collect();
+            let results = self.disk.read_batch(&real_paths);
+            for ((idx, _), res) in allowed.into_iter().zip(results) {
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|slot| slot.expect("every path answered"))
+            .collect()
+    }
+
     fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
-        self.check_both(path)?;
-        let real = self.disk_path(path);
-        self.check_subtree(&real)?;
+        let real = self.dir_path(path)?;
         let mut entries = self.disk.list(&real)?;
         if real != path {
             for entry in &mut entries {
@@ -619,6 +713,68 @@ impl Fs for SandboxCheckedFs<'_> {
             }
         }
         Ok(entries)
+    }
+
+    fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Option<Result<Vec<Stat>, FsError>>> =
+            (0..paths.len()).map(|_| None).collect();
+        let mut allowed = Vec::with_capacity(paths.len());
+        for (idx, &path) in paths.iter().enumerate() {
+            match self.dir_path(path) {
+                Ok(real) => allowed.push((idx, path, real)),
+                Err(error) => out[idx] = Some(Err(error)),
+            }
+        }
+        if !allowed.is_empty() {
+            let real_paths: Vec<&str> = allowed.iter().map(|(_, _, real)| real.as_ref()).collect();
+            let results = self.disk.list_batch(&real_paths);
+            for ((idx, orig, real), res) in allowed.into_iter().zip(results) {
+                let res = res.map(|mut entries| {
+                    if real != orig {
+                        for entry in &mut entries {
+                            if let Some(name) = rebase(&entry.path, &real, orig) {
+                                entry.path = name;
+                            }
+                        }
+                    }
+                    entries
+                });
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|slot| slot.expect("every path answered"))
+            .collect()
+    }
+
+    fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![DigestStatus::Drifted; checks.len()];
+        let mut allowed = Vec::with_capacity(checks.len());
+        for (idx, &(path, expected)) in checks.iter().enumerate() {
+            match self.file_path(path) {
+                Ok(real) => allowed.push((idx, real, expected)),
+                Err(error) if is_not_found(&error) => out[idx] = DigestStatus::Missing,
+                Err(error) if is_denied(&error) => out[idx] = DigestStatus::Denied,
+                Err(_) => out[idx] = DigestStatus::Drifted,
+            }
+        }
+        if !allowed.is_empty() {
+            let disk_checks: Vec<(&str, &str)> = allowed
+                .iter()
+                .map(|(_, real, expected)| (real.as_ref(), *expected))
+                .collect();
+            let statuses = self.disk.verify_digests(&disk_checks);
+            for ((idx, _, _), status) in allowed.into_iter().zip(statuses) {
+                out[idx] = status;
+            }
+        }
+        out
     }
 
     fn write(&self, path: &str, bytes: &[u8], digest: &str) -> Result<String, FsError> {
@@ -700,16 +856,30 @@ fn search(
     let Some(base_str) = base.to_str() else {
         return Response::error(id, "permission_denied", "non-UTF-8 workspace root");
     };
-    let disk = match disk::DiskFs::open_readable(base_str, policy) {
+    // Subtree (`path_prefix`) requests skip `.git/index` loading so opening `DiskFs` never reads
+    // workspace-wide `.git/` metadata or sibling `.gitattributes` files outside the leased subtree.
+    let disk = if root == workspace {
+        disk::DiskFs::open_readable(base_str, policy)
+    } else {
+        disk::DiskFs::open_without_git_index(base_str)
+    };
+    let disk = match disk {
         Ok(disk) => disk,
         Err(error) => return io_error(error),
     };
     // Only sessions reading under one and the same policy share an index. A request that names no policy hasn't said it
     // may read everything, so it starts no background walk, joins none, and leaves nothing on disk for others.
+    // A subtree prefix query reuses an already-warm shared index of the workspace (never starting an unleased walk).
     // Keep references workspace-relative even when only a subtree is walked.
-    let shared = policy
-        .filter(|_| root == workspace && root == real_root_str)
-        .and_then(|policy| disk::shared_code_search(path, policy, || true));
+    let shared = policy.and_then(|policy| {
+        if root == workspace && root == real_root_str {
+            disk::shared_code_search(path, policy, || true)
+        } else if root != workspace && workspace == base_str {
+            disk::existing_indexed_shared_code_search(&base, policy)
+        } else {
+            None
+        }
+    });
     let search = match shared {
         Some(index) => Ok(index),
         None => cache.workspace(&params.session_id, policy, workspace),

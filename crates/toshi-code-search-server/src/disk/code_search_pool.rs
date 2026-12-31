@@ -140,13 +140,19 @@ impl SharedWorkspacePool {
             .collect()
     }
 
-    pub(super) fn lookup_ready(&self, key: impl Into<PoolKey>) -> Option<Workspace> {
+    pub(crate) fn lookup_ready(&self, key: impl Into<PoolKey>) -> Option<Workspace> {
         let search = self.lookup(key)?;
         let ready = search
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_workspace_indexed();
         ready.then_some(search)
+    }
+
+    /// Evict every pooled entry overlapping `covers`, keeping entries rooted at `keep_root`.
+    pub(super) fn evict_other_roots(&self, keep_root: &Path, covers: &dyn Fn(&Path) -> bool) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|(key, _)| key.root == keep_root || !covers(&key.root));
     }
 
     /// Serialize insertion with startup. The loser gets its candidate back so it can

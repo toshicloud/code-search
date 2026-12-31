@@ -86,6 +86,28 @@ impl DiskFs {
         Ok(Self::from_pinned(root, real_root, pinned, policy))
     }
 
+    /// Pin the canonical workspace directory without loading `.git/index` or inspecting
+    /// workspace-wide repository metadata. Used for subtree-scoped (`path_prefix`) queries
+    /// so opening the handle never reads sibling `.gitattributes` or `.git/` files outside the lease.
+    pub fn open_without_git_index(root: &str) -> io::Result<Self> {
+        let real_root = std::fs::canonicalize(root)?;
+        let pinned = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?;
+        Ok(Self {
+            root: root.trim_end_matches('/').to_owned(),
+            real_root,
+            pinned,
+            git_index: None,
+            cache_root: None,
+            oid_map: Mutex::new(OidShaMap::default()),
+            skip_cold_stat_digest: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_git_index(&self) -> bool {
+        self.git_index.is_some()
+    }
+
     pub(crate) fn from_pinned(
         root: &str,
         real_root: PathBuf,

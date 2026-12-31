@@ -17,8 +17,8 @@ use crate::disk::{OPEN_FILE, OPEN_FOLDER, open_at};
 
 /// Maximum bytes read from a `.git` file or `commondir` pointer.
 const MAX_POINTER_BYTES: u64 = 8 * 1024;
-/// Maximum bytes read from `<commondir>/config` when detecting `extensions.objectformat`.
-const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// Maximum bytes read from `<commondir>/config` or `.gitattributes` when inspecting repo filters/format.
+const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum bytes read from `<gitdir>/index`.
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on index entry count to guard against corrupt headers.
@@ -185,9 +185,22 @@ impl GitIndexSnapshot {
             return None;
         }
         let index_mtime = (st.st_mtime, st.st_mtime_nsec);
-        let mut snapshot = parse_index_bytes(&bytes, oid_len, dirs.repo_id, index_mtime)?;
-        if !subdir.is_empty() {
-            let prefix = format!("{subdir}/");
+        let ParsedIndex {
+            mut snapshot,
+            nested_gitattributes,
+        } = parse_index_bytes_with_attrs(&bytes, oid_len, dirs.repo_id, index_mtime)?;
+        let subdir_prefix = (!subdir.is_empty()).then(|| format!("{subdir}/"));
+        for rel in &nested_gitattributes {
+            if let Some(prefix) = &subdir_prefix
+                && !rel.starts_with(prefix.as_str())
+            {
+                continue;
+            }
+            if nested_gitattributes_has_filters(worktree, rel, policy) {
+                return None;
+            }
+        }
+        if let Some(prefix) = subdir_prefix {
             snapshot.entries = snapshot
                 .entries
                 .into_iter()
@@ -233,13 +246,28 @@ impl GitIndexSnapshot {
     }
 }
 
+struct ParsedIndex {
+    snapshot: GitIndexSnapshot,
+    nested_gitattributes: Vec<String>,
+}
+
 /// Parse raw `.git/index` bytes (v2, v3, v4) with `oid_len` (20 for SHA-1, 32 for SHA-256).
+#[cfg(test)]
 pub(crate) fn parse_index_bytes(
     bytes: &[u8],
     oid_len: usize,
     repo_id: String,
     index_mtime: (i64, i64),
 ) -> Option<GitIndexSnapshot> {
+    Some(parse_index_bytes_with_attrs(bytes, oid_len, repo_id, index_mtime)?.snapshot)
+}
+
+fn parse_index_bytes_with_attrs(
+    bytes: &[u8],
+    oid_len: usize,
+    repo_id: String,
+    index_mtime: (i64, i64),
+) -> Option<ParsedIndex> {
     if (oid_len != 20 && oid_len != 32) || bytes.len() < 12 + oid_len || &bytes[0..4] != b"DIRC" {
         return None;
     }
@@ -264,6 +292,7 @@ pub(crate) fn parse_index_bytes(
     let mut pos = 12usize;
     let mut entries = HashMap::with_capacity(count.min(4096));
     let mut dirty_paths = HashSet::new();
+    let mut nested_gitattributes = HashSet::new();
     let mut prev_path = Vec::new();
     let mut total_decoded_bytes = 0usize;
     let fixed_len = 40 + oid_len + 2;
@@ -325,14 +354,19 @@ pub(crate) fn parse_index_bytes(
         };
 
         total_decoded_bytes = total_decoded_bytes.checked_add(decoded.len())?;
-        if total_decoded_bytes > MAX_TOTAL_DECODED_PATH_BYTES
-            || decoded.ends_with(b"/.gitattributes")
-        {
+        if total_decoded_bytes > MAX_TOTAL_DECODED_PATH_BYTES {
             return None;
         }
+        let is_nested_gitattributes = decoded.ends_with(b"/.gitattributes");
         let Ok(path) = std::str::from_utf8(decoded) else {
+            if is_nested_gitattributes {
+                return None;
+            }
             continue;
         };
+        if is_nested_gitattributes {
+            nested_gitattributes.insert(path.to_owned());
+        }
 
         if stage != 0 {
             dirty_paths.insert(path.to_owned());
@@ -376,10 +410,15 @@ pub(crate) fn parse_index_bytes(
         }
     }
 
-    Some(GitIndexSnapshot {
-        repo_id,
-        index_mtime,
-        entries,
+    let mut nested_gitattributes: Vec<String> = nested_gitattributes.into_iter().collect();
+    nested_gitattributes.sort();
+    Some(ParsedIndex {
+        snapshot: GitIndexSnapshot {
+            repo_id,
+            index_mtime,
+            entries,
+        },
+        nested_gitattributes,
     })
 }
 
@@ -526,6 +565,37 @@ fn has_working_tree_filters(
     true
 }
 
+/// Inspect a tracked nested `.gitattributes` safely without following symlinks.
+/// Fails closed (`true`) if the path is invalid, refused by policy, missing/unreadable/symlinked,
+/// or configures working-tree filters.
+fn nested_gitattributes_has_filters(
+    worktree: &Path,
+    rel: &str,
+    policy: Option<&ReadPolicy>,
+) -> bool {
+    if rel.contains('\0')
+        || !Path::new(rel)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return true;
+    }
+    let abs = worktree.join(rel);
+    if check_read(policy, &abs.to_string_lossy()).is_err() {
+        return true;
+    }
+    let Some(parent) = abs.parent() else {
+        return true;
+    };
+    let Ok(dir_fd) = open_dir_nofollow(parent) else {
+        return true;
+    };
+    match read_optional_regular_text(&dir_fd, ".gitattributes", MAX_CONFIG_BYTES) {
+        Ok(Some(text)) => attrs_has_working_tree_filters(&text),
+        Ok(None) | Err(()) => true,
+    }
+}
+
 fn config_has_working_tree_filters(config_text: &str) -> bool {
     let mut section = String::new();
     for raw_line in config_text.lines() {
@@ -535,11 +605,13 @@ fn config_has_working_tree_filters(config_text: &str) -> bool {
         }
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             section = header.trim().to_ascii_lowercase();
-            if section.starts_with("filter ")
-                || section.starts_with("filter\"")
+            if section
+                .strip_prefix("filter")
+                .is_some_and(|rest| rest.starts_with([' ', '\t', '"']))
                 || section == "include"
-                || section.starts_with("includeif ")
-                || section.starts_with("includeif\"")
+                || section
+                    .strip_prefix("includeif")
+                    .is_some_and(|rest| rest.starts_with([' ', '\t', '"']))
             {
                 return true;
             }
@@ -549,7 +621,8 @@ fn config_has_working_tree_filters(config_text: &str) -> bool {
             && let Some((k, v)) = line.split_once('=')
         {
             let (key, val) = (k.trim(), v.trim());
-            if (key.eq_ignore_ascii_case("autocrlf") && !val.eq_ignore_ascii_case("false"))
+            if ((key.eq_ignore_ascii_case("autocrlf") || key.eq_ignore_ascii_case("safecrlf"))
+                && !val.eq_ignore_ascii_case("false"))
                 || ((key.eq_ignore_ascii_case("eol") || key.eq_ignore_ascii_case("attributesfile"))
                     && !val.is_empty())
             {
@@ -572,6 +645,8 @@ fn attrs_has_working_tree_filters(attrs_text: &str) -> bool {
                     || l.starts_with("working-tree-encoding=")
                     || l == "ident"
                     || l == "crlf"
+                    || l == "text"
+                    || (l.starts_with("text=") && l != "text=false")
             })
     })
 }
@@ -1374,5 +1449,141 @@ mod tests {
             parse_index_bytes(&bomb, 20, "a".repeat(64), (10, 0)).is_none(),
             "v4 prefix bomb must be rejected"
         );
+    }
+
+    #[test]
+    fn large_git_config_and_benign_nested_gitattributes_preserve_oid_fast_path() {
+        let repo = Scratch::new("large-config-attrs");
+        std::fs::create_dir_all(repo.0.join("sub")).unwrap();
+        let src = repo.0.join("sub/lib.rs");
+        std::fs::write(&src, "pub fn fast_path() {}\n").unwrap();
+        let nested_attrs = repo.0.join("sub/.gitattributes");
+        std::fs::write(
+            &nested_attrs,
+            "*.rs merge=ours\n*.gen.rs linguist-generated\n*.md diff=markdown\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo.0)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        // Backdate src so it clears the strict racy-git fence against .git/index mtime.
+        File::open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+            .unwrap();
+        git(&["update-index", "--refresh"]);
+        // Set index mtime after file mtime so clean_oid succeeds.
+        let src_st = fstat_fd(&File::open(&src).unwrap()).unwrap();
+        assert_eq!(src_st.st_mtime, 10);
+
+        // Grow .git/config past 64 KiB (~256 KiB of [branch ...] / [remote ...] sections).
+        let config_path = repo.0.join(".git/config");
+        let base_config = std::fs::read_to_string(&config_path).unwrap();
+        let mut big_config = base_config.clone();
+        for i in 0..3500 {
+            big_config.push_str(&format!(
+                "[branch \"feature/long-branch-name-{i:04}\"]\n\tremote = origin\n\tmerge = refs/heads/feature/long-branch-name-{i:04}\n"
+            ));
+        }
+        assert!(big_config.len() > 256 * 1024);
+        std::fs::write(&config_path, &big_config).unwrap();
+
+        // Both large .git/config AND tracked benign nested sub/.gitattributes MUST load and serve clean_oid.
+        let snap = GitIndexSnapshot::load(&repo.0)
+            .expect("large config and benign nested .gitattributes preserve snapshot");
+        assert!(
+            snap.clean_oid("sub/lib.rs", &src_st).is_some(),
+            "clean_oid must hit for tracked file"
+        );
+
+        // Policy-denied nested .gitattributes must fail closed.
+        let deny_attrs = ReadPolicy {
+            read_denies: vec![nested_attrs.to_str().unwrap().to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            GitIndexSnapshot::load_readable(&repo.0, Some(&deny_attrs)).is_none(),
+            "policy-denied nested .gitattributes must fail closed"
+        );
+
+        // Tracked nested .gitattributes with filter=lfs, eol=crlf, text, or text=auto must fail closed.
+        for rule in [
+            "*.rs filter=lfs\n",
+            "*.rs eol=crlf\n",
+            "*.rs text\n",
+            "*.rs text=auto\n",
+        ] {
+            std::fs::write(&nested_attrs, rule).unwrap();
+            assert!(
+                GitIndexSnapshot::load(&repo.0).is_none(),
+                "nested .gitattributes with {rule:?} must fail closed"
+            );
+        }
+        // Negative/unset text attributes (-text, !text, text=false, binary) do not transform working-tree bytes.
+        for benign in [
+            "*.rs merge=ours\n",
+            "*.bin -text\n",
+            "*.bin !text\n",
+            "*.bin text=false\n",
+            "*.png binary\n",
+        ] {
+            std::fs::write(&nested_attrs, benign).unwrap();
+            assert!(
+                GitIndexSnapshot::load(&repo.0).is_some(),
+                "benign nested .gitattributes {benign:?} must preserve snapshot"
+            );
+        }
+
+        // Loading a subdirectory ignores sibling nested .gitattributes outside that subdirectory.
+        let sibling_attrs = repo.0.join("other/.gitattributes");
+        std::fs::create_dir_all(repo.0.join("other")).unwrap();
+        std::fs::write(&sibling_attrs, "*.rs filter=lfs\n").unwrap();
+        git(&["add", "other/.gitattributes"]);
+        let deny_other = ReadPolicy {
+            read_denies: vec![repo.0.join("other/**").to_str().unwrap().to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            GitIndexSnapshot::load_readable(&repo.0.join("sub"), Some(&deny_other)).is_some(),
+            "subdirectory load must not open or fail on sibling .gitattributes outside sub"
+        );
+        // Clean up sibling .gitattributes before verifying root-level config checks below.
+        git(&["rm", "-q", "-f", "other/.gitattributes"]);
+
+        // [core] safecrlf = true (and filter/include/includeIf) in a large config must fail closed.
+        for snippet in [
+            "[core]\n\tsafecrlf = true\n",
+            "[filter \"lfs\"]\n\tsmudge = cat\n",
+            "[include]\n\tpath = extra\n",
+            "[includeIf \"gitdir:/tmp/\"]\n\tpath = extra\n",
+        ] {
+            std::fs::write(&config_path, format!("{big_config}\n{snippet}")).unwrap();
+            assert!(
+                GitIndexSnapshot::load(&repo.0).is_none(),
+                "config with {snippet:?} must fail closed"
+            );
+        }
+        std::fs::write(
+            &config_path,
+            format!("{big_config}\n[core]\n\tsafecrlf = false\n"),
+        )
+        .unwrap();
+        assert!(GitIndexSnapshot::load(&repo.0).is_some());
     }
 }

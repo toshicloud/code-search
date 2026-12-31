@@ -32,6 +32,21 @@ pub fn existing_shared_code_searches(real: &Path) -> Vec<Arc<RwLock<WorkspaceCod
     code_search_prewarm::shared_pool().all_of(real)
 }
 
+/// An already-indexed pooled index of canonical `real` for sessions reading under exactly `policy`,
+/// without allocating a new pool slot or starting a background walk.
+pub fn existing_indexed_shared_code_search(
+    real: &Path,
+    policy: &ReadPolicy,
+) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
+    code_search_prewarm::shared_pool().lookup_ready(code_search_prewarm::PoolKey::new(real, policy))
+}
+
+/// Cancel in-flight/queued prewarm walks covering `paths` and evict overlapping pooled entries
+/// rooted at directories other than `keep_root`, keeping preserved indexes at `keep_root` warm.
+pub(crate) fn cancel_prewarms_and_evict_other_roots(keep_root: &Path, paths: &[&str]) {
+    code_search_prewarm::cancel_prewarms_and_evict_other_roots(keep_root, paths);
+}
+
 /// The pooled index of `root` for sessions reading under exactly `policy`, an effective policy; the first ask starts
 /// its pre-warm under that policy when `code_search_enabled()` is true. A caller with no policy has none to share.
 pub fn shared_code_search(

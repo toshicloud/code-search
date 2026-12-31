@@ -161,3 +161,143 @@ fn prefix_cannot_cross_a_link_out_of_the_workspace() {
     assert_eq!(error.code, "permission_denied");
     assert_eq!(error.message, "search prefix crosses a link");
 }
+
+#[test]
+fn warm_shared_index_is_reused_by_path_prefix_without_leaking_siblings_and_cold_stays_scoped() {
+    let _pool_lock = disk::shared_pool_test_lock();
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("repo");
+    let sandbox = Some(SandboxReadPolicyWire::default());
+    let cache = new_server_cache();
+    let freshness = disk::freshness::DiskFreshnessStore::default();
+
+    // 1. Cold path_prefix query must NOT create a shared pool entry or walk siblings.
+    assert!(disk::existing_shared_code_searches(&repo).is_empty());
+    let cold_reply = search(
+        &cache,
+        &freshness,
+        1,
+        SearchParams {
+            args: json!({"query": "prefix_probe", "path_prefix": "sub"}),
+            cwd: Some(repo.to_str().unwrap().to_owned()),
+            session_id: "cold-prefix-session".into(),
+            sandbox: sandbox.clone(),
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(cold_reply.error.is_none(), "{cold_reply:?}");
+    let cold_res: SearchResult = serde_json::from_value(cold_reply.result).unwrap();
+    assert_eq!(
+        cold_res.referenced_paths,
+        vec!["sub/deep/keep.rs", "sub/keep.rs"]
+    );
+    assert!(
+        disk::existing_shared_code_searches(&repo).is_empty(),
+        "cold path_prefix query must not allocate or walk a shared pool workspace"
+    );
+
+    // 2. Warm the shared pool via a full-workspace query.
+    let warm_reply = search(
+        &cache,
+        &freshness,
+        2,
+        SearchParams {
+            args: json!({"query": "prefix_probe"}),
+            cwd: Some(repo.to_str().unwrap().to_owned()),
+            session_id: "warm-root-session".into(),
+            sandbox: sandbox.clone(),
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(warm_reply.error.is_none(), "{warm_reply:?}");
+    let warm_res: SearchResult = serde_json::from_value(warm_reply.result).unwrap();
+    assert!(
+        warm_res
+            .referenced_paths
+            .contains(&"other/secret.rs".into())
+    );
+    assert_eq!(disk::existing_shared_code_searches(&repo).len(), 1);
+
+    // 3. A fresh session with path_prefix reuses the warm shared index without populating per-session cache
+    // and never leaks paths outside path_prefix.
+    let fresh_cache = new_server_cache();
+    assert!(fresh_cache.roots().is_empty());
+    for (prefix, expected) in [
+        ("sub", vec!["sub/deep/keep.rs", "sub/keep.rs"]),
+        ("sub/deep", vec!["sub/deep/keep.rs"]),
+    ] {
+        let reply = search(
+            &fresh_cache,
+            &freshness,
+            3,
+            SearchParams {
+                args: json!({"query": "prefix_probe", "path_prefix": prefix}),
+                cwd: Some(repo.to_str().unwrap().to_owned()),
+                session_id: "reuse-prefix-session".into(),
+                sandbox: sandbox.clone(),
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(reply.error.is_none(), "{reply:?}");
+        let res: SearchResult = serde_json::from_value(reply.result).unwrap();
+        assert!(!res.is_error, "{res:?}");
+        assert_eq!(res.referenced_paths, expected, "{prefix}: {res:?}");
+        assert!(!res.text.contains("secret.rs"), "{prefix}: {res:?}");
+        assert!(!res.text.contains("ignored.rs"), "{prefix}: {res:?}");
+    }
+    assert!(
+        fresh_cache.roots().is_empty(),
+        "warm path_prefix queries should reuse the shared pool without populating per-session cache"
+    );
+}
+
+#[test]
+fn cold_path_prefix_does_not_open_sibling_tracked_gitattributes_outside_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("repo");
+    let sibling_attrs = repo.join("other/.gitattributes");
+    fs::write(&sibling_attrs, "*.rs filter=lfs\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Confirm `open_without_git_index` skips loading `.git/index` and sibling `.gitattributes`.
+    assert!(
+        !disk::DiskFs::open_without_git_index(repo.to_str().unwrap())
+            .unwrap()
+            .has_git_index()
+    );
+
+    // Deny `other/**` in policy and remove permissions on `other/.gitattributes` to verify a cold
+    // `path_prefix: "sub"` query never opens or depends on sibling `.gitattributes`.
+    fs::set_permissions(&sibling_attrs, fs::Permissions::from_mode(0o000)).unwrap();
+    let reply = cold_search(&repo, "sub", Some(repo.join("other/**")));
+    let _ = fs::set_permissions(&sibling_attrs, fs::Permissions::from_mode(0o644));
+
+    assert!(reply.error.is_none(), "{reply:?}");
+    let res: SearchResult = serde_json::from_value(reply.result).unwrap();
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.referenced_paths,
+        vec!["sub/deep/keep.rs", "sub/keep.rs"]
+    );
+    assert!(!res.text.contains("secret.rs"), "{res:?}");
+}
