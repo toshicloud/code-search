@@ -4,7 +4,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `10` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `11` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   The high id bit marks a raw length (`u64`) followed by the deflated section.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -26,8 +26,8 @@
 //!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
-//! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded trigram, meta) entries, doc delta postings
-//!   without term frequencies, then one bit per doc that must be searched even on a miss.
+//! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
+//!   doc delta postings without term frequencies, then one bit per doc that must be searched even on a miss.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
 //! - Trailer: the SHA-256 of every byte before it.
 
@@ -65,8 +65,8 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v10 marks the reference sites that declare a supertype, and each generated or fixture document.
-pub(crate) const VERSION: u32 = 10;
+/// v11 adds exact-case trigram keys (`EXACT_CASE_BIT`) alongside ASCII-folded trigrams for windows with uppercase ASCII.
+pub(crate) const VERSION: u32 = 11;
 const SEC_FLAG_DEFLATED: u32 = 1 << 31;
 const MAX_SECTION_RAW_BYTES: usize = 256 * 1024 * 1024;
 

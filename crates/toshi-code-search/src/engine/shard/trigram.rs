@@ -3,7 +3,8 @@
 use super::*;
 
 pub(super) const TRIGRAM_HEADER_LEN: usize = 40;
-pub(crate) const MAX_TRIGRAMS_PER_DOC: usize = 65_536;
+pub(crate) const EXACT_CASE_BIT: u32 = 1 << 24;
+pub(crate) const MAX_TRIGRAMS_PER_DOC: usize = 131_072;
 const MAX_OR_BRANCHES: usize = 16;
 const MAX_EXACT_STRINGS: usize = 16;
 const MAX_EXACT_LEN: usize = 128;
@@ -17,13 +18,37 @@ pub(crate) fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
         | (b2.to_ascii_lowercase() as u32)
 }
 
+#[inline]
+pub(crate) const fn pack_exact_trigram(b0: u8, b1: u8, b2: u8) -> Option<u32> {
+    if b0.is_ascii_uppercase() || b1.is_ascii_uppercase() || b2.is_ascii_uppercase() {
+        Some(EXACT_CASE_BIT | ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_valid_trigram_key(key: u32) -> bool {
+    if key > 0x01ff_ffff {
+        return false;
+    }
+    let has_upper = [(key >> 16) as u8, (key >> 8) as u8, key as u8].iter().any(u8::is_ascii_uppercase);
+    if key & EXACT_CASE_BIT != 0 { has_upper } else { !has_upper }
+}
+
 /// All the file's keys or none: a partial index could suppress a live grep match.
 pub(crate) fn extract_doc_trigrams(raw: &[u8], body_truncated: bool) -> Option<Box<[u32]>> {
     // Unicode simple folding can match ASCII k and s against these two non-ASCII characters.
     if body_truncated || raw.windows(3).any(|w| w == "K".as_bytes()) || raw.windows(2).any(|w| w == "ſ".as_bytes()) {
         return None;
     }
-    let mut keys: Vec<_> = raw.windows(3).map(|w| pack_trigram(w[0], w[1], w[2])).collect();
+    let mut keys = Vec::with_capacity(raw.len());
+    for w in raw.windows(3) {
+        keys.push(pack_trigram(w[0], w[1], w[2]));
+        if let Some(exact) = pack_exact_trigram(w[0], w[1], w[2]) {
+            keys.push(exact);
+        }
+    }
     keys.sort_unstable();
     keys.dedup();
     (keys.len() <= MAX_TRIGRAMS_PER_DOC).then(|| keys.into_boxed_slice())
@@ -58,7 +83,7 @@ impl ShardTrigrams {
             let meta = u64_at(data, at + 4)?;
             let high = ((meta >> 32) & META_HIGH_MASK) as usize;
             let df = meta as u32 as usize;
-            if key > 0x00ff_ffff || prev.is_some_and(|p| p >= key) {
+            if !is_valid_trigram_key(key) || prev.is_some_and(|p| p >= key) {
                 return None;
             }
             prev = Some(key);
@@ -276,7 +301,7 @@ pub fn extract_trigram_query(pattern: &str, literal: bool, case_sensitive: bool)
         if !case_sensitive && !pattern.is_ascii() {
             return None;
         }
-        return all(pattern.as_bytes());
+        return all_bytes(pattern.as_bytes(), case_sensitive);
     }
     let mut parser = Parser { input: pattern.chars(), case_sensitive };
     let parsed = parser.alternation(0)?;
@@ -290,19 +315,64 @@ fn normalize(mut keys: Vec<u32>) -> TrigramQuery {
     TrigramQuery::All(keys)
 }
 
-fn all(bytes: &[u8]) -> Option<TrigramQuery> {
-    (bytes.len() >= 3).then(|| normalize(bytes.windows(3).map(|w| pack_trigram(w[0], w[1], w[2])).collect()))
+#[inline]
+fn pack_query_window(b0: u8, b1: u8, b2: u8, case_sensitive: bool) -> u32 {
+    if case_sensitive
+        && let Some(exact) = pack_exact_trigram(b0, b1, b2)
+    {
+        return exact;
+    }
+    pack_trigram(b0, b1, b2)
+}
+
+fn all_bytes(bytes: &[u8], case_sensitive: bool) -> Option<TrigramQuery> {
+    (bytes.len() >= 3)
+        .then(|| normalize(bytes.windows(3).map(|w| pack_query_window(w[0], w[1], w[2], case_sensitive)).collect()))
+}
+
+fn all_run(bytes: &[RunByte]) -> Option<TrigramQuery> {
+    (bytes.len() >= 3).then(|| {
+        normalize(
+            bytes
+                .windows(3)
+                .map(|w| {
+                    let cs = w[0].case_sensitive && w[1].case_sensitive && w[2].case_sensitive;
+                    pack_query_window(w[0].byte, w[1].byte, w[2].byte, cs)
+                })
+                .collect(),
+        )
+    })
+}
+
+fn key_implies(strong: u32, weak: u32) -> bool {
+    strong == weak
+        || (weak & EXACT_CASE_BIT == 0
+            && pack_trigram((strong >> 16) as u8, (strong >> 8) as u8, strong as u8) == weak)
+}
+
+fn subsumed_by(sub: &TrigramQuery, sup: &TrigramQuery) -> bool {
+    if sub == sup {
+        return true;
+    }
+    if let (TrigramQuery::All(a), TrigramQuery::All(b)) = (sub, sup) {
+        return b.iter().all(|&kb| a.iter().any(|&ka| key_implies(ka, kb)));
+    }
+    false
 }
 
 fn or(branches: Vec<TrigramQuery>) -> Option<TrigramQuery> {
-    let first = branches.first()?;
-    if branches.len() > MAX_OR_BRANCHES {
-        None
-    } else if branches.iter().all(|q| q == first) {
-        branches.into_iter().next()
-    } else {
-        Some(TrigramQuery::Any(branches))
+    if branches.is_empty() || branches.len() > MAX_OR_BRANCHES {
+        return None;
     }
+    let mut minimal: Vec<TrigramQuery> = Vec::with_capacity(branches.len());
+    for branch in branches {
+        if minimal.iter().any(|existing| subsumed_by(&branch, existing)) {
+            continue;
+        }
+        minimal.retain(|existing| !subsumed_by(existing, &branch));
+        minimal.push(branch);
+    }
+    if minimal.len() == 1 { minimal.pop() } else { Some(TrigramQuery::Any(minimal)) }
 }
 
 fn and(parts: Vec<TrigramQuery>) -> Option<TrigramQuery> {
@@ -321,7 +391,13 @@ fn and(parts: Vec<TrigramQuery>) -> Option<TrigramQuery> {
     if children.len() <= 1 { children.pop() } else { Some(TrigramQuery::And(children)) }
 }
 
-type Exact = Vec<Vec<u8>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunByte {
+    byte: u8,
+    case_sensitive: bool,
+}
+
+type Exact = Vec<Vec<RunByte>>;
 
 fn product(prefixes: &Exact, suffixes: &Exact) -> Option<Exact> {
     if prefixes.len() * suffixes.len() > MAX_EXACT_STRINGS {
@@ -340,7 +416,7 @@ fn product(prefixes: &Exact, suffixes: &Exact) -> Option<Exact> {
 }
 
 fn run_query(run: &Exact) -> Option<TrigramQuery> {
-    or(run.iter().map(|s| all(s)).collect::<Option<_>>()?)
+    or(run.iter().map(|s| all_run(s)).collect::<Option<_>>()?)
 }
 
 /// A barrier (the default) is valid but carries no facts. A parser error instead abandons the
@@ -352,8 +428,10 @@ struct Fragment {
 }
 
 impl Fragment {
-    fn literal(c: char) -> Self {
-        Self::exact(vec![c.to_string().into_bytes()])
+    fn literal(c: char, case_sensitive: bool) -> Self {
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf).as_bytes();
+        Self::exact(vec![encoded.iter().map(|&byte| RunByte { byte, case_sensitive }).collect()])
     }
 
     fn exact(strings: Exact) -> Self {
@@ -370,7 +448,7 @@ impl Fragment {
             && min <= MAX_EXACT_LEN / s.len()
         {
             let repeated = s.repeat(min);
-            self.query = all(&repeated);
+            self.query = all_run(&repeated);
             if fixed {
                 self.exact = Some(vec![repeated]);
             }
@@ -397,8 +475,10 @@ impl Parser<'_> {
         if depth > MAX_PARSE_DEPTH {
             return None;
         }
+        let branch_start = self.case_sensitive;
         let mut branches = vec![self.sequence(depth)?];
         while self.eat('|') {
+            self.case_sensitive &= branch_start;
             let branch = self.sequence(depth)?;
             if branches.len() <= MAX_OR_BRANCHES {
                 branches.push(branch);
@@ -446,7 +526,7 @@ impl Parser<'_> {
             '*' | '?' | '+' | '{' => None,
             '.' | '^' | '$' => Some(Fragment::default()),
             c if !c.is_ascii() && !self.case_sensitive => Some(Fragment::default()),
-            c => Some(Fragment::literal(c)),
+            c => Some(Fragment::literal(c, self.case_sensitive)),
         }
     }
 
@@ -529,7 +609,7 @@ impl Parser<'_> {
             c if r"\.+*?()[]{}^$|/-".contains(c) => c,
             _ => return None,
         };
-        Some(Fragment::literal(literal))
+        Some(Fragment::literal(literal, self.case_sensitive))
     }
 
     fn class(&mut self) -> Option<Fragment> {
@@ -553,6 +633,7 @@ impl Parser<'_> {
         if !simple || bytes.windows(2).any(|w| matches!(w, b"&&" | b"~~" | b"--")) {
             return Some(Fragment::default());
         }
+        let case_sensitive = self.case_sensitive;
         let mut strings = Vec::new();
         let mut rest = bytes.as_slice();
         while let [start, tail @ ..] = rest {
@@ -567,7 +648,7 @@ impl Parser<'_> {
             if end < *start || strings.len() + usize::from(end - *start) >= 4 {
                 return Some(Fragment::default());
             }
-            strings.extend((*start..=end).map(|b| vec![b]));
+            strings.extend((*start..=end).map(|byte| vec![RunByte { byte, case_sensitive }]));
         }
         Some(Fragment::exact(strings))
     }

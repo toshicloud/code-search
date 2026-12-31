@@ -903,3 +903,195 @@ fn a_deferred_superseded_prune_retries_and_unlinks_on_the_next_call() {
         "the deferred queue is drained"
     );
 }
+
+#[test]
+fn load_shard_prefix_reads_only_header_and_paths_docs_on_cold_disk_and_reuses_live_snapshot() {
+    use crate::workspace::code_search::WorkspaceCodeSearch;
+
+    let cache = Scratch::new();
+    let repo = Scratch::new();
+    let root = repo.0.to_str().unwrap();
+    for i in 0..65 {
+        fs::write(
+            repo.0.join(format!("module_{i:02}.rs")),
+            format!("pub fn prefix_symbol_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+    let store = Arc::new(DiskShardStore::with_limits(
+        cache.0.clone(),
+        DEFAULT_MAX_SHARDS,
+        DEFAULT_MAX_TOTAL_BYTES,
+    ));
+    let mut search = WorkspaceCodeSearch::new(root)
+        .unwrap()
+        .with_shard_store(store.clone());
+    assert_eq!(
+        search
+            .index_workspace(&crate::disk::DiskFs::new(root).unwrap(), None)
+            .unwrap()
+            .indexed,
+        65
+    );
+    drop(search);
+
+    let files = shard_files(&cache.0);
+    assert_eq!(files.len(), 1);
+    let shard_key = files[0].strip_suffix(SHARD_SUFFIX).unwrap().to_owned();
+    let full_disk = fs::read(shard_path(&cache.0, &shard_key)).unwrap();
+
+    // Cold prefix load reads strictly fewer bytes than the full shard and does not populate live_map.
+    let prefix = store.load_shard_prefix(&shard_key).expect("cold prefix");
+    assert!(bytes_of(&prefix).len() < full_disk.len());
+    assert_eq!(bytes_of(&prefix), &full_disk[..bytes_of(&prefix).len()]);
+    assert!(store.live_shard(&shard_key).is_none());
+
+    // Warm prefix load reuses the held full snapshot with zero extra file reads.
+    let live = store.load_shard(&shard_key).expect("full load");
+    let warm_prefix = store.load_shard_prefix(&shard_key).expect("warm prefix");
+    assert!(Arc::ptr_eq(&live, &warm_prefix));
+    drop(warm_prefix);
+    drop(live);
+
+    // Truncated, short, or bad-header shard files return None cleanly.
+    let short_key = key(99);
+    fs::write(shard_path(&cache.0, &short_key), b"too short").unwrap();
+    assert!(store.load_shard_prefix(&short_key).is_none());
+    let bad_key = key(100);
+    let mut bad = full_disk.clone();
+    bad[0] = b'X';
+    fs::write(shard_path(&cache.0, &bad_key), &bad).unwrap();
+    assert!(store.load_shard_prefix(&bad_key).is_none());
+    let trunc_key = key(101);
+    fs::write(
+        shard_path(&cache.0, &trunc_key),
+        &full_disk[..toshi_code_search::ImmutableShard::HEADER_LEN],
+    )
+    .unwrap();
+    assert!(store.load_shard_prefix(&trunc_key).is_none());
+}
+
+#[test]
+fn different_repos_acquire_lineage_lock_concurrently() {
+    use std::sync::Barrier;
+
+    let scratch = Scratch::new();
+    let root = CacheRoot::Direct(scratch.0.join("cache"));
+    let (repo_a, repo_b) = (key(1), key(2));
+    let both_locked = Barrier::new(2);
+
+    std::thread::scope(|s| {
+        let root_ref = &root;
+        let barrier_ref = &both_locked;
+        let repo_a_ref = &repo_a;
+        let repo_b_ref = &repo_b;
+        let a = s.spawn(move || {
+            let _guard = LineageLock::acquire_repo(root_ref, repo_a_ref).expect("repo A lock");
+            // Both threads can only pass this barrier if they hold their repo locks simultaneously.
+            barrier_ref.wait();
+        });
+        let b = s.spawn(move || {
+            let _guard = LineageLock::acquire_repo(root_ref, repo_b_ref).expect("repo B lock");
+            barrier_ref.wait();
+        });
+        a.join().expect("repo A thread");
+        b.join().expect("repo B thread");
+    });
+}
+
+#[test]
+fn exclusive_lineage_lock_blocks_until_repo_lock_drops() {
+    use std::sync::mpsc;
+
+    let scratch = Scratch::new();
+    let root = CacheRoot::Direct(scratch.0.join("cache"));
+    let repo = key(7);
+    let repo_guard = LineageLock::acquire_repo(&root, &repo).expect("repo lock");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let root_ref = &root;
+        s.spawn(move || {
+            started_tx.send(()).unwrap();
+            let _exclusive = LineageLock::acquire_exclusive(root_ref).expect("exclusive lock");
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        // Give the exclusive waiter time to reach the lock; it must stay blocked while repo_guard lives.
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "acquire_exclusive must wait for active acquire_repo"
+        );
+        drop(repo_guard);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire_exclusive must proceed once acquire_repo drops");
+    });
+}
+
+#[test]
+fn same_repo_lineage_lock_serializes_concurrent_writers() {
+    use std::sync::mpsc;
+
+    let scratch = Scratch::new();
+    let root = CacheRoot::Direct(scratch.0.join("cache"));
+    let repo = key(8);
+    let first = LineageLock::acquire_repo(&root, &repo).expect("first repo lock");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let root_ref = &root;
+        let repo_ref = &repo;
+        s.spawn(move || {
+            started_tx.send(()).unwrap();
+            let _second = LineageLock::acquire_repo(root_ref, repo_ref).expect("second repo lock");
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "same repo_id must serialize"
+        );
+        drop(first);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second writer must proceed once first drops");
+    });
+}
+
+#[test]
+fn lineage_lock_files_are_ignored_by_reference_scan_and_tmp_pruning() {
+    let scratch = Scratch::new();
+    let root = CacheRoot::Direct(scratch.0.join("cache"));
+    let repo = key(12);
+    let shard_key = key(13);
+    {
+        let _guard = LineageLock::acquire_repo(&root, &repo).expect("repo lock");
+        let _ = crate::disk::shard_lineage::record_repo_shard(&root, &repo, &shard_key);
+    }
+    let lock_path = scratch
+        .0
+        .join("cache")
+        .join(SHARDS_DIR)
+        .join("lineage")
+        .join(format!(".lineage-{repo}.lock"));
+    assert!(lock_path.is_file(), "per-repo lock file created");
+    File::options()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+
+    crate::disk::shard_lineage::prune_stale_lineage_tmps(&root, STALE_TMP_AGE);
+    assert!(lock_path.is_file(), "tmp pruning must not unlink lock files");
+    let referenced = crate::disk::shard_lineage::all_referenced_shards(&root);
+    assert_eq!(referenced.len(), 1);
+    assert!(referenced.contains(&shard_key));
+}

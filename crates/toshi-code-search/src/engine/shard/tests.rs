@@ -627,12 +627,12 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v9_shards_at_v10() {
-    assert_eq!(VERSION, 10);
-    let v10 = sample_with(graph_input());
-    assert!(open(v10.clone()).unwrap().compiler_edges().is_empty());
-    for version in [6, 7, 8, 9] {
-        refuses(&v10, "old shard header", |b| put_u32(b, 8, version));
+fn shard_open_rejects_v6_through_v10_shards_at_v11() {
+    assert_eq!(VERSION, 11);
+    let v11 = sample_with(graph_input());
+    assert!(open(v11.clone()).unwrap().compiler_edges().is_empty());
+    for version in [6, 7, 8, 9, 10] {
+        refuses(&v11, "old shard header", |b| put_u32(b, 8, version));
     }
 }
 
@@ -769,4 +769,127 @@ fn shard_compiler_edges_round_trip_and_reject_corrupt_section() {
     assert_eq!(&bytes[offset..offset + len], encoded);
     refuses(&bytes, "invalid compiler edge magic", |b| b[offset] ^= 1);
     assert!(write_shard_with_compiler_edges(&input, &encoded[..encoded.len() - 1]).is_err());
+}
+
+#[test]
+fn header_only_reopen_loads_only_winning_full_shard_and_falls_through_on_corrupt_trailer() {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::sha256::sha256_hex;
+    use crate::shard_store::IndexShardStore;
+
+    struct CountingPrefixStore {
+        shards: Mutex<HashMap<String, Vec<u8>>>,
+        prefix_loads: AtomicUsize,
+        full_loads: AtomicUsize,
+    }
+
+    impl CountingPrefixStore {
+        fn new() -> Self {
+            Self {
+                shards: Mutex::new(HashMap::new()),
+                prefix_loads: AtomicUsize::new(0),
+                full_loads: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.prefix_loads.store(0, Ordering::Relaxed);
+            self.full_loads.store(0, Ordering::Relaxed);
+        }
+
+        fn corrupt_trailer(&self, key: &str) {
+            let mut map = self.shards.lock().unwrap();
+            let bytes = map.get_mut(key).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+        }
+    }
+
+    impl IndexShardStore for CountingPrefixStore {
+        fn load_shard(&self, key: &str) -> Option<ShardBytes> {
+            self.full_loads.fetch_add(1, Ordering::Relaxed);
+            let bytes = self.shards.lock().unwrap().get(key)?.clone();
+            Some(Arc::new(bytes))
+        }
+
+        fn load_shard_prefix(&self, key: &str) -> Option<ShardBytes> {
+            self.prefix_loads.fetch_add(1, Ordering::Relaxed);
+            let map = self.shards.lock().unwrap();
+            let full = map.get(key)?;
+            let prefix_end = ImmutableShard::prefix_len(full, full.len() as u64)?;
+            assert!(prefix_end < full.len(), "prefix must omit search sections and trailer");
+            Some(Arc::new(full[..prefix_end].to_vec()))
+        }
+
+        fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
+            let owned = bytes.to_vec();
+            self.shards.lock().unwrap().insert(key.to_owned(), owned.clone());
+            Some(Arc::new(owned))
+        }
+    }
+
+    let make_files = |changed: usize| -> Vec<(String, String)> {
+        (0..20)
+            .map(|i| {
+                let body = if i < changed {
+                    format!("pub fn changed_item_{i}() -> usize {{ {i} + 1000 }}\n")
+                } else {
+                    format!("pub fn base_item_{i}() -> usize {{ {i} }}\n")
+                };
+                (format!("src/f{i:02}.rs"), body)
+            })
+            .collect()
+    };
+
+    let store = CountingPrefixStore::new();
+    let seal_candidate = |key: &str, changed: usize| {
+        let mut idx = CodeSearchIndex::new();
+        for (path, body) in make_files(changed) {
+            assert!(idx.upsert_file(&path, &body));
+        }
+        assert!(idx.seal_to_shard(&store, key));
+    };
+
+    // Candidate overlap against live (changed=0): A=20/20 (100%), B=17/20 (85%), C=15/20 (75%).
+    seal_candidate("cand_a", 0);
+    seal_candidate("cand_b", 3);
+    seal_candidate("cand_c", 5);
+    store.reset_counts();
+
+    let live_files: BTreeMap<String, Option<String>> = make_files(0)
+        .into_iter()
+        .map(|(p, body)| (p, Some(sha256_hex(body.as_bytes()))))
+        .collect();
+    let candidates = vec!["cand_c".to_owned(), "cand_a".to_owned(), "cand_b".to_owned()];
+
+    // Normal case: all 3 prefixes are scored, but ONLY the winning shard (cand_a) is full-loaded.
+    let mut reopened = CodeSearchIndex::new();
+    let (matched, _, key) = reopened.reopen_nearest_shard(&store, &candidates, &live_files, 10, usize::MAX).unwrap();
+    assert_eq!(key, "cand_a");
+    assert_eq!(matched.len(), 20);
+    assert_eq!(store.prefix_loads.load(Ordering::Relaxed), 3);
+    assert_eq!(store.full_loads.load(Ordering::Relaxed), 1);
+
+    // Direct prefix scorer checks: min_files, denied secret path, and <70% overlap.
+    let prefix_a = store.load_shard_prefix("cand_a").unwrap();
+    assert_eq!(
+        ImmutableShard::score_overlap_prefix((*prefix_a).as_ref(), &live_files, 10, false),
+        Some((20, 0))
+    );
+    assert_eq!(ImmutableShard::score_overlap_prefix((*prefix_a).as_ref(), &live_files, 21, false), None);
+
+    // Corrupt trailer on top-scoring shard: prefix still ranks cand_a first, full open fails SHA-256,
+    // and reopen falls through cleanly to cand_b without full-loading cand_c.
+    store.corrupt_trailer("cand_a");
+    store.reset_counts();
+
+    let mut fallback = CodeSearchIndex::new();
+    let (matched, _, key) = fallback.reopen_nearest_shard(&store, &candidates, &live_files, 10, usize::MAX).unwrap();
+    assert_eq!(key, "cand_b");
+    assert_eq!(matched.len(), 17);
+    assert_eq!(store.prefix_loads.load(Ordering::Relaxed), 3);
+    assert_eq!(store.full_loads.load(Ordering::Relaxed), 2);
 }

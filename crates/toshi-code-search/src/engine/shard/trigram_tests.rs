@@ -5,7 +5,9 @@ use std::sync::Arc;
 use crate::sha256::sha256_bytes;
 
 use super::trigram::TrigramQuery::{All, And, Any};
-use super::trigram::{MAX_TRIGRAMS_PER_DOC, TrigramQuery, extract_trigram_query, pack_trigram};
+use super::trigram::{
+    EXACT_CASE_BIT, MAX_TRIGRAMS_PER_DOC, TrigramQuery, extract_trigram_query, pack_exact_trigram, pack_trigram,
+};
 use super::*;
 
 fn bytes(texts: &[&str], customize: impl FnOnce(&mut [ShardDocInput<'_>])) -> Vec<u8> {
@@ -67,12 +69,28 @@ fn tg(s: &str) -> u32 {
     pack_trigram(b[0], b[1], b[2])
 }
 
+const fn exact_tg(s: &str) -> u32 {
+    let b = s.as_bytes();
+    match pack_exact_trigram(b[0], b[1], b[2]) {
+        Some(k) => k,
+        None => panic!("trigram with ASCII uppercase"),
+    }
+}
+
 fn query(s: &str) -> Option<TrigramQuery> {
     extract_trigram_query(s, false, true)
 }
 
 #[test]
 fn prepared_and_fallback_trigrams_write_identical_sections() {
+    const DOC0_KEYS: [u32; 6] = [
+        0x616263,
+        0x626361,
+        0x636162,
+        exact_tg("ABC"),
+        exact_tg("BCa"),
+        exact_tg("Cab"),
+    ];
     let texts = ["ABCabcabc", "aa", "Kilo", "ſame", "truncated"];
     let fallback = bytes(&texts, |docs| docs[4].body_truncated = true);
     let prepared = bytes(&texts, |docs| {
@@ -81,7 +99,7 @@ fn prepared_and_fallback_trigrams_write_identical_sections() {
             let keys = trigram::extract_doc_trigrams(doc.content, doc.body_truncated);
             assert_eq!(keys, write::doc_trigrams(doc));
         }
-        docs[0].precomputed_trigrams = Some(Some(&[0x616263, 0x626361, 0x636162]));
+        docs[0].precomputed_trigrams = Some(Some(&DOC0_KEYS));
         docs[1].precomputed_trigrams = Some(Some(&[]));
         for doc in &mut docs[2..] {
             doc.precomputed_trigrams = Some(None);
@@ -128,23 +146,35 @@ fn tight_layout_inline_deltas_and_v3_rejection() {
     assert!(edited(&raw, 8, &4u32.to_le_bytes()).is_none());
     assert!(edited(&raw, 8, &5u32.to_le_bytes()).is_none());
     let (off, len) = section(&raw);
-    assert_eq!(len, 40 + 24 + 2 + 8);
+    assert_eq!(len, 40 + 36 + 2 + 8);
     let s = &raw[off..off + len];
-    assert_eq!(u32_at(s, 0), Some(2));
+    assert_eq!(u32_at(s, 0), Some(3));
     assert_eq!(u32_at(s, 4), Some(1));
-    for (at, value) in [(8, 40), (16, 64), (24, 2), (32, 66), (44, 2), (56, META_INLINE | (2 << 32) | 1), (66, 0)] {
+    for (at, value) in [
+        (8, 40),
+        (16, 76),
+        (24, 2),
+        (32, 78),
+        (44, 2),
+        (56, META_INLINE | (2 << 32) | 1),
+        (68, META_INLINE | 1),
+        (78, 0),
+    ] {
         assert_eq!(u64_at(s, at), Some(value));
     }
     assert_eq!(u32_at(s, 40), Some(0x616263));
     assert_eq!(u32_at(s, 52), Some(tg("def")));
-    assert_eq!(&s[64..66], &[0, 1]);
+    assert_eq!(u32_at(s, 64), Some(exact_tg("ABC")));
+    assert_eq!(&s[76..78], &[0, 1]);
     let index = ImmutableShard::open(Arc::new(raw)).unwrap().clone();
     assert_eq!(index.trigram_section_len(), len);
-    assert_eq!(index.trigram_entry_count(), 2);
+    assert_eq!(index.trigram_entry_count(), 3);
     assert_eq!(index.trigram_df(tg("AbC")), 2);
+    assert_eq!(index.trigram_df(exact_tg("ABC")), 1);
     assert_eq!(index.trigram_df(tg("def")), 1);
     assert_eq!(index.trigram_df(tg("zzz")), 0);
     assert_eq!(index.trigram_candidates(&All(vec![tg("def")])), Some(vec![2]));
+    assert_eq!(index.trigram_candidates(&All(vec![exact_tg("ABC")])), Some(vec![0]));
     let empty = shard(&[]);
     assert_eq!(empty.trigram_section_len(), 40);
     assert_eq!(empty.trigram_candidates(&All(vec![tg("abc")])), Some(vec![]));
@@ -198,12 +228,15 @@ fn incomplete_or_unicode_fold_sensitive_docs_are_never_filtered() {
 #[test]
 fn unique_trigram_limit_is_inclusive() {
     // A de Bruijn sequence: concatenate the length-one and length-three Lyndon words over
-    // 41 symbols distinct under ASCII folding. Each successive window adds one new trigram.
+    // 52 lowercase/punctuation ASCII symbols (no uppercase, so each window adds exactly one key;
+    // 52^3 = 140_608 > MAX_TRIGRAMS_PER_DOC).
+    let symbols: Vec<u8> = (b'!'..=b'@').chain(b'a'..=b't').collect();
+    assert_eq!(symbols.len(), 52);
     let mut text = String::new();
-    for a in b'!'..=b'I' {
+    for (ai, &a) in symbols.iter().enumerate() {
         text.push(char::from(a));
-        for b in a..=b'I' {
-            for c in a + 1..=b'I' {
+        for &b in &symbols[ai..] {
+            for &c in &symbols[ai + 1..] {
                 text.extend([a, b, c].map(char::from));
             }
         }
@@ -224,20 +257,29 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
     for n in [39, len - 1] {
         assert!(edited(&raw, dir_len, &(n as u64).to_le_bytes()).is_none());
     }
-    for (at, n) in [(0, u32::MAX), (4, 0), (40, tg("def")), (52, 1 << 24)] {
-        assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}");
+    // Entries are: 40 = tg("abc"), 52 = tg("def"), 64 = exact_tg("ABC"), postings at 76, bits at 78.
+    for (at, n) in [
+        (0, u32::MAX),
+        (4, 0),
+        (40, tg("def")),
+        (40, 0x414243),
+        (52, EXACT_CASE_BIT),
+        (64, EXACT_CASE_BIT | 0x616263),
+        (64, 1 << 25),
+    ] {
+        assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n:#x}");
     }
     for (at, n) in [
         (8, 41),
-        (16, 65),
+        (16, 77),
         (24, u64::MAX),
-        (32, 65),
+        (32, 77),
         (44, 1),
         (44, 4),
         (44, (2 << 32) | 2),
         (56, META_INLINE | 2),
         (56, META_INLINE | (3 << 32) | 1),
-        (66, 1 << 3),
+        (78, 1 << 3),
     ] {
         assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n}");
     }
@@ -247,8 +289,9 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
 fn malformed_postings_are_rejected_at_open() {
     let raw = bytes(&["abc", "ABC", "def"], |_| {});
     let (off, _) = section(&raw);
+    let postings_off = usize_at(&raw, off + 16).unwrap();
     for bad in [[0, 0], [1, 2], [3, 1], [0, 0x80], [0x80, 0x80]] {
-        assert!(edited(&raw, off + 64, &bad).is_none(), "{bad:?}");
+        assert!(edited(&raw, off + postings_off, &bad).is_none(), "{bad:?}");
     }
 }
 
@@ -331,6 +374,45 @@ fn extracts_only_required_runs_with_bounded_expansion() {
 }
 
 #[test]
+fn exact_case_trigrams_filter_mismatched_case_while_case_insensitive_matches_all() {
+    let corpus = [
+        "SearchFence",     // 0
+        "searchfence",     // 1
+        "search_fence",    // 2
+        "SEARCHFENCE",     // 3
+        "Searchfence",     // 4
+        "searchFence",     // 5
+        "MAX_RETRY_COUNT", // 6
+        "max_retry_count", // 7
+        "Max_Retry_Count", // 8
+    ];
+    let index = shard(&corpus);
+
+    // Case-sensitive literal and regex for PascalCase skip lowercase/snake/SCREAMING/mixed-case docs.
+    for literal in [true, false] {
+        let q = extract_trigram_query("SearchFence", literal, true).unwrap();
+        assert_eq!(index.trigram_candidates(&q), Some(vec![0]), "literal={literal}");
+        let scream = extract_trigram_query("MAX_RETRY_COUNT", literal, true).unwrap();
+        assert_eq!(index.trigram_candidates(&scream), Some(vec![6]), "literal={literal}");
+    }
+
+    // Case-insensitive literal and (?i) regex still match all case variants (and skip search_fence).
+    let ci_lit = extract_trigram_query("SearchFence", true, false).unwrap();
+    assert_eq!(index.trigram_candidates(&ci_lit), Some(vec![0, 1, 3, 4, 5]));
+    let ci_re = extract_trigram_query("(?i)SearchFence", false, true).unwrap();
+    assert_eq!(index.trigram_candidates(&ci_re), Some(vec![0, 1, 3, 4, 5]));
+    let ci_scream = extract_trigram_query("(?i)MAX_RETRY_COUNT", false, true).unwrap();
+    assert_eq!(index.trigram_candidates(&ci_scream), Some(vec![6, 7, 8]));
+
+    // Mixed-flag regex: case-sensitive Search + case-insensitive Fence matches SearchFence and Searchfence
+    // while rejecting searchfence, SEARCHFENCE, and searchFence.
+    let mixed = extract_trigram_query("(?-i:Search)(?i:Fence)", false, true).unwrap();
+    assert_eq!(index.trigram_candidates(&mixed), Some(vec![0, 4]));
+    let mixed_from_ci = extract_trigram_query("(?-i:Search)(?i:Fence)", false, false).unwrap();
+    assert_eq!(index.trigram_candidates(&mixed_from_ci), Some(vec![0, 4]));
+}
+
+#[test]
 fn regex_matches_are_a_subset_of_candidates() {
     let corpus = [
         "",
@@ -339,6 +421,8 @@ fn regex_matches_are_a_subset_of_candidates() {
         "foo",
         "FOO",
         "fOo",
+        "FOo",
+        "Foo",
         "food",
         "foo.foo",
         "foo.bar",
@@ -346,6 +430,8 @@ fn regex_matches_are_a_subset_of_candidates() {
         "foo|bar",
         "foo[bar]",
         "bar",
+        "BAR",
+        "Bar",
         "boo",
         "xoo",
         "afoo",
@@ -358,14 +444,31 @@ fn regex_matches_are_a_subset_of_candidates() {
         "fo",
         "fooo",
         "abc",
+        "AbC",
+        "abC",
+        "ABC",
         "acc",
         "azc",
+        "Ade",
+        "ade",
+        "Bde",
+        "bde",
+        "Cde",
+        "cde",
+        "ADE",
         "aaa",
+        "AAA",
         "aaab",
         "abab",
         "abababc",
         "barfoo",
         "bar123foo",
+        "SearchFence",
+        "searchfence",
+        "search_fence",
+        "SEARCHFENCE",
+        "Searchfence",
+        "searchFence",
         "Key",
         "KEY",
         "ſun",
@@ -376,6 +479,8 @@ fn regex_matches_are_a_subset_of_candidates() {
         "ÉÉÉ",
         "Éfoo",
         "éfoo",
+        "éAb",
+        "éab",
         "élève",
         "ÉLÈVE",
         "ééfoo",
@@ -392,6 +497,29 @@ fn regex_matches_are_a_subset_of_candidates() {
     let index = shard(&corpus);
     let patterns = [
         "foo",
+        "FOO",
+        "SearchFence",
+        "(?i)SearchFence",
+        "(?-i:Search)(?i:Fence)",
+        "(?i:Search)(?-i:Fence)",
+        "(?i:A)bC",
+        "A(?i:b)C",
+        "Ab(?i:C)",
+        "(?i)Foo|BAR",
+        "(?-i)Foo|Bar",
+        "Foo|(?i)BAR",
+        "Foo|(?-i)Bar",
+        "(?-i:Foo)|(?i:Bar)",
+        "[A-C]de",
+        "(?i)[A-C]de",
+        "[A-C](?i:de)",
+        "[Ff]Oo",
+        "FOO|BAR",
+        "(?-i:A){3}",
+        "(?i:A){3}",
+        r"\x46oo",
+        r"(?i)\x46oo",
+        "éAb",
         "(?i)foo",
         "(?x) f o o",
         "(?m)^foo$",
@@ -445,9 +573,10 @@ fn regex_matches_are_a_subset_of_candidates() {
         r"foo\d+bar",
         "(foo|bar)[0-9]+(bar|foo)",
     ];
-    for (literal, patterns) in
-        [(false, patterns.as_slice()), (true, &["foo", "FOO", "foo.bar", "ééé", "KEY", "Sun", "Key", "ſun"][..])]
-    {
+    for (literal, patterns) in [
+        (false, patterns.as_slice()),
+        (true, &["foo", "FOO", "SearchFence", "foo.bar", "ééé", "éAb", "KEY", "Sun", "Key", "ſun"][..]),
+    ] {
         for &pattern in patterns {
             let source = if literal { regex::escape(pattern) } else { pattern.to_owned() };
             for sensitive in [false, true] {

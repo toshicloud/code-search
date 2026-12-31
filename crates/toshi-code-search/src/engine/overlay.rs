@@ -670,58 +670,61 @@ impl CodeSearchIndex {
             return None;
         }
         let external = ExternalContent::for_store(store, workspace_root);
-        let mut best: Option<(ImmutableShard, usize, usize, String)> = None;
-        for key in candidate_keys {
-            let Some(shard) = store.load_shard(key).and_then(ImmutableShard::open) else {
+        let allow_external = external.is_some();
+        let mut ranked = Vec::new();
+        for (idx, key) in candidate_keys.iter().enumerate() {
+            let Some(prefix) = store.load_shard_prefix(key) else {
+                continue;
+            };
+            let Some((matched, tombstones, is_full)) = ImmutableShard::score_overlap_prefix_with_eligible(
+                (*prefix).as_ref(),
+                live_files,
+                eligible_live,
+                min_files,
+                allow_external,
+            ) else {
+                continue;
+            };
+            ranked.push((matched, tombstones, idx, key, is_full.then_some(prefix)));
+        }
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        for (_, _, _, key, full_bytes) in ranked {
+            let Some(bytes) = full_bytes.or_else(|| store.load_shard(key)) else {
+                continue;
+            };
+            let Some(shard) = ImmutableShard::open(bytes) else {
                 continue;
             };
             let base_docs = shard.doc_count() as usize;
-            if base_docs < min_files || (external.is_none() && shard.has_external_content()) || shard_holds_denied_path(&shard) {
+            if base_docs < min_files || (!allow_external && shard.has_external_content()) || shard_holds_denied_path(&shard) {
                 continue;
             }
-            let mut matched = 0usize;
-            for (rel, hex_opt) in live_files {
-                let Some(hex) = hex_opt.as_deref() else { continue };
-                if super::ingest_guard::is_denied_secret_path(rel) {
-                    continue;
-                }
-                if shard.doc_id_by_path(rel).and_then(|id| shard.doc(id)).is_some_and(|doc| doc.matches_sha256_hex(hex)) {
-                    matched += 1;
+            let mut base = BaseLayer::new(shard.with_external_content(external.clone()));
+            let mut matched_paths = HashSet::new();
+            let mut live_base_bytes = 0usize;
+            for id in 0..base.shard.doc_count() {
+                let path = base.shard.path(id).unwrap_or_default();
+                let hex = live_files.get(path).and_then(Option::as_deref);
+                let matches = !super::ingest_guard::is_denied_secret_path(path)
+                    && hex.is_some_and(|hex| base.shard.doc(id).is_some_and(|doc| doc.matches_sha256_hex(hex)));
+                if matches {
+                    live_base_bytes = live_base_bytes.saturating_add(base.shard.doc(id).map_or(0, |d| d.raw_len));
+                    matched_paths.insert(path.to_owned());
+                } else {
+                    base.tombstone(id);
                 }
             }
             let denom = eligible_live.max(base_docs);
-            if matched.saturating_mul(10) < denom.saturating_mul(7) {
+            if matched_paths.len().saturating_mul(10) < denom.saturating_mul(7) {
                 continue;
             }
-            let tombstones = base_docs.saturating_sub(matched);
-            let better = best
-                .as_ref()
-                .is_none_or(|(_, best_matched, best_tombs, _)| matched > *best_matched || (matched == *best_matched && tombstones < *best_tombs));
-            if better {
-                best = Some((shard, matched, tombstones, key.clone()));
+            if live_base_bytes > max_indexed_bytes {
+                return None;
             }
+            self.base = Some(base);
+            return Some((matched_paths, live_base_bytes, key.clone()));
         }
-        let (shard, _, _, best_key) = best?;
-        let mut base = BaseLayer::new(shard.with_external_content(external));
-        let mut matched_paths = HashSet::new();
-        let mut live_base_bytes = 0usize;
-        for id in 0..base.shard.doc_count() {
-            let path = base.shard.path(id).unwrap_or_default();
-            let hex = live_files.get(path).and_then(Option::as_deref);
-            let matches = !super::ingest_guard::is_denied_secret_path(path)
-                && hex.is_some_and(|hex| base.shard.doc(id).is_some_and(|doc| doc.matches_sha256_hex(hex)));
-            if matches {
-                live_base_bytes = live_base_bytes.saturating_add(base.shard.doc(id).map_or(0, |d| d.raw_len));
-                matched_paths.insert(path.to_owned());
-            } else {
-                base.tombstone(id);
-            }
-        }
-        if live_base_bytes > max_indexed_bytes {
-            return None;
-        }
-        self.base = Some(base);
-        Some((matched_paths, live_base_bytes, best_key))
+        None
     }
 
     /// Installs the shard `store` keeps under `key` as this empty index's base, where it opens holding exactly

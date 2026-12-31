@@ -29,6 +29,12 @@ pub trait IndexShardStore: Send + Sync {
     /// The shard kept under `key`, where there is one.
     fn load_shard(&self, key: &str) -> Option<ShardBytes>;
 
+    /// Read only the header + paths/docs prefix needed to score shard overlap without loading or
+    /// decompressing search sections. Defaults to [`Self::load_shard`].
+    fn load_shard_prefix(&self, key: &str) -> Option<ShardBytes> {
+        self.load_shard(key)
+    }
+
     /// Keep `bytes` under `key`, replacing what was there, and answer the shared bytes now kept; `None` where the
     /// store can't keep them.
     fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes>;
