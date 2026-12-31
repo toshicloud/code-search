@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::ReadPolicy;
 
-use super::super::WorkspaceCodeSearch;
+use super::super::{WorkspaceCodeSearch, is_same_or_descendant};
 use super::super::engine::ast::clear_thread_parsers;
 use super::super::engine::is_denied_secret_path;
 use super::super::walk_ignore::{
@@ -172,15 +172,19 @@ impl WorkspaceCodeSearch {
         })
     }
 
-    /// Load root `.gitignore` (and, when `load_extra_ignores` is true, root `.ignore`,
-    /// `.git/info/exclude`, and nested `.gitignore`/`.ignore` files along ancestor directories of
-    /// `rel_paths`) using only `stat`/`read` probes — zero `list()` calls.
+    /// Load root `.gitignore`, plus in-lease ignore files along ancestor directories of `rel_paths`,
+    /// using only `stat`/`read` probes — zero `list()` calls.
+    ///
+    /// When `leased_prefix` is `None` (whole workspace leased), root `.ignore`, `.git/info/exclude`,
+    /// and all ancestor nested `.gitignore`/`.ignore` files are probed. When `leased_prefix` is
+    /// `Some(prefix)`, only nested `.gitignore`/`.ignore` files at or below `prefix` are probed so
+    /// no sibling or parent outside the caller's lease is ever touched.
     pub(crate) fn load_ignore_files_for_paths(
         &mut self,
         fs: &dyn Fs,
         policy: Option<&ReadPolicy>,
         rel_paths: &[String],
-        load_extra_ignores: bool,
+        leased_prefix: Option<&str>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         if is_cancelled() {
@@ -189,9 +193,6 @@ impl WorkspaceCodeSearch {
         let rules = self.read_gitignore(fs, policy);
         self.gitignore_unreadable = rules.is_err();
         rules?;
-        if !load_extra_ignores {
-            return Ok(());
-        }
 
         enum ProbeKind {
             RootExclude,
@@ -207,17 +208,22 @@ impl WorkspaceCodeSearch {
                 probes.push((kind, at));
             }
         };
-        maybe_push(
-            ProbeKind::RootExclude,
-            format!("{root}/{GIT_DIR}/info/exclude"),
-        );
-        maybe_push(ProbeKind::RootIgnore, format!("{root}/{IGNORE}"));
+        if leased_prefix.is_none() {
+            maybe_push(
+                ProbeKind::RootExclude,
+                format!("{root}/{GIT_DIR}/info/exclude"),
+            );
+            maybe_push(ProbeKind::RootIgnore, format!("{root}/{IGNORE}"));
+        }
 
         let mut ancestor_dirs: BTreeSet<&str> = BTreeSet::new();
         for rel in rel_paths {
             for (slash, _) in rel.match_indices('/') {
                 if slash > 0 {
-                    ancestor_dirs.insert(&rel[..slash]);
+                    let dir = &rel[..slash];
+                    if leased_prefix.is_none_or(|prefix| is_same_or_descendant(dir, prefix)) {
+                        ancestor_dirs.insert(dir);
+                    }
                 }
             }
         }

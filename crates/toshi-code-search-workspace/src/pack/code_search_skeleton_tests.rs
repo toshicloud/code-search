@@ -772,4 +772,133 @@ mod indexless_fast_path_tests {
         );
         assert!(dir_fs.list_count() > 0);
     }
+
+    #[test]
+    fn cold_skeleton_with_directory_path_prefix_respects_nested_gitignore_without_probing_outside_lease()
+    {
+        let files = [
+            ("/ws/.ignore", "visible.rs\n"),
+            ("/ws/src/.gitignore", "generated.rs\n"),
+            ("/ws/src/generated.rs", "pub fn generated_hidden() {}\n"),
+            ("/ws/src/visible.rs", "pub fn visible_in_src() {}\n"),
+        ];
+
+        // Ignored by nested `src/.gitignore` under `path_prefix = "src"` -> never leaked.
+        let fs_ignored = CountingFs::new(MemFs::new(&files));
+        let cold_ignored = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+        let ignored_out = run_code_search(
+            &cold_ignored,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                path_prefix: Some("src".into()),
+                query: "src/generated.rs".into(),
+                ..Default::default()
+            },
+            &fs_ignored,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert!(
+            ignored_out
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            ignored_out.text
+        );
+        assert!(!ignored_out.text.contains("generated_hidden"));
+        assert!(
+            !fs_ignored.inner.touched("/ws/.ignore"),
+            "directory-prefixed skeleton must not probe root .ignore outside lease: {:?}",
+            fs_ignored.inner.calls()
+        );
+
+        // Allowed file under `path_prefix = "src"` still uses zero-list fast path and stays inside lease.
+        let fs_ok = CountingFs::new(MemFs::new(&files));
+        let cold_ok = RwLock::new(WorkspaceCodeSearch::new("/ws").unwrap());
+        let ok_out = run_code_search(
+            &cold_ok,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                path_prefix: Some("src".into()),
+                query: "src/visible.rs".into(),
+                ..Default::default()
+            },
+            &fs_ok,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert_eq!(fs_ok.list_count(), 0);
+        assert!(ok_out.text.contains("fn visible_in_src"), "{}", ok_out.text);
+        assert!(
+            !fs_ok.inner.touched("/ws/.ignore"),
+            "must not probe root .ignore outside src lease: {:?}",
+            fs_ok.inner.calls()
+        );
+    }
+
+    #[test]
+    fn cold_skeleton_honors_active_index_max_file_bytes() {
+        let small = "pub fn small_symbol() {}\n";
+        let big = format!("pub fn oversized_symbol() {{ /* {} */ }}\n", "x".repeat(200));
+        let files = [
+            ("/ws/src/small.rs".to_owned(), small.to_owned()),
+            ("/ws/src/big.rs".to_owned(), big),
+        ];
+
+        // Small file <= 128 bytes uses the zero-list fast path.
+        let fs_small = CountingFs::new(MemFs::from_owned(&files));
+        let cold_small = RwLock::new(WorkspaceCodeSearch::with_max_file_bytes("/ws", 128).unwrap());
+        let out_small = run_code_search(
+            &cold_small,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/small.rs".into(),
+                ..Default::default()
+            },
+            &fs_small,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert_eq!(fs_small.list_count(), 0);
+        assert!(
+            out_small.text.contains("fn small_symbol"),
+            "{}",
+            out_small.text
+        );
+
+        // Oversized file > 128 bytes is excluded just like the active index cap requires.
+        let fs_big = CountingFs::new(MemFs::from_owned(&files));
+        let cold_big = RwLock::new(WorkspaceCodeSearch::with_max_file_bytes("/ws", 128).unwrap());
+        let out_big = run_code_search(
+            &cold_big,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/big.rs".into(),
+                ..Default::default()
+            },
+            &fs_big,
+            "s1",
+            None,
+            Some("/ws"),
+        )
+        .unwrap();
+        assert!(
+            out_big
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            out_big.text
+        );
+        assert!(!out_big.text.contains("oversized_symbol"));
+    }
 }

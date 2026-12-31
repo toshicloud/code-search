@@ -532,6 +532,11 @@ impl WorkspaceCodeSearch {
         &self.workspace_root
     }
 
+    /// The largest file size in bytes this index accepts.
+    pub fn max_file_bytes(&self) -> usize {
+        self.max_file_bytes
+    }
+
     /// `raw_path`, resolved against the root when relative, where it lies below the root and `policy` lets it be
     /// read. This is lexical: it sees no link.
     pub fn validate_path(

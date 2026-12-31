@@ -480,8 +480,9 @@ impl CodeSearchCache {
         Ok(index)
     }
 
-    /// The deepest held index covering `folder` under this session and policy. Never wait for the cache,
-    /// create a cold entry, refresh recency or start a walk.
+    /// The deepest held warm index covering `folder` under this session and policy (excluding
+    /// unindexed cold placeholders). Never wait for the cache, create a cold entry, refresh
+    /// recency or start a walk.
     pub fn warm_covering(
         &self,
         session: &str,
@@ -496,6 +497,10 @@ impl CodeSearchCache {
                 entry.session == session
                     && entry.policy.as_ref() == policy
                     && (at == entry.root || path::below(&entry.root, &at).is_some())
+                    && entry.index.try_read().is_ok_and(|index| {
+                        let prefix = path::below(&entry.root, &at).filter(|rel| !rel.is_empty());
+                        index.covers_indexed_prefix(prefix)
+                    })
             })
             .max_by_key(|entry| entry.root.len())
             .map(|entry| Arc::clone(&entry.index))

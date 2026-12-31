@@ -30,8 +30,8 @@ use super::format::{answer_hits, looks_like_regex_or_code_syntax, no_hits, sanit
 use super::trace::{self, Scope};
 use super::{CodeSearchArgs, CodeSearchServices, Outcome, done, lock};
 use crate::code_search::{
-    AstLang, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_INDEXED_FILES, WorkspaceCodeSearch, is_test_path,
-    is_walk_cancelled, parse_sha256_digest,
+    AstLang, DEFAULT_MAX_INDEXED_FILES, WorkspaceCodeSearch, is_test_path, is_walk_cancelled,
+    parse_sha256_digest,
 };
 use toshi_code_search::engine::{SearchHit, tokenize_code};
 
@@ -195,6 +195,7 @@ impl Fs for ReplayListFs<'_> {
 pub(super) fn try_lazy_search(
     workspace: &str,
     under: &str,
+    max_file_bytes: usize,
     args: &CodeSearchArgs,
     fs: &dyn Fs,
     policy: Option<&ReadPolicy>,
@@ -206,7 +207,7 @@ pub(super) fn try_lazy_search(
         return LazyOutcome::Cancelled;
     }
     let min_files = effective_min_files();
-    let mut ephemeral = match WorkspaceCodeSearch::new(workspace) {
+    let mut ephemeral = match WorkspaceCodeSearch::with_max_file_bytes(workspace, max_file_bytes) {
         Ok(ws) => ws,
         Err(err) => return LazyOutcome::Error(err),
     };
@@ -244,15 +245,27 @@ pub(super) fn try_lazy_search(
 
     let prefilter = QueryPrefilter::compile(&args.query);
     let wants_tests = SearchHit::query_wants_tests(&args.query);
-    let mut matched =
-        match scan_and_prefilter(&candidates, fs, &prefilter, wants_tests, is_cancelled) {
-            Ok(matched) => matched,
-            Err(()) => return LazyOutcome::Cancelled,
-        };
+    let mut matched = match scan_and_prefilter(
+        &candidates,
+        fs,
+        &prefilter,
+        wants_tests,
+        max_file_bytes,
+        is_cancelled,
+    ) {
+        Ok(matched) => matched,
+        Err(()) => return LazyOutcome::Cancelled,
+    };
 
     // Verify matched candidates against stat_batch (catches symlink escapes and oversized files)
     // without paying a stat/read per file across the full repository.
-    let verified = match verify_matched_files(workspace, &mut matched, fs, is_cancelled) {
+    let verified = match verify_matched_files(
+        workspace,
+        &mut matched,
+        fs,
+        max_file_bytes,
+        is_cancelled,
+    ) {
         Ok(verified) => verified,
         Err(()) => return LazyOutcome::Cancelled,
     };
@@ -372,6 +385,7 @@ fn scan_and_prefilter(
     fs: &dyn Fs,
     prefilter: &QueryPrefilter,
     wants_tests: bool,
+    max_file_bytes: usize,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<MatchedFile>, ()> {
     let mut matched: Vec<MatchedFile> = Vec::new();
@@ -390,7 +404,7 @@ fn scan_and_prefilter(
                 Err(err) if err.kind == FsErrorKind::Cancelled => return Err(()),
                 Err(_) => continue,
             };
-            if contents.bytes.len() > DEFAULT_MAX_FILE_BYTES || contents.bytes.contains(&0) {
+            if contents.bytes.len() > max_file_bytes || contents.bytes.contains(&0) {
                 continue;
             }
             let sha256 = parse_sha256_digest(&contents.digest);
@@ -398,7 +412,7 @@ fn scan_and_prefilter(
                 Ok(text) => (text, sha256),
                 Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), None),
             };
-            if text.len() > DEFAULT_MAX_FILE_BYTES {
+            if text.len() > max_file_bytes {
                 continue;
             }
             if let Some(rank) = prefilter.score_file(rel, &text, wants_tests) {
@@ -434,6 +448,7 @@ fn verify_matched_files(
     workspace: &str,
     matched: &mut Vec<MatchedFile>,
     fs: &dyn Fs,
+    max_file_bytes: usize,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<MatchedFile>, ()> {
     if matched.is_empty() {
@@ -454,7 +469,7 @@ fn verify_matched_files(
     for (file, stat_res) in matched.drain(..).zip(stats) {
         match stat_res {
             Ok(Some(stat)) => {
-                if stat.dir || stat.size > DEFAULT_MAX_FILE_BYTES as u64 {
+                if stat.dir || stat.size > max_file_bytes as u64 {
                     continue;
                 }
                 let Ok(stat_abs) = path::absolute(&stat.path) else {

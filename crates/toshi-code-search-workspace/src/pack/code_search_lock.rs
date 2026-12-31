@@ -513,9 +513,11 @@ fn cold_answer(
     let mut replay_fs: Option<ReplayListFs<'_>> = None;
     if how.allow_lazy {
         let root = walked.workspace_root().to_owned();
+        let max_file_bytes = walked.max_file_bytes();
         match lazy::try_lazy_search(
             &root,
             ask.under,
+            max_file_bytes,
             ask.args,
             ask.fs,
             ask.policy,

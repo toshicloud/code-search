@@ -13,8 +13,7 @@ use super::{
     within,
 };
 use crate::code_search::{
-    DEFAULT_MAX_FILE_BYTES, SymbolDef, SymbolKind, is_junk_dir, is_obvious_binary_ext,
-    is_walk_cancelled,
+    SymbolDef, SymbolKind, is_junk_dir, is_obvious_binary_ext, is_walk_cancelled,
 };
 use crate::pack::provenance::{Answer, PathRole};
 use toshi_code_search::engine::is_denied_secret_path;
@@ -35,6 +34,7 @@ pub(super) fn try_indexless_skeleton(
     folder: &str,
     base: &str,
     has_prefix: bool,
+    max_file_bytes: usize,
     args: &CodeSearchArgs,
     fs: &dyn Fs,
     policy: Option<&ReadPolicy>,
@@ -65,13 +65,17 @@ pub(super) fn try_indexless_skeleton(
         }
     }
 
-    let mut ephemeral = WorkspaceCodeSearch::new(workspace).ok()?;
+    let mut ephemeral = WorkspaceCodeSearch::with_max_file_bytes(workspace, max_file_bytes).ok()?;
     if let Some(store) = services.cache.parse_cache() {
         ephemeral = ephemeral.with_parse_cache(store);
     }
     let rel_paths: Vec<String> = candidates.iter().map(|(rel, _)| rel.clone()).collect();
+    let prefix = relative_prefix(folder, workspace);
+    let leased_prefix = has_prefix
+        .then_some(prefix.as_str())
+        .filter(|p| !p.is_empty());
     if let Err(err) =
-        ephemeral.load_ignore_files_for_paths(fs, policy, &rel_paths, !has_prefix, is_cancelled)
+        ephemeral.load_ignore_files_for_paths(fs, policy, &rel_paths, leased_prefix, is_cancelled)
     {
         return is_walk_cancelled(&err).then(|| Err(Failure::Host(FsError::cancelled())));
     }
@@ -93,7 +97,7 @@ pub(super) fn try_indexless_skeleton(
     for ((_, abs), stat_res) in candidates.iter().zip(stats) {
         match stat_res {
             Ok(Some(stat)) => {
-                if stat.dir || stat.size > DEFAULT_MAX_FILE_BYTES as u64 {
+                if stat.dir || stat.size > max_file_bytes as u64 {
                     return None;
                 }
                 let Ok(stat_abs) = path::absolute(&stat.path) else {
@@ -120,14 +124,14 @@ pub(super) fn try_indexless_skeleton(
     for ((_, abs), read_res) in candidates.iter().zip(reads) {
         match read_res {
             Ok(contents) => {
-                if contents.bytes.len() > DEFAULT_MAX_FILE_BYTES || contents.bytes.contains(&0) {
+                if contents.bytes.len() > max_file_bytes || contents.bytes.contains(&0) {
                     return None;
                 }
                 let text = match String::from_utf8(contents.bytes) {
                     Ok(text) => text,
                     Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
                 };
-                if text.len() > DEFAULT_MAX_FILE_BYTES {
+                if text.len() > max_file_bytes {
                     return None;
                 }
                 if ephemeral.upsert_on_edit(abs, &text, policy) != Ok(true) {
@@ -144,7 +148,6 @@ pub(super) fn try_indexless_skeleton(
         return Some(Err(Failure::Host(FsError::cancelled())));
     }
 
-    let prefix = relative_prefix(folder, workspace);
     let scope = Scope::new(
         Some(prefix.as_str()).filter(|prefix| !prefix.is_empty()),
         &[],

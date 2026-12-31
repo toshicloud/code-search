@@ -12,7 +12,8 @@ use super::fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found};
 use super::provenance::Answer;
 use super::{Done, Failure, Outcome, path, tool};
 use crate::code_search::{
-    CodeSearchCache, FlightTarget, SearchHit, WorkspaceCodeSearch, is_walk_cancelled,
+    CodeSearchCache, DEFAULT_MAX_FILE_BYTES, FlightTarget, SearchHit, WorkspaceCodeSearch,
+    is_walk_cancelled,
 };
 use crate::test_reports::TestReportCache;
 use lock::{Answering, DeferredPrewarmWait, FlightKey, answer_from};
@@ -261,26 +262,31 @@ pub fn run_code_search_with_cancel(
         lock::Selection::prepare(args, search, &workspace, &folder, policy)
             .map_err(Failure::Host)?;
     // Non-blocking readiness check (never waits for an in-flight prewarm yet).
-    let mut pooled = None;
-    let warm_covering = cache.warm_covering(session, policy, &workspace);
-    if shared.is_none()
-        && warm_covering.is_none()
-        && let Some(coord) = cache.prewarm_coordinator()
-    {
-        pooled = coord.lookup_ready(&workspace, policy);
-    }
-    let shared_warm = shared.as_deref().is_some_and(|root| {
-        let guard = lock::read(search);
-        let rel = relative_prefix(&folder, root);
-        let prefix = (!rel.is_empty()).then_some(rel.as_str());
-        guard.covers_indexed_prefix(prefix)
-    });
+    // Only a warm (indexed) session entry suppresses pooled lookup so an unindexed session slot
+    // created during a cold lazy query still adopts a completed background prewarm on Query 2+.
+    let warm_covering = cache.warm_covering(session, policy, &folder);
     let session_warm = warm_covering.as_ref().is_some_and(|idx| {
         let guard = lock::read(idx);
         let rel = relative_prefix(&folder, guard.workspace_root());
         let prefix = (!rel.is_empty()).then_some(rel.as_str());
         guard.covers_indexed_prefix(prefix)
     });
+    let mut pooled = None;
+    if shared.is_none()
+        && !session_warm
+        && let Some(coord) = cache.prewarm_coordinator()
+    {
+        pooled = coord.lookup_ready(&workspace, policy);
+    }
+    let (shared_warm, active_max_file_bytes) = match shared.as_deref() {
+        Some(root) => {
+            let guard = lock::read(search);
+            let rel = relative_prefix(&folder, root);
+            let prefix = (!rel.is_empty()).then_some(rel.as_str());
+            (guard.covers_indexed_prefix(prefix), guard.max_file_bytes())
+        }
+        None => (false, DEFAULT_MAX_FILE_BYTES),
+    };
     let pooled_warm = pooled.as_ref().is_some_and(|idx| {
         let guard = lock::read(idx);
         guard.is_workspace_indexed() && guard.covers(&workspace) && guard.covers(&folder)
@@ -296,6 +302,7 @@ pub fn run_code_search_with_cancel(
             &folder,
             base_hint,
             has_prefix,
+            active_max_file_bytes,
             args,
             fs,
             policy,
@@ -330,7 +337,7 @@ pub fn run_code_search_with_cancel(
                     }
                 }
             }
-        } else if warm_covering.is_none() && pooled.is_none() {
+        } else if !session_warm && pooled.is_none() {
             if lazy_eligible {
                 deferred_pooled_wait = true;
             } else {

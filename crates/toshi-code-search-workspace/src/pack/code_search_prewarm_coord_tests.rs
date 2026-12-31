@@ -323,6 +323,100 @@ fn cold_auto_search_above_lazy_threshold_skips_in_flight_wait_and_triggers_backg
 }
 
 #[test]
+fn query2_in_same_session_adopts_completed_pool_index_after_cold_lazy_query1() {
+    let _guard = super::lazy::LazyMinFilesGuard::set(4);
+    struct CompletingPoolCoord {
+        ready: std::sync::Mutex<Option<Index>>,
+        lookups: AtomicUsize,
+        bg_calls: AtomicUsize,
+    }
+    impl PrewarmCoordinator for CompletingPoolCoord {
+        fn lookup_ready(&self, root: &str, _: Option<&ReadPolicy>) -> Option<Index> {
+            assert_eq!(root, "/w");
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            self.ready.lock().unwrap().clone()
+        }
+        fn wait_or_cancel_in_flight(
+            &self,
+            _: &str,
+            _: Option<&ReadPolicy>,
+            _: &dyn Fn() -> bool,
+        ) -> Option<Index> {
+            panic!("neither lazy query 1 nor warm query 2 should block on in-flight wait")
+        }
+        fn start_background_prewarm(&self, root: &str, policy: Option<&ReadPolicy>) {
+            assert_eq!(root, "/w");
+            assert!(policy.is_some());
+            self.bg_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut files = vec![("/w/live.rs".to_owned(), FILE.1.to_owned())];
+    for i in 0..5 {
+        files.push((format!("/w/f{i}.rs"), format!("pub fn other_{i}() {{}}\n")));
+    }
+    let coord = Arc::new(CompletingPoolCoord {
+        ready: std::sync::Mutex::new(None),
+        lookups: AtomicUsize::new(0),
+        bg_calls: AtomicUsize::new(0),
+    });
+    let cache = CodeSearchCache::default().with_prewarm_coordinator(coord.clone());
+    let startup = empty("/startup");
+    let policy = ReadPolicy::default();
+    let args = CodeSearchArgs {
+        query: "prewarm_needle".into(),
+        ..Default::default()
+    };
+
+    // Query 1 on non-startup workspace: runs Lazy-AST (leaves unindexed session cache entry)
+    // and kicks off async background prewarm.
+    let fs1 = MemFs::from_owned(&files);
+    let out1 = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&startup, &cache),
+        &args,
+        &fs1,
+        "s1",
+        Some(&policy),
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out1.text.contains("live.rs"), "{}", out1.text);
+    assert_eq!(coord.lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(coord.bg_calls.load(Ordering::Relaxed), 1);
+
+    // Background prewarm finishes and publishes a full index to the shared pool.
+    let mut warmed = WorkspaceCodeSearch::new("/w").unwrap();
+    warmed.index_workspace(&MemFs::from_owned(&files), None).unwrap();
+    *coord.ready.lock().unwrap() = Some(Arc::new(RwLock::new(warmed)));
+
+    // Query 2 in the SAME session MUST adopt the ready pooled index with ZERO list() calls.
+    let fs2 = MemFs::from_owned(&files);
+    let out2 = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&startup, &cache),
+        &args,
+        &fs2,
+        "s1",
+        Some(&policy),
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out2.text.contains("live.rs"), "{}", out2.text);
+    assert_eq!(coord.lookups.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        coord.bg_calls.load(Ordering::Relaxed),
+        1,
+        "warm Query 2 must not re-run lazy search or re-trigger background prewarm"
+    );
+    assert!(
+        !fs2.touched("list "),
+        "warm Query 2 must adopt ready pool without listing: {:?}",
+        fs2.calls()
+    );
+}
+
+#[test]
 fn missing_or_unusable_pool_entry_falls_back_to_the_session_walk() {
     for publication in [Publication::Missing, Publication::Ready(empty("/w"))] {
         let coord = Coordinator::new(publication);

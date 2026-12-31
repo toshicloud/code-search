@@ -498,3 +498,50 @@ fn below_threshold_falls_through_to_normal_full_indexing_without_double_listing(
     );
     assert!(coord.bg_calls().is_empty());
 }
+
+#[test]
+fn lazy_search_honors_active_index_max_file_bytes() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "/w/src/small.rs".into(),
+            "pub fn max_bytes_needle() -> usize { 1 }\n".into(),
+        ),
+        (
+            "/w/src/oversized.rs".into(),
+            format!(
+                "pub fn max_bytes_needle() -> usize {{ /* {} */ 2 }}\n",
+                "x".repeat(200)
+            ),
+        ),
+    ];
+    for i in 0..5 {
+        files.push((
+            format!("/w/src/pad_{i}.rs"),
+            format!("pub fn pad_{i}() {{}}\n"),
+        ));
+    }
+    let fs = MemFs::from_owned(&files);
+    let search = RwLock::new(WorkspaceCodeSearch::with_max_file_bytes("/w", 128).unwrap());
+    let cache = CodeSearchCache::default();
+    let args = CodeSearchArgs {
+        query: "max_bytes_needle".into(),
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/small.rs"), "{}", out.text);
+    assert!(
+        !out.text.contains("src/oversized.rs"),
+        "oversized file exceeding active max_file_bytes must be skipped: {}",
+        out.text
+    );
+}
