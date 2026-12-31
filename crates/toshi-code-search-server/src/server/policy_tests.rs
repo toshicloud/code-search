@@ -623,4 +623,57 @@ fn sandbox_checked_fs_batch_methods_match_single_item_policy_subtree_and_secret_
             DigestStatus::Same,
         ]
     );
+
+    // scan_raw_batch enforces the exact same denials/confinement as read_batch, never opens or
+    // passes denied/outside paths to predicate, and maps predicate indices back to caller indices.
+    let seen_indices = std::sync::Mutex::new(Vec::new());
+    let scanned = checked.scan_raw_batch(&refs, 1024, &|idx, bytes| {
+        seen_indices.lock().unwrap().push(idx);
+        bytes.windows(b"two".len()).any(|window| window == b"two")
+    });
+    assert_eq!(scanned.len(), refs.len());
+    let mut seen = seen_indices.into_inner().unwrap();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        vec![0, 4, 6],
+        "predicate may only observe allowed existing files at original caller indices"
+    );
+    assert_eq!(scanned[0].as_ref().unwrap(), &None);
+    assert_eq!(
+        scanned[1].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        scanned[2].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        scanned[3].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(scanned[4].as_ref().unwrap(), &None);
+    assert_eq!(scanned[5].as_ref().unwrap_err().kind, FsErrorKind::NotFound);
+    assert_eq!(
+        scanned[6].as_ref().unwrap().as_deref(),
+        Some(reads[6].as_ref().unwrap().bytes.as_slice())
+    );
+
+    // max_bytes cap filters oversized allowed files without relaxing denials on blocked paths.
+    let capped = checked.scan_raw_batch(&refs, 2, &|_, _| true);
+    assert_eq!(capped[0].as_ref().unwrap(), &None);
+    assert_eq!(
+        capped[1].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        capped[2].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(
+        capped[3].as_ref().unwrap_err().kind,
+        FsErrorKind::PolicyDenied
+    );
+    assert_eq!(capped[5].as_ref().unwrap_err().kind, FsErrorKind::NotFound);
+    assert_eq!(capped[6].as_ref().unwrap(), &None);
 }

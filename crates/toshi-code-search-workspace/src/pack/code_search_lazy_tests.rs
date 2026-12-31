@@ -545,3 +545,169 @@ fn lazy_search_honors_active_index_max_file_bytes() {
         out.text
     );
 }
+
+#[test]
+fn lazy_search_uses_scan_raw_batch_skips_binary_and_matches_path_only_hits() {
+    let _guard = LazyMinFilesGuard::set(4);
+
+    struct SpyScanFs {
+        inner: MemFs,
+        scan_calls: AtomicUsize,
+        read_batch_calls: AtomicUsize,
+        returned_files: AtomicUsize,
+    }
+
+    impl Fs for SpyScanFs {
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            self.inner.stat(path)
+        }
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            self.inner.read(path)
+        }
+        fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+            self.read_batch_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_batch(paths)
+        }
+        fn scan_raw_batch(
+            &self,
+            paths: &[&str],
+            max_bytes: usize,
+            predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+        ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+            self.scan_calls.fetch_add(1, Ordering::Relaxed);
+            paths
+                .iter()
+                .enumerate()
+                .map(|(idx, &path)| {
+                    let contents = self.inner.read(path)?;
+                    if contents.bytes.len() > max_bytes {
+                        return Ok(None);
+                    }
+                    if predicate(idx, &contents.bytes) {
+                        self.returned_files.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(contents.bytes))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect()
+        }
+        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+            self.inner.list(path)
+        }
+        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+            self.inner.write(path, bytes, if_digest)
+        }
+        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+            self.inner.delete(path, if_digest)
+        }
+    }
+
+    let inner = sample_repo(10);
+    // File whose path matches the query even though its body does not contain the identifier.
+    inner.put("/w/src/quartz_beacon.rs", "pub fn unrelated_body() {}\n");
+    // Binary file containing a NUL byte plus the query text must be skipped by the raw predicate.
+    inner.insert("/w/src/binary_blob.rs", b"quartz_beacon\0binary_payload");
+
+    let fs = SpyScanFs {
+        inner,
+        scan_calls: AtomicUsize::new(0),
+        read_batch_calls: AtomicUsize::new(0),
+        returned_files: AtomicUsize::new(0),
+    };
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let cache = CodeSearchCache::default();
+    let args = CodeSearchArgs {
+        query: "quartz_beacon".into(),
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .expect("lazy scan succeeds");
+
+    assert_eq!(
+        fs.scan_calls.load(Ordering::Relaxed),
+        1,
+        "whole candidate set (< 1024) should run in one scan_raw_batch wave"
+    );
+    assert_eq!(
+        fs.read_batch_calls.load(Ordering::Relaxed),
+        0,
+        "lazy prefilter must not fall back to read_batch"
+    );
+    assert_eq!(
+        fs.returned_files.load(Ordering::Relaxed),
+        1,
+        "only the non-binary matching file should be materialized"
+    );
+    assert!(out.text.contains("src/quartz_beacon.rs"), "{}", out.text);
+    assert!(!out.text.contains("binary_blob.rs"), "{}", out.text);
+
+    // Compare against a warm full index to verify identical file selection.
+    let warm_fs = sample_repo(10);
+    warm_fs.put("/w/src/quartz_beacon.rs", "pub fn unrelated_body() {}\n");
+    warm_fs.insert("/w/src/binary_blob.rs", b"quartz_beacon\0binary_payload");
+    let warm = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    warm.write()
+        .unwrap()
+        .index_workspace(&warm_fs, None)
+        .unwrap();
+    let warm_out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&warm, &CodeSearchCache::default()),
+        &args,
+        &warm_fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .expect("warm search succeeds");
+    assert!(warm_out.text.contains("src/quartz_beacon.rs"));
+    assert_eq!(out.blocks.len(), warm_out.blocks.len());
+}
+
+#[test]
+fn cancellable_fs_scan_raw_batch_preserves_indices_and_stops_when_cancelled() {
+    use crate::pack::code_search::CancellableFs;
+
+    let mut files: Vec<(String, String)> = Vec::with_capacity(1100);
+    for i in 0..1100 {
+        files.push((format!("/w/f{i:04}.rs"), format!("fn item_{i:04}() {{}}\n")));
+    }
+    let mem = MemFs::from_owned(&files);
+    let refs: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+    // Multi-chunk scan (> 1024) maps chunk-local indices back to exact global indices.
+    let cancelled = AtomicBool::new(false);
+    let is_cancelled = || cancelled.load(Ordering::SeqCst);
+    let wrapped = CancellableFs::new(&mem, &is_cancelled);
+    let results = wrapped.scan_raw_batch(&refs, 1024, &|idx, bytes| {
+        assert!(
+            bytes.starts_with(format!("fn item_{idx:04}").as_bytes()),
+            "global index mismatch at {idx}"
+        );
+        idx == 5 || idx == 1050
+    });
+    assert_eq!(results.len(), 1100);
+    assert!(results[5].as_ref().unwrap().is_some());
+    assert!(results[1050].as_ref().unwrap().is_some());
+    assert!(results[0].as_ref().unwrap().is_none());
+    assert!(results[1099].as_ref().unwrap().is_none());
+
+    // Cancelling before scanning short-circuits immediately with Cancelled errors.
+    cancelled.store(true, Ordering::SeqCst);
+    let aborted = wrapped.scan_raw_batch(&refs[..4], 1024, &|_, _| true);
+    assert_eq!(aborted.len(), 4);
+    assert!(
+        aborted
+            .iter()
+            .all(|res| matches!(res, Err(err) if err.kind == FsErrorKind::Cancelled))
+    );
+}

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::workspace::code_search::DEFAULT_MAX_FILE_BYTES;
 use crate::workspace::pack::fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found};
-use crate::workspace::parse_cache::{content_hash, content_hash_hex};
+use crate::workspace::parse_cache::content_hash;
 use crate::workspace::shard_store::ContentBacking;
 use crate::workspace::{FsError, FsErrorKind, ReadPolicy};
 
@@ -24,8 +24,28 @@ use crate::disk::git_index::{GitIndexSnapshot, git_blob_oid_matches};
 use crate::disk::parse_cache::{CacheRoot, resolve_cache_root_from};
 use crate::disk::shard_lineage::OidShaMap;
 
-/// Maximum threads used by [`DiskFs`] for `list_batch`, `stat_batch`, and `read_batch`.
-const BATCH_THREADS: usize = 4;
+/// Execution pool priority for [`DiskFs`] batch operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PoolPriority {
+    #[default]
+    Foreground,
+    Background,
+}
+
+fn fg_pool_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+fn bg_pool_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .div_ceil(4)
+        .clamp(2, 4)
+}
 
 /// How [`DiskFs`] opens a folder on the way to a file: the folder itself, never a link there.
 pub(crate) const OPEN_FOLDER: libc::c_int = toshi_dirfd::DIR_FLAGS;
@@ -62,12 +82,17 @@ pub struct DiskFs {
     oid_map: Mutex<OidShaMap>,
     /// On a cold walk, let read compute the digest instead of opening the same file twice.
     skip_cold_stat_digest: bool,
+    /// Pool priority used for batch operations (`Foreground` for interactive queries,
+    /// `Background` for asynchronous prewarm walks).
+    pool_priority: PoolPriority,
     #[cfg(test)]
     verify_oid_hits: AtomicUsize,
     #[cfg(test)]
     verify_stat_cache_hits: AtomicUsize,
     #[cfg(test)]
     verify_fallback_reads: AtomicUsize,
+    #[cfg(test)]
+    scan_raw_hashes: AtomicUsize,
 }
 
 impl Drop for DiskFs {
@@ -109,12 +134,15 @@ impl DiskFs {
             cache_root: None,
             oid_map: Mutex::new(OidShaMap::default()),
             skip_cold_stat_digest: false,
+            pool_priority: PoolPriority::Foreground,
             #[cfg(test)]
             verify_oid_hits: AtomicUsize::new(0),
             #[cfg(test)]
             verify_stat_cache_hits: AtomicUsize::new(0),
             #[cfg(test)]
             verify_fallback_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_raw_hashes: AtomicUsize::new(0),
         })
     }
 
@@ -150,17 +178,25 @@ impl DiskFs {
             cache_root,
             oid_map: Mutex::new(oid_map),
             skip_cold_stat_digest: false,
+            pool_priority: PoolPriority::Foreground,
             #[cfg(test)]
             verify_oid_hits: AtomicUsize::new(0),
             #[cfg(test)]
             verify_stat_cache_hits: AtomicUsize::new(0),
             #[cfg(test)]
             verify_fallback_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_raw_hashes: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn with_skip_cold_stat_digest(mut self, skip: bool) -> Self {
         self.skip_cold_stat_digest = skip;
+        self
+    }
+
+    pub(crate) fn with_background_priority(mut self) -> Self {
+        self.pool_priority = PoolPriority::Background;
         self
     }
 
@@ -271,47 +307,28 @@ impl DiskFs {
     }
 
     /// Open the regular file at `path` by walking down from `self.pinned` one component at a time with `O_NOFOLLOW`,
-    /// refusing symlinks, escapes, and non-regular files (such as FIFOs or directories).
-    fn open_pinned_file(&self, path: &str) -> Result<std::fs::File, FsError> {
+    /// refusing symlinks, escapes, and non-regular files (such as FIFOs or directories), returning both the handle
+    /// and its `fstat` metadata.
+    fn open_pinned_file_with_stat(
+        &self,
+        path: &str,
+    ) -> Result<(std::fs::File, libc::stat), FsError> {
         let refused = |why: &str| FsError::new(FsErrorKind::PolicyDenied, format!("{path}: {why}"));
         let (_, folder, name) = self.walk_pinned_parent(path)?;
         let at = folder.as_ref().unwrap_or(&self.pinned).as_raw_fd();
         let fd = open_at(at, name, OPEN_FILE).map_err(|error| pinned_open_error(path, &error))?;
         let file = std::fs::File::from(fd);
-        if !file
-            .metadata()
-            .map_err(|error| disk_error(path, &error))?
-            .is_file()
-        {
+        let st = fstat_fd(&file).map_err(|error| disk_error(path, &error))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(refused("not a regular file"));
         }
-        Ok(file)
+        Ok((file, st))
     }
 
     /// Record `(oid, size) -> sha_hex` only when:
     /// 1) `fstat` before and after reading report the exact same stat identity (dev, ino, size, mtime, ctime),
     /// 2) that identity passes `.git/index`'s stat-clean + racy-git check, AND
     /// 3) the raw working-tree `bytes` hash directly to the indexed Git blob OID (never caching smudged output).
-    fn record_clean_oid(
-        &self,
-        path: &str,
-        file: &std::fs::File,
-        st_before: &libc::stat,
-        bytes: &[u8],
-        sha_hex: &str,
-    ) {
-        if self.git_index.is_none() {
-            return;
-        }
-        let Some(st_after) = fstat_file(file) else {
-            return;
-        };
-        if !same_stat_identity(st_before, &st_after) {
-            return;
-        }
-        self.record_clean_oid_with_stat(path, &st_after, bytes, sha_hex);
-    }
-
     fn record_clean_oid_with_stat(
         &self,
         path: &str,
@@ -338,8 +355,7 @@ impl DiskFs {
     }
 
     fn read_with_now(&self, path: &str, now_ns: Option<i128>) -> Result<Contents, FsError> {
-        let file = self.open_pinned_file(path)?;
-        let st_before = fstat_file(&file);
+        let (file, st_before) = self.open_pinned_file_with_stat(path)?;
         let mut bytes = Vec::new();
         (&file)
             .take(DEFAULT_MAX_FILE_BYTES as u64 + 1)
@@ -348,9 +364,8 @@ impl DiskFs {
         let digest = if bytes.len() <= DEFAULT_MAX_FILE_BYTES {
             let sha_bytes = content_hash(&bytes);
             let sha_hex = hex_encode_32(&sha_bytes);
-            if let Some(st_before) = &st_before
-                && let Some(st_after) = fstat_file(&file)
-                && same_stat_identity(st_before, &st_after)
+            if let Some(st_after) = fstat_file(&file)
+                && same_stat_identity(&st_before, &st_after)
             {
                 self.record_clean_oid_with_stat(path, &st_after, &bytes, &sha_hex);
                 if let Some(now_ns) = now_ns {
@@ -366,6 +381,55 @@ impl DiskFs {
             digest,
             media_type: String::new(),
         })
+    }
+
+    fn scan_one_raw(
+        &self,
+        idx: usize,
+        path: &str,
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+        scratch: &mut Vec<u8>,
+        now_ns: Option<i128>,
+    ) -> Result<Option<Vec<u8>>, FsError> {
+        let (file, st_before) = self.open_pinned_file_with_stat(path)?;
+        let limit = max_bytes.min(DEFAULT_MAX_FILE_BYTES);
+        let st_size = u64::try_from(st_before.st_size).unwrap_or(u64::MAX);
+        if st_size > limit as u64 {
+            return Ok(None);
+        }
+        scratch.clear();
+        let want = (st_size as usize).min(limit);
+        if scratch.capacity() < want {
+            scratch.reserve(want - scratch.len());
+        }
+        (&file)
+            .take(limit as u64 + 1)
+            .read_to_end(scratch)
+            .map_err(|error| disk_error(path, &error))?;
+        if scratch.len() > limit {
+            return Ok(None);
+        }
+        if !predicate(idx, scratch) {
+            return Ok(None);
+        }
+        if (self.git_index.is_some()
+            || now_ns.is_some_and(|now| stat_is_past_racy_window(&st_before, now)))
+            && let Some(st_after) = fstat_file(&file)
+            && same_stat_identity(&st_before, &st_after)
+        {
+            #[cfg(test)]
+            self.scan_raw_hashes.fetch_add(1, Ordering::Relaxed);
+            let sha_bytes = content_hash(scratch);
+            if self.git_index.is_some() {
+                let sha_hex = hex_encode_32(&sha_bytes);
+                self.record_clean_oid_with_stat(path, &st_after, scratch, &sha_hex);
+            }
+            if let Some(now_ns) = now_ns {
+                record_stat_digest_at(&st_after, scratch.len() as u64, sha_bytes, now_ns);
+            }
+        }
+        Ok(Some(scratch.clone()))
     }
 
     fn verify_one_digest_at(
@@ -583,7 +647,10 @@ struct BatchTask {
     done: mpsc::Sender<Infallible>,
 }
 
-struct BatchPool(mpsc::Sender<BatchTask>);
+struct BatchPool {
+    send: mpsc::Sender<BatchTask>,
+    threads: usize,
+}
 
 /// No messages are ever sent: disconnection means every thread has released its borrow.
 struct JoinBatch(mpsc::Receiver<Infallible>);
@@ -595,22 +662,26 @@ impl Drop for JoinBatch {
 }
 
 impl BatchPool {
-    fn new() -> Self {
+    fn new(name_prefix: &str, threads: usize) -> Self {
+        let threads = threads.max(1);
         let (send, receive) = mpsc::channel::<BatchTask>();
         let queue = Arc::new(Mutex::new(receive));
-        for _ in 0..BATCH_THREADS {
+        for idx in 0..threads {
             let queue = Arc::clone(&queue);
-            std::thread::spawn(move || {
-                IN_BATCH.set(true);
-                loop {
-                    let task = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                    let Ok(task) = task else { break };
-                    (task.run)();
-                    drop(task.done);
-                }
-            });
+            std::thread::Builder::new()
+                .name(format!("{name_prefix}-{idx}"))
+                .spawn(move || {
+                    IN_BATCH.set(true);
+                    loop {
+                        let task = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok(task) = task else { break };
+                        (task.run)();
+                        drop(task.done);
+                    }
+                })
+                .expect("spawn batch pool worker");
         }
-        Self(send)
+        Self { send, threads }
     }
 
     fn run(&self, count: usize, run: &(dyn Fn() + Sync)) {
@@ -623,7 +694,7 @@ impl BatchPool {
         let run =
             unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(run) };
         for _ in 0..count {
-            self.0
+            self.send
                 .send(BatchTask {
                     run,
                     done: done.clone(),
@@ -632,6 +703,19 @@ impl BatchPool {
         }
         drop(done);
         drop(join);
+    }
+}
+
+fn pool_for(priority: PoolPriority) -> &'static BatchPool {
+    static FG_POOL: OnceLock<BatchPool> = OnceLock::new();
+    static BG_POOL: OnceLock<BatchPool> = OnceLock::new();
+    match priority {
+        PoolPriority::Foreground => {
+            FG_POOL.get_or_init(|| BatchPool::new("disk-fs-fg", fg_pool_threads()))
+        }
+        PoolPriority::Background => {
+            BG_POOL.get_or_init(|| BatchPool::new("disk-fs-bg", bg_pool_threads()))
+        }
     }
 }
 
@@ -803,24 +887,36 @@ fn parse_sha256_hex(expected: &str) -> Option<(&str, [u8; 32])> {
     Some((hex, out))
 }
 
-/// Run `op` across `items` on reusable threads, preserving exact input order.
-fn par_map_slice<I: Sync, T: Send>(items: &[I], op: impl Fn(&I) -> T + Sync) -> Vec<T> {
-    static POOL: OnceLock<BatchPool> = OnceLock::new();
+/// Run `op` across `items` on reusable threads of `priority` with one reusable per-worker state,
+/// preserving exact input order.
+fn par_map_indexed_with_state<I: Sync, S, T: Send>(
+    priority: PoolPriority,
+    items: &[I],
+    init_state: impl Fn() -> S + Sync,
+    op: impl Fn(usize, &I, &mut S) -> T + Sync,
+) -> Vec<T> {
     if items.len() <= 1 || IN_BATCH.get() {
-        return items.iter().map(op).collect();
+        let mut state = init_state();
+        return items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| op(idx, item, &mut state))
+            .collect();
     }
-    let threads = BATCH_THREADS.min(items.len());
+    let pool = pool_for(priority);
+    let threads = pool.threads.min(items.len());
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(threads));
-    POOL.get_or_init(BatchPool::new).run(threads, &|| {
+    pool.run(threads, &|| {
         let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut state = init_state();
             let mut local = Vec::new();
             loop {
                 let idx = next.fetch_add(1, Ordering::Relaxed);
                 if idx >= items.len() {
                     break;
                 }
-                local.push((idx, op(&items[idx])));
+                local.push((idx, op(idx, &items[idx], &mut state)));
             }
             local
         }));
@@ -841,9 +937,27 @@ fn par_map_slice<I: Sync, T: Send>(items: &[I], op: impl Fn(&I) -> T + Sync) -> 
         .collect()
 }
 
-/// Run `op` across `paths` on reusable threads, preserving exact input order.
+/// Run `op` across `items` on reusable threads of `priority`, preserving exact input order.
+fn par_map_slice_with<I: Sync, T: Send>(
+    priority: PoolPriority,
+    items: &[I],
+    op: impl Fn(&I) -> T + Sync,
+) -> Vec<T> {
+    par_map_indexed_with_state(priority, items, || (), |_, item, _| op(item))
+}
+
+/// Run `op` across `paths` on reusable threads of `priority`, preserving exact input order.
+fn par_map_with<T: Send>(
+    priority: PoolPriority,
+    paths: &[&str],
+    op: impl Fn(&str) -> T + Sync,
+) -> Vec<T> {
+    par_map_slice_with(priority, paths, |p| op(p))
+}
+
+#[cfg(test)]
 fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
-    par_map_slice(paths, |p| op(p))
+    par_map_with(PoolPriority::Foreground, paths, op)
 }
 
 impl Fs for DiskFs {
@@ -893,13 +1007,23 @@ impl Fs for DiskFs {
                     digest: format!("sha256:{sha_hex}"),
                 }));
             }
+            // Tier 2: process-local racy-safe stat-digest cache (zero-read for files older than 2s).
+            let now_ns = now_unix_nanos();
+            if let Some(now_ns) = now_ns
+                && let Some(sha_bytes) = lookup_stat_digest_at(&st, now_ns)
+            {
+                return Ok(Some(Stat {
+                    path: named,
+                    dir: false,
+                    size,
+                    digest: format!("sha256:{}", hex_encode_32(&sha_bytes)),
+                }));
+            }
             if !self.skip_cold_stat_digest {
-                match self.open_pinned_file(path) {
-                    Ok(file) => {
-                        if let Some(st_before) = fstat_file(&file)
-                            && (st_before.st_mode & libc::S_IFMT) == libc::S_IFREG
-                            && u64::try_from(st_before.st_size)
-                                .is_ok_and(|n| n <= DEFAULT_MAX_FILE_BYTES as u64)
+                match self.open_pinned_file_with_stat(path) {
+                    Ok((file, st_before)) => {
+                        if u64::try_from(st_before.st_size)
+                            .is_ok_and(|n| n <= DEFAULT_MAX_FILE_BYTES as u64)
                         {
                             let mut bytes = Vec::with_capacity(size as usize);
                             if (&file)
@@ -909,10 +1033,23 @@ impl Fs for DiskFs {
                             {
                                 size = bytes.len() as u64;
                                 if bytes.len() <= DEFAULT_MAX_FILE_BYTES {
-                                    let sha_hex = content_hash_hex(&bytes);
-                                    self.record_clean_oid(
-                                        path, &file, &st_before, &bytes, &sha_hex,
-                                    );
+                                    let sha_bytes = content_hash(&bytes);
+                                    let sha_hex = hex_encode_32(&sha_bytes);
+                                    if let Some(st_after) = fstat_file(&file)
+                                        && same_stat_identity(&st_before, &st_after)
+                                    {
+                                        self.record_clean_oid_with_stat(
+                                            path, &st_after, &bytes, &sha_hex,
+                                        );
+                                        if let Some(now_ns) = now_ns {
+                                            record_stat_digest_at(
+                                                &st_after,
+                                                bytes.len() as u64,
+                                                sha_bytes,
+                                                now_ns,
+                                            );
+                                        }
+                                    }
                                     digest = format!("sha256:{sha_hex}");
                                 }
                             }
@@ -967,15 +1104,40 @@ impl Fs for DiskFs {
     }
 
     fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
-        par_map(paths, |p| self.list(p))
+        par_map_with(self.pool_priority, paths, |p| self.list(p))
     }
 
     fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
-        par_map(paths, |p| self.stat(p))
+        par_map_with(self.pool_priority, paths, |p| self.stat(p))
     }
 
     fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
-        par_map(paths, |p| self.read(p))
+        par_map_with(self.pool_priority, paths, |p| self.read(p))
+    }
+
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let now_ns = now_unix_nanos();
+        let initial_cap = max_bytes.saturating_add(1).min(64 * 1024);
+        par_map_indexed_with_state(
+            self.pool_priority,
+            paths,
+            || Vec::with_capacity(initial_cap),
+            |idx, &path, scratch| {
+                let res = self.scan_one_raw(idx, path, max_bytes, predicate, scratch, now_ns);
+                if scratch.capacity() > 256 * 1024 {
+                    *scratch = Vec::with_capacity(initial_cap);
+                }
+                res
+            },
+        )
     }
 
     fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
@@ -983,7 +1145,7 @@ impl Fs for DiskFs {
             return Vec::new();
         }
         let now_ns = now_unix_nanos();
-        par_map_slice(checks, |&(path, expected)| {
+        par_map_slice_with(self.pool_priority, checks, |&(path, expected)| {
             self.verify_one_digest_at(path, expected, now_ns)
         })
     }
@@ -1214,7 +1376,7 @@ mod tests {
     use crate::workspace::pack::fs::{
         Contents, Fs, Stat, is_denied as fs_denied, is_not_found as fs_not_found,
     };
-    use crate::workspace::parse_cache::ParseBlobStore;
+    use crate::workspace::parse_cache::{ParseBlobStore, content_hash_hex};
     use crate::workspace::shard_store::IndexShardStore;
 
     use super::*;
@@ -1442,24 +1604,31 @@ mod tests {
 
         assert!(par_map(&[], str::len).is_empty());
         assert_eq!(par_map(&["one"], str::len), [3]);
-        let paths = ["one", "two", "three", "four"];
+        let fg_threads = fg_pool_threads();
+        let owned: Vec<String> = (0..fg_threads).map(|i| format!("item-{i}")).collect();
+        let paths: Vec<&str> = owned.iter().map(String::as_str).collect();
         let batch = || {
-            let barrier = Barrier::new(BATCH_THREADS);
+            let barrier = Barrier::new(fg_threads);
             let mapped = par_map(&paths, |path| {
                 let id = thread::current().id();
                 barrier.wait();
                 assert_eq!(par_map(&["x", "y"], |_| thread::current().id()), [id; 2]);
                 (path.to_owned(), id)
             });
-            assert!(mapped.iter().map(|(path, _)| path.as_str()).eq(paths));
+            assert!(
+                mapped
+                    .iter()
+                    .map(|(path, _)| path.as_str())
+                    .eq(paths.iter().copied())
+            );
             mapped.into_iter().map(|(_, id)| id).collect::<HashSet<_>>()
         };
         let threads = batch();
-        assert_eq!(threads.len(), BATCH_THREADS);
+        assert_eq!(threads.len(), fg_threads);
         let finished = AtomicUsize::new(0);
         let panic = catch_unwind(|| {
             par_map(&paths, |path| {
-                assert_ne!(path, "two");
+                assert_ne!(path, "item-1");
                 finished.fetch_add(1, Ordering::Relaxed);
             })
         });
@@ -2081,5 +2250,251 @@ mod tests {
             ]
         );
         assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn scan_raw_batch_skips_hashing_non_matches_enforces_limits_and_populates_oid_map_for_matches()
+    {
+        use std::process::Command;
+
+        let repo = Folder::new();
+        let outside = Folder::new();
+        let cache = Folder::new();
+        std::fs::create_dir_all(repo.0.join("src")).unwrap();
+        std::fs::create_dir_all(repo.0.join("subdir")).unwrap();
+
+        let past = SystemTime::now() - std::time::Duration::from_secs(10);
+        let mut paths = Vec::new();
+        for i in 0..24 {
+            let file = repo.0.join(format!("src/item_{i:02}.rs"));
+            let body = if i == 3 || i == 17 {
+                format!("pub fn raw_needle_match_{i:02}() -> usize {{ {i} }}\n")
+            } else {
+                format!("pub fn unrelated_file_{i:02}() -> usize {{ {i} }}\n")
+            };
+            std::fs::write(&file, &body).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|f| f.set_modified(past))
+                .unwrap();
+            paths.push(file);
+        }
+        let oversized = repo.0.join("src/oversized.rs");
+        std::fs::write(
+            &oversized,
+            format!(
+                "pub fn raw_needle_match_big() {{ /* {} */ }}\n",
+                "a".repeat(256)
+            ),
+        )
+        .unwrap();
+        let outside_file = outside.0.join("outside.rs");
+        std::fs::write(&outside_file, "pub fn raw_needle_match_link() {}\n").unwrap();
+        let link = repo.0.join("src/link.rs");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+
+        for args in [["init", "-q"], ["add", "src"]] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo.0)
+                    .env("HOME", &outside.0)
+                    .env("XDG_CONFIG_HOME", &outside.0)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = std::fs::canonicalize(&repo.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut batch_paths: Vec<String> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("{root}/src/item_{i:02}.rs"))
+            .collect();
+        batch_paths.push(format!("{root}/src/oversized.rs")); // idx 24
+        batch_paths.push(format!("{root}/src/link.rs")); // idx 25
+        batch_paths.push(format!("{root}/subdir")); // idx 26
+        batch_paths.push(format!("{root}/src/missing.rs")); // idx 27
+        let refs: Vec<&str> = batch_paths.iter().map(String::as_str).collect();
+
+        let matched_3_digest = format!(
+            "sha256:{}",
+            content_hash_hex(b"pub fn raw_needle_match_03() -> usize { 3 }\n")
+        );
+        let matched_17_digest = format!(
+            "sha256:{}",
+            content_hash_hex(b"pub fn raw_needle_match_17() -> usize { 17 }\n")
+        );
+        let unmatched_0_digest = format!(
+            "sha256:{}",
+            content_hash_hex(b"pub fn unrelated_file_00() -> usize { 0 }\n")
+        );
+
+        let predicate_calls = AtomicUsize::new(0);
+        {
+            let disk = DiskFs::new(&root)
+                .unwrap()
+                .with_cache_root(CacheRoot::Direct(cache.0.clone()));
+            let results = disk.scan_raw_batch(&refs, 128, &|idx, bytes| {
+                assert!(
+                    idx < 24,
+                    "oversized/link/dir/missing must not reach predicate (idx={idx})"
+                );
+                predicate_calls.fetch_add(1, Ordering::Relaxed);
+                bytes
+                    .windows(b"raw_needle_match_".len())
+                    .any(|w| w == b"raw_needle_match_")
+            });
+            assert_eq!(results.len(), refs.len());
+            assert_eq!(predicate_calls.load(Ordering::Relaxed), 24);
+            assert_eq!(
+                disk.scan_raw_hashes.load(Ordering::Relaxed),
+                2,
+                "only the 2 matching files may be hashed"
+            );
+
+            for (idx, res) in results.iter().enumerate().take(24) {
+                let maybe = res.as_ref().expect("regular file scan succeeds");
+                if idx == 3 || idx == 17 {
+                    let bytes = maybe.as_ref().expect("matching file returns bytes");
+                    assert!(
+                        std::str::from_utf8(bytes)
+                            .unwrap()
+                            .contains(&format!("raw_needle_match_{idx:02}"))
+                    );
+                } else {
+                    assert!(maybe.is_none(), "non-matching file {idx} must return None");
+                }
+            }
+            assert!(
+                results[24].as_ref().unwrap().is_none(),
+                "oversized file must return Ok(None)"
+            );
+            assert!(fs_denied(results[25].as_ref().unwrap_err()));
+            assert!(fs_denied(results[26].as_ref().unwrap_err()));
+            assert!(fs_not_found(results[27].as_ref().unwrap_err()));
+        }
+
+        // Fresh DiskFs reloads flushed oid-map: matched files hit Tier 1 with 0 fallback reads,
+        // while non-matching files were never inserted into oid-map.
+        let reloaded = DiskFs::new(&root)
+            .unwrap()
+            .with_cache_root(CacheRoot::Direct(cache.0.clone()));
+        assert_eq!(
+            reloaded.verify_digests(&[
+                (batch_paths[3].as_str(), matched_3_digest.as_str()),
+                (batch_paths[17].as_str(), matched_17_digest.as_str()),
+            ]),
+            vec![DigestStatus::Same, DigestStatus::Same]
+        );
+        assert_eq!(reloaded.verify_oid_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(reloaded.verify_fallback_reads.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            reloaded.verify_digests(&[(batch_paths[0].as_str(), unmatched_0_digest.as_str())]),
+            vec![DigestStatus::Same]
+        );
+        assert_eq!(
+            reloaded.verify_oid_hits.load(Ordering::Relaxed),
+            2,
+            "unmatched file must not have been recorded in oid-map"
+        );
+    }
+
+    #[test]
+    fn foreground_and_background_pools_run_independently() {
+        use std::sync::{Barrier, Condvar};
+        use std::time::Duration;
+
+        let folder = Folder::new();
+        let mut paths = Vec::new();
+        for i in 0..8 {
+            let file = folder.0.join(format!("fg_{i}.rs"));
+            std::fs::write(&file, format!("pub fn fg_fn_{i}() {{}}\n")).unwrap();
+            paths.push(file.to_string_lossy().into_owned());
+        }
+        let root = std::fs::canonicalize(&folder.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let fg_paths: Vec<String> = (0..8).map(|i| format!("{root}/fg_{i}.rs")).collect();
+
+        let bg_slots = bg_pool_threads();
+        assert!((2..=4).contains(&bg_slots));
+        assert!((4..=16).contains(&fg_pool_threads()));
+
+        let all_bg_entered = Arc::new(Barrier::new(bg_slots + 1));
+        let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cv.notify_all();
+            }
+        }
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release_gate));
+
+        let entered_bg = Arc::clone(&all_bg_entered);
+        let gate_bg = Arc::clone(&release_gate);
+        let bg_holder = std::thread::spawn(move || {
+            let items: Vec<usize> = (0..bg_slots).collect();
+            par_map_slice_with(PoolPriority::Background, &items, |_| {
+                entered_bg.wait();
+                let (lock, cv) = &*gate_bg;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(PoisonError::into_inner);
+                }
+            });
+        });
+
+        // Wait until every single BG_POOL worker thread is blocked.
+        all_bg_entered.wait();
+
+        // While BG_POOL is 100% saturated, foreground stat_batch and scan_raw_batch must complete immediately.
+        let (tx, rx) = mpsc::channel();
+        let fg_root = root.clone();
+        let fg_paths_clone = fg_paths.clone();
+        let fg_runner = std::thread::spawn(move || {
+            let fg_disk = DiskFs::new(&fg_root).unwrap();
+            assert_eq!(fg_disk.pool_priority, PoolPriority::Foreground);
+            let refs: Vec<&str> = fg_paths_clone.iter().map(String::as_str).collect();
+            let stats = fg_disk.stat_batch(&refs);
+            let scans = fg_disk.scan_raw_batch(&refs, 1024, &|idx, bytes| {
+                idx == 2 && bytes.starts_with(b"pub fn fg_fn_2")
+            });
+            let _ = tx.send((
+                stats.len(),
+                scans
+                    .into_iter()
+                    .filter(|r| matches!(r, Ok(Some(_))))
+                    .count(),
+            ));
+        });
+
+        let (stat_len, scan_hits) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("foreground pool must not be blocked by saturated background pool");
+        assert_eq!(stat_len, 8);
+        assert_eq!(scan_hits, 1);
+        fg_runner.join().unwrap();
+
+        // Unblock BG_POOL and verify with_background_priority sets Background mode cleanly.
+        drop(_release_guard);
+        bg_holder.join().unwrap();
+
+        let bg_disk = DiskFs::new(&root).unwrap().with_background_priority();
+        assert_eq!(bg_disk.pool_priority, PoolPriority::Background);
+        let refs: Vec<&str> = fg_paths.iter().map(String::as_str).collect();
+        let bg_scans = bg_disk.scan_raw_batch(&refs, 1024, &|idx, _| idx == 5);
+        assert_eq!(bg_scans.len(), 8);
+        assert!(bg_scans[5].as_ref().unwrap().is_some());
     }
 }
