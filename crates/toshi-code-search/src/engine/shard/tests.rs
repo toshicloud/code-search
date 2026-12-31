@@ -893,3 +893,86 @@ fn header_only_reopen_loads_only_winning_full_shard_and_falls_through_on_corrupt
     assert_eq!(store.prefix_loads.load(Ordering::Relaxed), 3);
     assert_eq!(store.full_loads.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn deflated_trigrams_stay_lazy_until_queried_and_still_reject_corruption() {
+    use super::trigram::extract_trigram_query;
+
+    let mut input = sample_input(graph_input());
+    let terms: Vec<_> = (0..120).map(|i| format!("lazy_trigram_sample_{i:03}")).collect();
+    input.terms.extend(terms.iter().map(String::as_str));
+    let docs_owned: Vec<String> = (0..40)
+        .map(|i| format!("pub fn lazy_widget_{i:02}() {{ /* repeated_widget_alpha_{i:02} */ }}\n"))
+        .collect();
+    input.docs = docs_owned
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let mut d = doc(i as u32, "placeholder", text);
+            d.path = "";
+            d
+        })
+        .collect();
+    let paths: Vec<String> = (0..40).map(|i| format!("src/mod_{i:02}.rs")).collect();
+    for (d, p) in input.docs.iter_mut().zip(&paths) {
+        d.path = p;
+    }
+    input.fields = [
+        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
+        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
+        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
+        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
+        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
+    ];
+    input.graph = ShardGraphInput::default();
+
+    let bytes = write_shard(&input).expect("writes shard");
+    let (at, len) = section(&bytes, SEC_TRIGRAMS | SEC_FLAG_DEFLATED);
+    let raw_len = u64_at(&bytes, at).expect("raw length") as usize;
+    assert!(raw_len > len, "trigrams section must actually be deflated");
+
+    let shard = open(bytes.clone()).expect("opens valid deflated shard");
+    let cloned = shard.clone();
+    assert_eq!(shard.trigram_section_len(), raw_len);
+
+    // Before any trigram query, zero inflated trigram bytes are retained.
+    let heap_before = shard.heap_bytes();
+    let map_before = shard.mapping_identity().1;
+    assert!(shard.trigram_entry_count() > 0);
+    assert_eq!(shard.heap_bytes(), heap_before);
+
+    // First trigram query inflates once and caches on the shared OnceLock.
+    let query = extract_trigram_query("repeated_widget_alpha", true, true).expect("query");
+    let cands_a = shard.trigram_candidates(&query).expect("candidates");
+    assert_eq!(cands_a.len(), 40);
+    let heap_after = shard.heap_bytes();
+    let map_after = shard.mapping_identity().1;
+    assert_eq!(heap_after - heap_before, raw_len);
+    assert_eq!(map_after - map_before, raw_len);
+
+    // Clone shares the exact same materialized buffer with no extra bytes.
+    let cands_b = cloned.trigram_candidates(&query).expect("cloned candidates");
+    assert_eq!(cands_b, cands_a);
+    assert_eq!(cloned.heap_bytes(), heap_after);
+
+    // Unpacking and corrupting a trigram posting byte inside the deflated section is still rejected at open.
+    let unpacked = unpack(bytes, SEC_TRIGRAMS);
+    let (tg_off, tg_len) = section(&unpacked, SEC_TRIGRAMS);
+    let mut raw_tg = unpacked[tg_off..tg_off + tg_len].to_vec();
+    let postings_off = usize_at(&raw_tg, 16).expect("postings offset");
+    raw_tg[postings_off] = 0xff;
+    let recompressed = miniz_oxide::deflate::compress_to_vec(&raw_tg, 1);
+    let entry = HEADER_FIXED_LEN + SECTIONS.iter().position(|&s| s == SEC_TRIGRAMS).unwrap() * DIR_ENTRY_LEN;
+    let mut bad = unpacked[..unpacked.len() - DIGEST_LEN].to_vec();
+    let start = bad.len().next_multiple_of(SECTION_ALIGN);
+    bad.resize(start, 0);
+    bad.extend_from_slice(&(raw_tg.len() as u64).to_le_bytes());
+    bad.extend_from_slice(&recompressed);
+    let bad_len = 8 + recompressed.len();
+    bad.resize(bad.len() + DIGEST_LEN, 0);
+    put_u32(&mut bad, entry, SEC_TRIGRAMS | SEC_FLAG_DEFLATED);
+    bad[entry + 4..entry + 12].copy_from_slice(&(start as u64).to_le_bytes());
+    bad[entry + 12..entry + 20].copy_from_slice(&(bad_len as u64).to_le_bytes());
+    reseal(&mut bad);
+    assert!(open(bad).is_none(), "corrupted deflated trigram postings must be rejected at open");
+}

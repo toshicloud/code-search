@@ -116,11 +116,13 @@ fn global_cache() -> &'static Mutex<TreeLru> {
     CACHE.get_or_init(|| Mutex::new(TreeLru::new()))
 }
 
-/// Look up `(sha256(content), lang)` in the bounded parse cache, falling back to `parse_fn` outside
-/// the cache lock on a miss and caching only successful parses within [`MAX_SINGLE_FILE_BYTES`].
-pub(super) fn parse_cached(
+/// Look up `(sha256, lang)` in the bounded parse cache, reusing `precomputed_sha256` when supplied
+/// instead of re-hashing `content`, falling back to `parse_fn` outside the cache lock on a miss,
+/// and caching only successful parses within [`MAX_SINGLE_FILE_BYTES`].
+pub(super) fn parse_cached_with_hash(
     lang: AstLang,
     content: &str,
+    precomputed_sha256: Option<[u8; 32]>,
     parse_fn: impl FnOnce() -> Option<Tree>,
 ) -> Option<Tree> {
     if content.len() > MAX_SINGLE_FILE_BYTES {
@@ -128,7 +130,8 @@ pub(super) fn parse_cached(
         TEST_MISSES.fetch_add(1, Ordering::Relaxed);
         return parse_fn();
     }
-    let key = (sha256_bytes(content.as_bytes()), lang);
+    let digest = precomputed_sha256.unwrap_or_else(|| sha256_bytes(content.as_bytes()));
+    let key = (digest, lang);
     if let Some(tree) = global_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -146,6 +149,16 @@ pub(super) fn parse_cached(
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key, content.len(), tree.clone());
     Some(tree)
+}
+
+/// Look up `(sha256(content), lang)` in the bounded parse cache, falling back to `parse_fn` outside
+/// the cache lock on a miss and caching only successful parses within [`MAX_SINGLE_FILE_BYTES`].
+pub(super) fn parse_cached(
+    lang: AstLang,
+    content: &str,
+    parse_fn: impl FnOnce() -> Option<Tree>,
+) -> Option<Tree> {
+    parse_cached_with_hash(lang, content, None, parse_fn)
 }
 
 #[cfg(test)]
@@ -296,5 +309,33 @@ mod tests {
         assert_eq!(ts_parses, 1);
         assert_eq!(entry_hits_for_test(AstLang::JavaScript, shared), Some(1));
         assert_eq!(entry_hits_for_test(AstLang::TypeScript, shared), Some(1));
+    }
+
+    #[test]
+    fn parse_cached_with_hash_reuses_same_entry_as_computed_hash() {
+        let src = "pub fn precomputed_hash_cache_entry_7419() -> u32 { 7 }\n";
+        let digest = sha256_bytes(src.as_bytes());
+        let mut parses = 0usize;
+        let run = |hash: Option<[u8; 32]>, count: &mut usize| {
+            parse_cached_with_hash(AstLang::Rust, src, hash, || {
+                *count += 1;
+                Some(parse_rust(src))
+            })
+            .unwrap()
+        };
+
+        let first = run(Some(digest), &mut parses);
+        assert_eq!(parses, 1);
+        assert_eq!(entry_hits_for_test(AstLang::Rust, src), Some(0));
+
+        let second = run(None, &mut parses);
+        assert_eq!(parses, 1);
+        assert_eq!(entry_hits_for_test(AstLang::Rust, src), Some(1));
+
+        let third = run(Some(digest), &mut parses);
+        assert_eq!(parses, 1);
+        assert_eq!(entry_hits_for_test(AstLang::Rust, src), Some(2));
+        assert_eq!(first.root_node().kind(), second.root_node().kind());
+        assert_eq!(second.root_node().kind(), third.root_node().kind());
     }
 }

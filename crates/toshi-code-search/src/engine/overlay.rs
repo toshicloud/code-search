@@ -212,11 +212,15 @@ impl<'a> DocRef<'a> {
         }
     }
 
-    pub(super) fn content(self) -> Cow<'a, str> {
+    pub(super) fn content_opt(self) -> Option<Cow<'a, str>> {
         match self {
-            Self::Delta(doc) => doc.content.as_cow(),
-            Self::Base(base, id) => base.shard.content(id).unwrap_or_default(),
+            Self::Delta(doc) => Some(doc.content.as_cow()),
+            Self::Base(base, id) => base.shard.content(id),
         }
+    }
+
+    pub(super) fn content(self) -> Cow<'a, str> {
+        self.content_opt().unwrap_or_default()
     }
 
     pub(super) fn content_arc(self) -> Option<Arc<str>> {
@@ -605,6 +609,7 @@ impl CodeSearchIndex {
         self.doc_header_index = FieldIndex::default();
         self.body_index = FieldIndex::default();
         self.graph = CallGraph::default();
+        self.bump_content_version();
         true
     }
 
@@ -722,6 +727,7 @@ impl CodeSearchIndex {
                 return None;
             }
             self.base = Some(base);
+            self.bump_content_version();
             return Some((matched_paths, live_base_bytes, key.clone()));
         }
         None
@@ -745,6 +751,7 @@ impl CodeSearchIndex {
             return false;
         }
         self.base = Some(BaseLayer::new(shard));
+        self.bump_content_version();
         true
     }
 
