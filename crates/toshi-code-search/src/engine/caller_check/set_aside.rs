@@ -99,7 +99,9 @@ pub(super) fn extract_target_sig_with_parser(
 ) -> (TargetSig, Option<Tree>) {
     if symbol.kind != SymbolKind::Function || content.len() > MAX_PARSE_BYTES { return (TargetSig::default(), None); }
     let Some(lang) = AstLang::from_path(path) else { return (TargetSig::default(), None) };
-    let Some(tree) = parser.set_language(&lang.grammar()).ok().and_then(|()| parser.parse(content, None)) else {
+    let Some(tree) = super::parse_cache::parse_cached(lang, content, || {
+        parser.set_language(&lang.grammar()).ok().and_then(|()| parser.parse(content, None))
+    }) else {
         return (TargetSig::default(), None);
     };
     let ctx = Ctx { src: content.as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };

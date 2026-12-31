@@ -29,6 +29,8 @@ use super::CodeSearchIndex;
 mod candidates;
 #[path = "caller_check/multilevel.rs"]
 pub mod multilevel;
+#[path = "caller_check/parse_cache.rs"]
+mod parse_cache;
 #[cfg(test)]
 #[path = "caller_check/census_tests.rs"]
 mod census_tests;
@@ -315,12 +317,14 @@ struct ScanParser {
 
 impl ScanParser {
     fn parse(&mut self, lang: AstLang, content: &str) -> Option<Tree> {
-        if self.last_lang != Some(lang) {
-            self.last_lang = None;
-            self.inner.set_language(&lang.grammar()).ok()?;
-            self.last_lang = Some(lang);
-        }
-        self.inner.parse(content, None)
+        parse_cache::parse_cached(lang, content, || {
+            if self.last_lang != Some(lang) {
+                self.last_lang = None;
+                self.inner.set_language(&lang.grammar()).ok()?;
+                self.last_lang = Some(lang);
+            }
+            self.inner.parse(content, None)
+        })
     }
 }
 
