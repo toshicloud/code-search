@@ -334,7 +334,7 @@ impl DiskShardStore {
 
     /// Expire unused shards and abandoned writes before enforcing both LRU caps, never dropping `keep`.
     fn prune(&self, dir: &OwnedFd, keep: &CStr) {
-        let Some(_lock) = LineageLock::acquire(&self.root) else {
+        let Some(_lock) = LineageLock::acquire_exclusive(&self.root) else {
             return;
         };
         let referenced = crate::disk::shard_lineage::all_referenced_shards(&self.root);
@@ -430,6 +430,27 @@ impl IndexShardStore for DiskShardStore {
         Some(self.share_loaded(key, read_shard(file, meta)?))
     }
 
+    fn load_shard_prefix(&self, key: &str) -> Option<ShardBytes> {
+        let name = shard_name(key)?;
+        let dir = self.shards_dir(false)?;
+        #[cfg(unix)]
+        let held = self.live_shard(key);
+        let Some((file, meta)) = open_shard(&dir, &name) else {
+            #[cfg(unix)]
+            if let Some(live) = held {
+                self.forget_stale(key, &live);
+            }
+            return None;
+        };
+        #[cfg(unix)]
+        if let Some(live) = held
+            && live.matches((meta.dev(), meta.ino()), meta.len())
+        {
+            return Some(live);
+        }
+        read_shard_prefix(file, meta)
+    }
+
     fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_SHARD_BYTES {
             return None;
@@ -444,7 +465,7 @@ impl IndexShardStore for DiskShardStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
-        if deferred && let Some(_lock) = LineageLock::acquire(&self.root) {
+        if deferred && let Some(_lock) = LineageLock::acquire_exclusive(&self.root) {
             self.prune_superseded(&[]);
         }
         // The load, through the same folder handle the write landed in.
@@ -462,23 +483,34 @@ impl IndexShardStore for DiskShardStore {
         if !is_valid_hex64(repo_id) {
             return;
         }
-        let Some(_lock) = LineageLock::acquire(&self.root) else {
-            return;
+        let evicted = {
+            let Some(_lock) = LineageLock::acquire_repo(&self.root, repo_id) else {
+                return;
+            };
+            // Another repository may have superseded the shard since store_shard.
+            let Some(dir) = self.shards_dir(false) else {
+                return;
+            };
+            if !stat_at(&dir, &name).is_ok_and(|stat| is_regular(&stat)) {
+                return;
+            }
+            crate::disk::shard_lineage::record_repo_shard_with_limit(
+                &self.root,
+                repo_id,
+                shard_key,
+                self.max_lineage_shards,
+            )
         };
-        // Another repository may have superseded the shard since store_shard.
-        let Some(dir) = self.shards_dir(false) else {
-            return;
-        };
-        if !stat_at(&dir, &name).is_ok_and(|stat| is_regular(&stat)) {
-            return;
+        let has_deferred = !self
+            .pending_prune
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if (!evicted.is_empty() || has_deferred)
+            && let Some(_lock) = LineageLock::acquire_exclusive(&self.root)
+        {
+            self.prune_superseded(&evicted);
         }
-        let evicted = crate::disk::shard_lineage::record_repo_shard_with_limit(
-            &self.root,
-            repo_id,
-            shard_key,
-            self.max_lineage_shards,
-        );
-        self.prune_superseded(&evicted);
     }
 
     fn repo_shards(&self, repo_id: &str) -> Vec<String> {
@@ -552,6 +584,42 @@ fn open_shard(dir: &OwnedFd, name: &CStr) -> Option<(File, Metadata)> {
         let _ = file.set_modified(now);
     }
     Some((file, meta))
+}
+
+/// Read only the header + `SEC_PATHS`/`SEC_DOCS` prefix of an immutable shard without loading or
+/// decompressing search sections. Any truncation or format error is a clean `None`.
+#[cfg(unix)]
+fn read_shard_prefix(file: File, meta: Metadata) -> Option<ShardBytes> {
+    let mut header = [0u8; toshi_code_search::ImmutableShard::HEADER_LEN];
+    if meta.len() < header.len() as u64 {
+        return None;
+    }
+    file.read_exact_at(&mut header, 0).ok()?;
+    let prefix_end = toshi_code_search::ImmutableShard::prefix_len(&header, meta.len())?;
+    let mut bytes = vec![0u8; prefix_end];
+    bytes[..header.len()].copy_from_slice(&header);
+    if prefix_end > header.len() {
+        file.read_exact_at(&mut bytes[header.len()..], header.len() as u64)
+            .ok()?;
+    }
+    Some(Arc::new(bytes))
+}
+
+#[cfg(not(unix))]
+fn read_shard_prefix(mut file: File, meta: Metadata) -> Option<ShardBytes> {
+    use std::io::Read;
+    let mut header = [0u8; toshi_code_search::ImmutableShard::HEADER_LEN];
+    if meta.len() < header.len() as u64 {
+        return None;
+    }
+    file.read_exact(&mut header).ok()?;
+    let prefix_end = toshi_code_search::ImmutableShard::prefix_len(&header, meta.len())?;
+    let mut bytes = vec![0u8; prefix_end];
+    bytes[..header.len()].copy_from_slice(&header);
+    if prefix_end > header.len() {
+        file.read_exact(&mut bytes[header.len()..]).ok()?;
+    }
+    Some(Arc::new(bytes))
 }
 
 /// An owned snapshot survives even an external truncate. A short pread is a clean miss.

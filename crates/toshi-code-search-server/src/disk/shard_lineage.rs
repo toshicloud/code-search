@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use crate::workspace::parse_cache::is_valid_hex64;
@@ -16,7 +16,7 @@ use crate::disk::parse_cache::CacheRoot;
 use crate::disk::safe_fs::{
     FILE_MODE, TMP_PREFIX, is_regular, list_dir, mtime_of, stat_at, sub_dir, write_atomic_capped,
 };
-use crate::disk::{OPEN_FILE, OPEN_FOLDER, open_at};
+use crate::disk::{OPEN_FILE, open_at};
 
 /// Maximum recent shard keys remembered per repository lineage id.
 pub(crate) const MAX_LINEAGE_SHARDS: usize = 4;
@@ -27,67 +27,273 @@ const MAX_LINEAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Folder below `<cache>/shards` holding lineage metadata.
 const LINEAGE_DIR: &str = "lineage";
 const SHARDS_DIR: &str = "shards";
-static LINEAGE_MUTEX: Mutex<()> = Mutex::new(());
 
-/// Serialize publication and the reference scan through unlink, across all repositories.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RootLockKey(libc::dev_t, libc::ino_t);
+
+#[cfg(not(unix))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RootLockKey(std::path::PathBuf);
+
+#[derive(Default)]
+struct RwGateState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+}
+
+/// Owned reader-writer lock backed by an [`Arc`], keyed per cache root so unrelated stores never
+/// contend in-process.
+#[derive(Default)]
+struct RwGate {
+    state: Mutex<RwGateState>,
+    cvar: Condvar,
+}
+
+struct RwReadGuard(Arc<RwGate>);
+
+struct RwWriteGuard(Arc<RwGate>);
+
+impl RwGate {
+    fn read(self: Arc<Self>) -> RwReadGuard {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.writer || state.waiting_writers > 0 {
+            state = self
+                .cvar
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.readers += 1;
+        drop(state);
+        RwReadGuard(self)
+    }
+
+    fn write(self: Arc<Self>) -> RwWriteGuard {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiting_writers += 1;
+        while state.writer || state.readers > 0 {
+            state = self
+                .cvar
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.waiting_writers -= 1;
+        state.writer = true;
+        drop(state);
+        RwWriteGuard(self)
+    }
+}
+
+impl Drop for RwReadGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.readers -= 1;
+        if state.readers == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for RwWriteGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.writer = false;
+        self.0.cvar.notify_all();
+    }
+}
+
+/// Owned per-`repo_id` exclusive lock backed by an [`Arc`].
+#[derive(Default)]
+struct ExclusiveGate {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+struct ExclusiveGuard(Arc<ExclusiveGate>);
+
+impl ExclusiveGate {
+    fn lock(self: Arc<Self>) -> ExclusiveGuard {
+        let mut locked = self.locked.lock().unwrap_or_else(PoisonError::into_inner);
+        while *locked {
+            locked = self
+                .cvar
+                .wait(locked)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *locked = true;
+        drop(locked);
+        ExclusiveGuard(self)
+    }
+}
+
+impl Drop for ExclusiveGuard {
+    fn drop(&mut self) {
+        let mut locked = self.0.locked.lock().unwrap_or_else(PoisonError::into_inner);
+        *locked = false;
+        self.0.cvar.notify_one();
+    }
+}
+
+fn shards_gate(key: &RootLockKey) -> Arc<RwGate> {
+    static GATES: OnceLock<Mutex<HashMap<RootLockKey, Weak<RwGate>>>> = OnceLock::new();
+    let mut map = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let gate = Arc::new(RwGate::default());
+    map.insert(key.clone(), Arc::downgrade(&gate));
+    gate
+}
+
+type RepoGateMap = HashMap<(RootLockKey, String), Weak<ExclusiveGate>>;
+
+fn repo_gate(root: RootLockKey, repo_id: &str) -> Arc<ExclusiveGate> {
+    static GATES: OnceLock<Mutex<RepoGateMap>> = OnceLock::new();
+    let mut map = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = (root, repo_id.to_owned());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let gate = Arc::new(ExclusiveGate::default());
+    map.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+#[cfg(unix)]
+fn root_lock_key(shards: &OwnedFd) -> Option<RootLockKey> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `shards` is a valid open directory descriptor and `stat` is a valid out-pointer.
+    if unsafe { libc::fstat(shards.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Some(RootLockKey(stat.st_dev, stat.st_ino))
+}
+
+#[cfg(not(unix))]
+fn root_lock_key(root: &CacheRoot) -> Option<RootLockKey> {
+    Some(RootLockKey(root.path().to_path_buf()))
+}
+
+enum ShardsGateGuard {
+    Read(#[allow(dead_code)] RwReadGuard),
+    Write(#[allow(dead_code)] RwWriteGuard),
+}
+
+/// Coordinates lineage writes and shard pruning with a strict single lock order (`shards` store lock
+/// before any per-`repo_id` lock, never inverted):
+/// - [`Self::acquire_repo`] takes a shared `shards` lock and an exclusive per-`repo_id` lock, allowing
+///   unrelated repositories to publish concurrently while blocking pruning until the write commits.
+/// - [`Self::acquire_exclusive`] takes an exclusive `shards` lock for pruning so `all_referenced_shards`
+///   observes every committed lineage file atomically.
 pub(crate) struct LineageLock {
+    // Fields drop in declaration order: release inner per-repo locks before outer shards locks.
     #[cfg(unix)]
-    _lineage: Option<File>,
+    _repo_file: Option<File>,
+    _repo_gate: Option<ExclusiveGuard>,
     #[cfg(unix)]
     _shards: OwnedFd,
-    _guard: MutexGuard<'static, ()>,
+    _shards_gate: ShardsGateGuard,
 }
 
 impl LineageLock {
-    pub(crate) fn acquire(root: &CacheRoot) -> Option<Self> {
-        let guard = LINEAGE_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(unix)]
-        let shards = sub_dir(&root.open(true)?, SHARDS_DIR, true)?;
-        // Pruning runs on every shard write, including before the first lineage exists. Lock the
-        // parent through creation so these writes don't need to create a lineage directory.
-        #[cfg(unix)]
-        if !lock_exclusive(&shards) {
+    /// Acquire shared store exclusion plus exclusive per-`repo_id` exclusion for recording lineage
+    /// entries or flushing `oid-map-<repo_id>.json`.
+    pub(crate) fn acquire_repo(root: &CacheRoot, repo_id: &str) -> Option<Self> {
+        if !is_valid_hex64(repo_id) {
             return None;
         }
         #[cfg(unix)]
-        let lineage = match open_at(shards.as_raw_fd(), OsStr::new(LINEAGE_DIR), OPEN_FOLDER) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return None,
-            Ok(dir) => {
-                // Also coordinate with writers using the original lock file.
-                let flags = libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-                // SAFETY: the directory is open and the name is a NUL-terminated constant.
-                let fd = unsafe {
-                    libc::openat(dir.as_raw_fd(), c".lineage.lock".as_ptr(), flags, FILE_MODE)
-                };
-                if fd < 0 {
-                    return None;
-                }
-                // SAFETY: the successful open returned an unowned descriptor.
-                let file = unsafe { File::from_raw_fd(fd) };
-                if !file.metadata().ok()?.is_file() {
-                    return None;
-                }
-                if !lock_exclusive(&file) {
-                    return None;
-                }
-                Some(file)
+        let shards = sub_dir(&root.open(true)?, SHARDS_DIR, true)?;
+        #[cfg(unix)]
+        let root_key = root_lock_key(&shards)?;
+        #[cfg(not(unix))]
+        let root_key = root_lock_key(root)?;
+
+        let shards_gate = ShardsGateGuard::Read(shards_gate(&root_key).read());
+        #[cfg(unix)]
+        if !flock_op(&shards, libc::LOCK_SH) {
+            return None;
+        }
+        let repo_guard = repo_gate(root_key, repo_id).lock();
+        #[cfg(unix)]
+        let repo_file = {
+            let dir = sub_dir(&shards, LINEAGE_DIR, true)?;
+            let name = CString::new(format!(".lineage-{repo_id}.lock")).ok()?;
+            let flags = libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, FILE_MODE) };
+            if fd < 0 {
+                return None;
             }
+            // SAFETY: the successful `openat` returned an owned file descriptor.
+            let file = unsafe { File::from_raw_fd(fd) };
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            if !flock_op(&file, libc::LOCK_EX) {
+                return None;
+            }
+            Some(file)
         };
         Some(Self {
             #[cfg(unix)]
-            _lineage: lineage,
+            _repo_file: repo_file,
+            _repo_gate: Some(repo_guard),
             #[cfg(unix)]
             _shards: shards,
-            _guard: guard,
+            _shards_gate: shards_gate,
+        })
+    }
+
+    /// Acquire exclusive store-wide exclusion for shard pruning and superseded-shard unlinks.
+    pub(crate) fn acquire_exclusive(root: &CacheRoot) -> Option<Self> {
+        #[cfg(unix)]
+        let shards = sub_dir(&root.open(true)?, SHARDS_DIR, true)?;
+        #[cfg(unix)]
+        let root_key = root_lock_key(&shards)?;
+        #[cfg(not(unix))]
+        let root_key = root_lock_key(root)?;
+
+        // Pruning runs on every shard write, including before the first lineage exists. Lock the
+        // `shards` directory directly without creating a `lineage` subdirectory.
+        let shards_gate = ShardsGateGuard::Write(shards_gate(&root_key).write());
+        #[cfg(unix)]
+        if !flock_op(&shards, libc::LOCK_EX) {
+            return None;
+        }
+        Some(Self {
+            #[cfg(unix)]
+            _repo_file: None,
+            _repo_gate: None,
+            #[cfg(unix)]
+            _shards: shards,
+            _shards_gate: shards_gate,
         })
     }
 }
 
 #[cfg(unix)]
-fn lock_exclusive(fd: &impl AsRawFd) -> bool {
-    // SAFETY: the guard owns the descriptor; closing it releases the lock.
-    unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX) == 0 }
+fn flock_op(fd: &impl AsRawFd, op: libc::c_int) -> bool {
+    loop {
+        // SAFETY: the guard owns the descriptor; closing it releases the lock.
+        if unsafe { libc::flock(fd.as_raw_fd(), op) } == 0 {
+            return true;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 /// Load the recent `TSHCS001` shard keys recorded for `repo_id`, most recent first. Creates nothing on disk.
@@ -272,7 +478,7 @@ impl OidShaMap {
         if self.dirty.is_empty() || !is_valid_hex64(repo_id) {
             return;
         }
-        let Some(_lock) = LineageLock::acquire(root) else {
+        let Some(_lock) = LineageLock::acquire_repo(root, repo_id) else {
             return;
         };
         let Some(dir) = open_lineage_dir(root, true) else {

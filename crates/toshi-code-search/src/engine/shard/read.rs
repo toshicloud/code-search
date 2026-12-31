@@ -2,6 +2,7 @@
 //! once on open so no later read can run off its section or hand out text that is no UTF-8.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::sha256::sha256_bytes;
@@ -9,6 +10,7 @@ use crate::sha256::sha256_bytes;
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::inflate_bytes_bounded;
 use super::super::doc_class::DocClass;
+use super::super::ingest_guard::is_denied_secret_path;
 use super::super::intern::TermInterner;
 use super::super::symbols::SymbolDef;
 use super::content_cache::ExternalContent;
@@ -120,6 +122,7 @@ struct Field {
 }
 
 type HashTexts = OnceLock<Box<[OnceLock<Box<str>>]>>;
+type SectionRanges = [(usize, usize, bool); SECTIONS.len()];
 
 /// The searchable sections always use section-relative offsets, whether mapped or inflated.
 #[derive(Clone)]
@@ -252,6 +255,145 @@ impl<'a> ShardDoc<'a> {
 }
 
 impl ImmutableShard {
+    /// Byte length of the fixed shard header and section directory (`MAGIC` through all section entries).
+    pub const HEADER_LEN: usize = HEADER_LEN;
+
+    /// Byte length of the leading prefix (`0..max(paths_end, docs_end)`) needed to score overlap for a shard of
+    /// total size `file_len` without reading or inflating search sections. Returns `None` if `header` fails magic,
+    /// version, section count, alignment, deflate, non-overlap, or `file_len` bounds checks.
+    pub fn prefix_len(header: &[u8], file_len: u64) -> Option<usize> {
+        let body_len = usize::try_from(file_len.checked_sub(DIGEST_LEN as u64)?).ok()?;
+        if body_len < HEADER_LEN {
+            return None;
+        }
+        let (_, ranges) = Self::parse_header_directory(header, Some(body_len))?;
+        let [paths, docs, ..] = ranges;
+        Some((paths.0 + paths.1).max(docs.0 + docs.1))
+    }
+
+    /// Score overlap against `live_files` using only the shard header, [`SEC_PATHS`], and [`SEC_DOCS`] (no full
+    /// SHA-256 verification, no decompression, and no trigram/graph parsing). Returns `Some((matched, tombstones))`
+    /// when the prefix is structurally valid, has at least `min_files` docs, obeys `allow_external` and secret-path
+    /// rules, and reaches `>= 70%` overlap.
+    pub(crate) fn score_overlap_prefix(
+        bytes: &[u8],
+        live_files: &BTreeMap<String, Option<String>>,
+        min_files: usize,
+        allow_external: bool,
+    ) -> Option<(usize, usize)> {
+        let eligible_live = live_files.keys().filter(|p| !is_denied_secret_path(p)).count();
+        Self::score_overlap_prefix_with_eligible(bytes, live_files, eligible_live, min_files, allow_external)
+            .map(|(matched, tombstones, _)| (matched, tombstones))
+    }
+
+    /// Like [`Self::score_overlap_prefix`], taking precomputed `eligible_live` and also reporting whether `bytes`
+    /// already covers the full shard through its trailing digest (so callers can avoid a second store read).
+    pub(crate) fn score_overlap_prefix_with_eligible(
+        bytes: &[u8],
+        live_files: &BTreeMap<String, Option<String>>,
+        eligible_live: usize,
+        min_files: usize,
+        allow_external: bool,
+    ) -> Option<(usize, usize, bool)> {
+        if eligible_live == 0 {
+            return None;
+        }
+        let (doc_count, ranges) = Self::parse_header_directory(bytes, None)?;
+        if doc_count < min_files {
+            return None;
+        }
+        let [paths, docs, ..] = ranges;
+        let paths_end = paths.0 + paths.1;
+        let docs_end = docs.0 + docs.1;
+        if paths_end > bytes.len() || docs_end > bytes.len() {
+            return None;
+        }
+        let paths_buf = paths.0.checked_add(doc_count.checked_add(1)?.checked_mul(4)?)?;
+        let paths = Strings::open(bytes, doc_count, paths.0, paths_buf, paths_end.checked_sub(paths_buf)?)?;
+        let records_len = doc_count.checked_mul(DOC_RECORD_LEN)?;
+        if records_len > docs.1 {
+            return None;
+        }
+        let custom_hashes = docs.0 + records_len..docs_end;
+        let denom = eligible_live.max(doc_count);
+        let mut matched = 0usize;
+        let mut tail_len = 0usize;
+        let mut prev_path: Option<&str> = None;
+        for id in 0..doc_count {
+            let path = paths.get(bytes, id)?;
+            if prev_path.is_some_and(|prev| prev >= path) || is_denied_secret_path(path) {
+                return None;
+            }
+            prev_path = Some(path);
+            let record = Self::parse_doc_record(bytes, docs.0, custom_hashes.clone(), id)?;
+            if let Some(text) = record.sha256_ascii {
+                if u32_at(bytes, docs.0 + id * DOC_RECORD_LEN).map(|off| off as usize) != Some(tail_len) {
+                    return None;
+                }
+                tail_len += text.len();
+            }
+            if record.content_external && (!allow_external || record.content_off != 0 || record.content_len != 0) {
+                return None;
+            }
+            if live_files
+                .get(path)
+                .and_then(Option::as_deref)
+                .is_some_and(|hex| record.matches_sha256_hex(hex))
+            {
+                matched += 1;
+            }
+            let remaining = doc_count - 1 - id;
+            if matched.saturating_add(remaining).saturating_mul(10) < denom.saturating_mul(7) {
+                return None;
+            }
+        }
+        if tail_len != custom_hashes.len() || matched.saturating_mul(10) < denom.saturating_mul(7) {
+            return None;
+        }
+        let max_section_end = ranges.iter().map(|&(off, len, _)| off + len).max().unwrap_or(HEADER_LEN);
+        let is_full = max_section_end.checked_add(DIGEST_LEN).is_some_and(|min_len| bytes.len() >= min_len);
+        Some((matched, doc_count.saturating_sub(matched), is_full))
+    }
+
+    fn parse_header_directory(data: &[u8], max_end: Option<usize>) -> Option<(usize, SectionRanges)> {
+        if data.len() < HEADER_LEN
+            || data[..8] != *MAGIC
+            || u32_at(data, 8)? != VERSION
+            || u32_at(data, 16)? as usize != SECTIONS.len()
+        {
+            return None;
+        }
+        let doc_count = u32_at(data, 12)? as usize;
+        if doc_count > MAX_ADDRESS {
+            return None;
+        }
+        let mut ranges = [(0usize, 0usize, false); SECTIONS.len()];
+        let mut seen = [false; SECTIONS.len()];
+        for at in 0..SECTIONS.len() {
+            let entry = HEADER_FIXED_LEN + at * DIR_ENTRY_LEN;
+            let entry_id = u32_at(data, entry)?;
+            let raw_id = entry_id & !SEC_FLAG_DEFLATED;
+            let is_deflated = entry_id & SEC_FLAG_DEFLATED != 0;
+            if is_deflated && !can_deflate(raw_id) {
+                return None;
+            }
+            let slot = SECTIONS.iter().position(|&id| id == raw_id)?;
+            let (off, len) = (usize_at(data, entry + 4)?, usize_at(data, entry + 12)?);
+            let end = off.checked_add(len)?;
+            if seen[slot] || off < HEADER_LEN || off % SECTION_ALIGN != 0 || max_end.is_some_and(|limit| end > limit) {
+                return None;
+            }
+            seen[slot] = true;
+            ranges[slot] = (off, len, is_deflated);
+        }
+        let mut sorted = ranges;
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return None;
+        }
+        Some((doc_count, ranges))
+    }
+
     /// Always verify the seal and every trigram posting on a persisted shard.
     pub(crate) fn open(bytes: ShardBytes) -> Option<Self> {
         let data: &[u8] = AsRef::<[u8]>::as_ref(&*bytes);
@@ -277,36 +419,7 @@ impl ImmutableShard {
             return None;
         }
         let data = &data[..body_len];
-        if data[..8] != *MAGIC || u32_at(data, 8)? != VERSION || u32_at(data, 16)? as usize != SECTIONS.len() {
-            return None;
-        }
-        let doc_count = u32_at(data, 12)? as usize;
-        if doc_count > MAX_ADDRESS {
-            return None;
-        }
-        let mut ranges = [(0usize, 0usize, false); SECTIONS.len()];
-        let mut seen = [false; SECTIONS.len()];
-        for at in 0..SECTIONS.len() {
-            let entry = HEADER_FIXED_LEN + at * DIR_ENTRY_LEN;
-            let entry_id = u32_at(data, entry)?;
-            let raw_id = entry_id & !SEC_FLAG_DEFLATED;
-            let is_deflated = entry_id & SEC_FLAG_DEFLATED != 0;
-            if is_deflated && !can_deflate(raw_id) {
-                return None;
-            }
-            let slot = SECTIONS.iter().position(|&id| id == raw_id)?;
-            let (off, len) = (usize_at(data, entry + 4)?, usize_at(data, entry + 12)?);
-            if seen[slot] || off < HEADER_LEN || off % SECTION_ALIGN != 0 || off.checked_add(len)? > body_len {
-                return None;
-            }
-            seen[slot] = true;
-            ranges[slot] = (off, len, is_deflated);
-        }
-        let mut sorted = ranges;
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
-            return None;
-        }
+        let (doc_count, ranges) = Self::parse_header_directory(data, Some(body_len))?;
         let [paths, docs, syms, content, terms, fields, graph, trigrams, edges] = ranges;
 
         let paths_buf = paths.0.checked_add(doc_count.checked_add(1)?.checked_mul(4)?)?;
@@ -526,7 +639,16 @@ impl ImmutableShard {
         if doc as usize >= self.doc_count {
             return None;
         }
-        let record = slice_at(self.data(), self.docs + doc as usize * DOC_RECORD_LEN, DOC_RECORD_LEN)?;
+        Self::parse_doc_record(self.data(), self.docs, self.custom_hashes.clone(), doc as usize)
+    }
+
+    fn parse_doc_record(
+        data: &[u8],
+        docs: usize,
+        custom_hashes: std::ops::Range<usize>,
+        doc: usize,
+    ) -> Option<ShardDoc<'_>> {
+        let record = slice_at(data, docs + doc * DOC_RECORD_LEN, DOC_RECORD_LEN)?;
         let mut at = 32;
         let mut next = |width: usize| {
             let value = if width == 8 { usize_at(record, at) } else { u32_at(record, at).map(|v| v as usize) };
@@ -553,7 +675,7 @@ impl ImmutableShard {
             if len > MAX_CUSTOM_HASH_LEN || raw[8..] != [0; 24] {
                 return None;
             }
-            let text = slice_at(&self.data()[self.custom_hashes.clone()], off, len)?;
+            let text = slice_at(&data[custom_hashes], off, len)?;
             if text.contains(&0) {
                 return None;
             }
