@@ -1252,9 +1252,10 @@ done
             ..ClientConfig::default()
         };
         let start = Instant::now();
+        let bin6 = bin.clone();
         let client6 = CodeSearchClient::new_with_socket(
-            move || Some(bin.clone()),
-            fast_cfg,
+            move || Some(bin6.clone()),
+            fast_cfg.clone(),
             SpawnLimits::default(),
             Some(hang_sock),
         );
@@ -1270,5 +1271,53 @@ done
         );
         let _ = stop_tx.send(());
         hang_thread.join().unwrap();
+
+        // Case 7: slow-drip peer sending 1 byte every 50ms must not extend a 200ms ping_timeout.
+        let drip_dir = folder.0.join("dr");
+        fs::create_dir(&drip_dir).unwrap();
+        fs::set_permissions(&drip_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let drip_sock = drip_dir.join("v1.sock");
+        let drip_token = "f".repeat(64);
+        write_test_token(&drip_sock, &drip_token);
+        let drip_listener = UnixListener::bind(&drip_sock).unwrap();
+        fs::set_permissions(&drip_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let drip_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = drip_listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                // Drip 1 byte every 50ms (>3s total if allowed to finish).
+                let payload = format!(
+                    "{{\"id\":1,\"result\":{{\"ok\":true,\"version\":\"{}\",\"protocol\":2,\"token\":\"{}\"}}}}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    drip_token
+                );
+                for byte in payload.as_bytes() {
+                    if stream.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let drip_start = Instant::now();
+        let client7 = CodeSearchClient::new_with_socket(
+            move || Some(bin.clone()),
+            fast_cfg,
+            SpawnLimits::default(),
+            Some(drip_sock),
+        );
+        let reply7 = client7
+            .search(&search_request("slow-drip"), &|| false)
+            .unwrap();
+        assert_eq!(reply7.text, "stdio-fallback");
+        let drip_elapsed = drip_start.elapsed();
+        client7.shutdown();
+        assert!(
+            drip_elapsed < Duration::from_millis(1200),
+            "slow-drip peer extended ping_timeout: {drip_elapsed:?}"
+        );
+        drip_thread.join().unwrap();
     }
 }

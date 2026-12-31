@@ -159,6 +159,9 @@ pub(crate) fn bind(socket_path: &Path) -> io::Result<BindOutcome> {
 
     let c_sock_name = os_str_to_cstring(file_name)?;
     let c_token_name = suffixed_cstring(file_name, b".token")?;
+    // Validate the socket path and any preexisting token file before mutating anything on disk.
+    check_socket_slot(&dir_fd, &c_sock_name)?;
+    check_existing_token_file(&dir_fd, &c_token_name)?;
     let token = generate_session_token()?;
     let token_id = write_token_file(&dir_fd, file_name, &c_token_name, &token)?;
 
@@ -431,6 +434,78 @@ fn try_lock_exclusive(lock_file: &File) -> io::Result<bool> {
         }
         return Err(err);
     }
+}
+
+fn check_socket_slot(dir_fd: &OwnedFd, c_sock_name: &CStr) -> io::Result<()> {
+    match fstatat_nofollow(dir_fd.as_raw_fd(), c_sock_name) {
+        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to unlink non-socket entry at socket path",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// If `<socket_name>.token` already exists inside `dir_fd`, refuse startup unless it is a
+/// private (`0o600`), same-UID regular file containing only a valid 64-hex-char session token.
+fn check_existing_token_file(dir_fd: &OwnedFd, c_token_name: &CStr) -> io::Result<()> {
+    let st = match fstatat_nofollow(dir_fd.as_raw_fd(), c_token_name) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != current_euid()
+        || (st.st_mode & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to overwrite non-regular or unsafe file at socket token path",
+        ));
+    }
+    if st.st_size != 64 && st.st_size != 65 {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to overwrite unrelated file at socket token path",
+        ));
+    }
+    // SAFETY: `c_token_name` is NUL-terminated and `dir_fd` is our pinned private directory.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_token_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and has no other owner.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let open_st = fstat_fd(file.as_raw_fd())?;
+    if (open_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || stat_id(&open_st) != stat_id(&st)
+        || open_st.st_uid != current_euid()
+        || (open_st.st_mode & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "socket token file changed concurrently",
+        ));
+    }
+    let mut buf = Vec::with_capacity(66);
+    file.take(66).read_to_end(&mut buf)?;
+    let valid_token = (buf.len() == 64 && buf.iter().all(u8::is_ascii_hexdigit))
+        || (buf.len() == 65 && buf[64] == b'\n' && buf[..64].iter().all(u8::is_ascii_hexdigit));
+    if !valid_token {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to overwrite unrelated file at socket token path",
+        ));
+    }
+    Ok(())
 }
 
 fn generate_session_token() -> io::Result<String> {
@@ -775,6 +850,51 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn refuses_unrelated_or_symlink_token_file_without_overwriting() {
+        let dir = TempDir::new("tokguard");
+        let sock = dir.0.join("v1.sock");
+        let tok = dir.0.join("v1.sock.token");
+
+        // 1. Unrelated regular 0600 file at `<sock>.token` must be rejected untouched.
+        fs::write(&tok, b"user-important-data\n").unwrap();
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = match bind(&sock) {
+            Ok(_) => panic!("must refuse unrelated token file"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&tok).unwrap(), b"user-important-data\n");
+        assert!(!sock.exists());
+
+        // 2. World-readable (0644) 64-hex token file must also be rejected untouched.
+        let hex64 = format!("{}\n", "a".repeat(64));
+        fs::write(&tok, &hex64).unwrap();
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(bind(&sock).is_err());
+        assert_eq!(fs::read_to_string(&tok).unwrap(), hex64);
+
+        // 3. Symlink at `<sock>.token` must be rejected untouched.
+        let victim = dir.0.join("victim");
+        fs::write(&victim, b"do-not-clobber").unwrap();
+        fs::remove_file(&tok).unwrap();
+        std::os::unix::fs::symlink(&victim, &tok).unwrap();
+        assert!(bind(&sock).is_err());
+        assert!(fs::symlink_metadata(&tok).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-clobber");
+        fs::remove_file(&tok).unwrap();
+
+        // 4. Valid private (0600) 64-hex token left by a crashed prior daemon may be replaced.
+        fs::write(&tok, &hex64).unwrap();
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let bound = match bind(&sock).expect("valid prior token should be replaceable") {
+            BindOutcome::Bound(bound) => bound,
+            BindOutcome::AlreadyRunning => panic!("unexpected lock contention"),
+        };
+        assert_ne!(bound.token(), "a".repeat(64));
+        drop(bound);
     }
 
     #[test]

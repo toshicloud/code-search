@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::{PROTOCOL_VERSION, RpcResponse, frame, read_responses};
 #[cfg(unix)]
-use crate::protocol::{read_one_response, read_responses_buffered};
+use crate::protocol::{read_one_unix_response_before, read_responses_buffered};
 use crate::{
     Action, ClientConfig, Dispatch, MAX_SOCKET_PATH_BYTES, Pending, QUEUE_SIZE, SpawnLimits, lock,
     next_id,
@@ -383,7 +383,7 @@ impl Connection {
                 Self::spawn_and_connect_unix(bin, config, limits, socket_path, deadline)?
             }
         };
-        Self::attach_unix(stream, dispatch, config, &expected_token, deadline)
+        Self::attach_unix(stream, dispatch, config, &expected_token)
     }
 
     #[cfg(unix)]
@@ -460,14 +460,16 @@ impl Connection {
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
         expected_token: &str,
-        deadline: Instant,
     ) -> io::Result<Self> {
-        let ping_budget = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50))
-            .min(config.ping_timeout);
-        stream.set_read_timeout(Some(ping_budget))?;
-        stream.set_write_timeout(Some(ping_budget))?;
+        let ping_deadline = Instant::now() + config.ping_timeout;
+        let write_budget = ping_deadline.saturating_duration_since(Instant::now());
+        if write_budget.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ping handshake timed out",
+            ));
+        }
+        stream.set_write_timeout(Some(write_budget))?;
 
         let ping = next_id();
         let bytes = frame(ping, "ping", json!({})).expect("fixed ping frame");
@@ -475,7 +477,7 @@ impl Connection {
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut line = Vec::new();
-        let response = read_one_response(&mut reader, &mut line)?;
+        let response = read_one_unix_response_before(&mut reader, &mut line, ping_deadline)?;
         if response.id != ping {
             return Err(io::Error::other(format!(
                 "unexpected {} ping response id",
