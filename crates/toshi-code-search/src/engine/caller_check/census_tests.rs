@@ -121,3 +121,71 @@ fn caller_check_follows_a_default_reexport_to_a_function_value_on_a_sealed_shard
         "{report:?}"
     );
 }
+
+#[test]
+fn caller_check_hits_parse_cache_on_repeat_and_misses_on_content_change() {
+    use super::super::ast::AstLang;
+    use super::parse_cache;
+
+    let def_src = "// unique_caller_parse_cache_test_def_7419\npub fn target_cached_7419(v: usize) -> usize { v + 1 }\n";
+    let caller_a = "// unique_caller_parse_cache_test_a_7419\nfn invoke_a() -> usize { target_cached_7419(1) }\n";
+    let caller_b_v1 = "// unique_caller_parse_cache_test_b1_7419\nfn invoke_b() -> usize { target_cached_7419(2) }\n";
+    let caller_b_v2 = "// unique_caller_parse_cache_test_b2_7419\nfn invoke_b() -> fn(usize) -> usize { target_cached_7419 }\n";
+
+    let mut index = CodeSearchIndex::new();
+    assert!(index.upsert_file("src/def.rs", def_src));
+    assert!(index.upsert_file("src/a.rs", caller_a));
+    assert!(index.upsert_file("src/b.rs", caller_b_v1));
+
+    let symbol = index
+        .symbols_in("src/def.rs")
+        .iter()
+        .find(|s| s.name == "target_cached_7419")
+        .cloned()
+        .expect("definition");
+    let reported = index.symbol_graph(
+        "src/def.rs",
+        &symbol,
+        super::super::graph::GraphCaps::TRACE,
+        |_| true,
+    );
+
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, def_src), None);
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), None);
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v1), None);
+
+    let first = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
+    assert!(first.complete, "{first:?}");
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, def_src), Some(0));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), Some(0));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v1), Some(0));
+
+    let (hits_before, _) = parse_cache::test_stats();
+    let second = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
+    let (hits_after, _) = parse_cache::test_stats();
+    assert_eq!(second, first);
+    assert!(hits_after >= hits_before + 3, "expected >=3 cache hits: {hits_before} -> {hits_after}");
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, def_src), Some(1));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), Some(1));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v1), Some(1));
+
+    // Mutate `src/b.rs` so it takes the symbol as a function value: different SHA-256 must miss and re-parse.
+    assert!(index.upsert_file("src/b.rs", caller_b_v2));
+    let reported_v2 = index.symbol_graph(
+        "src/def.rs",
+        &symbol,
+        super::super::graph::GraphCaps::TRACE,
+        |_| true,
+    );
+    let third = index.caller_check("src/def.rs", &symbol, &reported_v2, |_| true);
+    assert!(!third.complete, "{third:?}");
+    assert!(
+        third.frontier.iter().any(|s| {
+            s.path == "src/b.rs" && s.reason == super::FrontierReason::FunctionValue
+        }),
+        "{third:?}"
+    );
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, def_src), Some(2));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_a), Some(2));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, caller_b_v2), Some(0));
+}

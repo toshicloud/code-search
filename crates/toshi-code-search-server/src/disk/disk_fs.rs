@@ -1,18 +1,21 @@
 //! Read-only disk [`Fs`] for code-search pre-warm walks, confined to a pinned workspace root via `O_NOFOLLOW`.
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::workspace::code_search::DEFAULT_MAX_FILE_BYTES;
-use crate::workspace::pack::fs::{Contents, Fs, Stat, is_not_found};
+use crate::workspace::pack::fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found};
 use crate::workspace::parse_cache::{content_hash, content_hash_hex};
 use crate::workspace::shard_store::ContentBacking;
 use crate::workspace::{FsError, FsErrorKind, ReadPolicy};
@@ -59,6 +62,12 @@ pub struct DiskFs {
     oid_map: Mutex<OidShaMap>,
     /// On a cold walk, let read compute the digest instead of opening the same file twice.
     skip_cold_stat_digest: bool,
+    #[cfg(test)]
+    verify_oid_hits: AtomicUsize,
+    #[cfg(test)]
+    verify_stat_cache_hits: AtomicUsize,
+    #[cfg(test)]
+    verify_fallback_reads: AtomicUsize,
 }
 
 impl Drop for DiskFs {
@@ -100,6 +109,12 @@ impl DiskFs {
             cache_root: None,
             oid_map: Mutex::new(OidShaMap::default()),
             skip_cold_stat_digest: false,
+            #[cfg(test)]
+            verify_oid_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            verify_stat_cache_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            verify_fallback_reads: AtomicUsize::new(0),
         })
     }
 
@@ -135,6 +150,12 @@ impl DiskFs {
             cache_root,
             oid_map: Mutex::new(oid_map),
             skip_cold_stat_digest: false,
+            #[cfg(test)]
+            verify_oid_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            verify_stat_cache_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            verify_fallback_reads: AtomicUsize::new(0),
         }
     }
 
@@ -279,6 +300,25 @@ impl DiskFs {
         bytes: &[u8],
         sha_hex: &str,
     ) {
+        if self.git_index.is_none() {
+            return;
+        }
+        let Some(st_after) = fstat_file(file) else {
+            return;
+        };
+        if !same_stat_identity(st_before, &st_after) {
+            return;
+        }
+        self.record_clean_oid_with_stat(path, &st_after, bytes, sha_hex);
+    }
+
+    fn record_clean_oid_with_stat(
+        &self,
+        path: &str,
+        st_after: &libc::stat,
+        bytes: &[u8],
+        sha_hex: &str,
+    ) {
         let Some(idx) = &self.git_index else { return };
         let Some(rel) = path
             .strip_prefix(self.root.as_str())
@@ -286,13 +326,7 @@ impl DiskFs {
         else {
             return;
         };
-        let Some(st_after) = fstat_file(file) else {
-            return;
-        };
-        if !same_stat_identity(st_before, &st_after) {
-            return;
-        }
-        if let Some((oid_hex, clean_size)) = idx.clean_oid(rel, &st_after)
+        if let Some((oid_hex, clean_size)) = idx.clean_oid(rel, st_after)
             && clean_size == bytes.len() as u64
             && git_blob_oid_matches(bytes, oid_hex)
         {
@@ -300,6 +334,98 @@ impl DiskFs {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(oid_hex, clean_size, sha_hex);
+        }
+    }
+
+    fn read_with_now(&self, path: &str, now_ns: Option<i128>) -> Result<Contents, FsError> {
+        let file = self.open_pinned_file(path)?;
+        let st_before = fstat_file(&file);
+        let mut bytes = Vec::new();
+        (&file)
+            .take(DEFAULT_MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| disk_error(path, &error))?;
+        let digest = if bytes.len() <= DEFAULT_MAX_FILE_BYTES {
+            let sha_bytes = content_hash(&bytes);
+            let sha_hex = hex_encode_32(&sha_bytes);
+            if let Some(st_before) = &st_before
+                && let Some(st_after) = fstat_file(&file)
+                && same_stat_identity(st_before, &st_after)
+            {
+                self.record_clean_oid_with_stat(path, &st_after, &bytes, &sha_hex);
+                if let Some(now_ns) = now_ns {
+                    record_stat_digest_at(&st_after, bytes.len() as u64, sha_bytes, now_ns);
+                }
+            }
+            format!("sha256:{sha_hex}")
+        } else {
+            String::new()
+        };
+        Ok(Contents {
+            bytes,
+            digest,
+            media_type: String::new(),
+        })
+    }
+
+    fn verify_one_digest_at(
+        &self,
+        path: &str,
+        expected: &str,
+        now_ns: Option<i128>,
+    ) -> DigestStatus {
+        let (rel, st) = match self.lstat_pinned(path) {
+            Ok(PinnedStat::Entry(rel, st)) => (rel, st),
+            Ok(PinnedStat::Link(_)) => return DigestStatus::Denied,
+            Err(error) if is_not_found(&error) => return DigestStatus::Missing,
+            Err(error) if is_denied(&error) => return DigestStatus::Denied,
+            Err(_) => return DigestStatus::Drifted,
+        };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return DigestStatus::Denied;
+        }
+        let within_limit =
+            u64::try_from(st.st_size).is_ok_and(|n| n <= DEFAULT_MAX_FILE_BYTES as u64);
+        if within_limit && let Some((expected_hex, expected_bytes)) = parse_sha256_hex(expected) {
+            // Tier 1: `.git/index` + `oid_map` (zero-read for stat-clean tracked files).
+            if let Some(idx) = &self.git_index
+                && let Some((oid_hex, clean_size)) = idx.clean_oid(&rel, &st)
+                && self
+                    .oid_map
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .lookup(oid_hex, clean_size)
+                    == Some(expected_hex)
+            {
+                #[cfg(test)]
+                self.verify_oid_hits.fetch_add(1, Ordering::Relaxed);
+                return DigestStatus::Same;
+            }
+            // Tier 2: process-local racy-safe stat-digest cache (zero-read for files older than 2s).
+            if let Some(now_ns) = now_ns
+                && lookup_stat_digest_at(&st, now_ns) == Some(expected_bytes)
+            {
+                #[cfg(test)]
+                self.verify_stat_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return DigestStatus::Same;
+            }
+        }
+        #[cfg(test)]
+        self.verify_fallback_reads.fetch_add(1, Ordering::Relaxed);
+        match self.read_with_now(path, now_ns) {
+            Ok(contents) => {
+                if !expected.is_empty()
+                    && !contents.digest.is_empty()
+                    && contents.digest == expected
+                {
+                    DigestStatus::Same
+                } else {
+                    DigestStatus::Drifted
+                }
+            }
+            Err(error) if is_not_found(&error) => DigestStatus::Missing,
+            Err(error) if is_denied(&error) => DigestStatus::Denied,
+            Err(_) => DigestStatus::Drifted,
         }
     }
 }
@@ -504,13 +630,181 @@ impl BatchPool {
     }
 }
 
-/// Run `op` across `paths` on reusable threads, preserving exact input order.
-fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
-    static POOL: OnceLock<BatchPool> = OnceLock::new();
-    if paths.len() <= 1 || IN_BATCH.get() {
-        return paths.iter().map(|p| op(p)).collect();
+/// Maximum entries retained in the process-local racy-safe stat-to-SHA-256 cache.
+const STAT_DIGEST_MAX_ENTRIES: usize = 16_384;
+/// Both `mtime` and `ctime` must be strictly older than `now - 2s` before reading or storing a
+/// stat-derived digest, ensuring same-second writes always hash file bytes.
+const RACY_WINDOW_NS: i128 = 2_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StatKey {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl StatKey {
+    #[allow(clippy::unnecessary_cast)]
+    fn from_stat(st: &libc::stat) -> Option<Self> {
+        let size = u64::try_from(st.st_size).ok()?;
+        Some(Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mode: st.st_mode as u32,
+            size,
+            mtime: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        })
     }
-    let threads = BATCH_THREADS.min(paths.len());
+}
+
+struct StatDigestCache {
+    entries: HashMap<StatKey, ([u8; 32], bool)>,
+    order: VecDeque<StatKey>,
+    max_entries: usize,
+}
+
+impl StatDigestCache {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, key: &StatKey) -> Option<[u8; 32]> {
+        let (digest, referenced) = self.entries.get_mut(key)?;
+        *referenced = true;
+        Some(*digest)
+    }
+
+    fn insert(&mut self, key: StatKey, digest: [u8; 32]) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some((existing, referenced)) = self.entries.get_mut(&key) {
+            *existing = digest;
+            *referenced = true;
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(candidate) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, referenced)) = self.entries.get_mut(&candidate) {
+                if *referenced {
+                    *referenced = false;
+                    self.order.push_back(candidate);
+                } else {
+                    self.entries.remove(&candidate);
+                }
+            }
+        }
+        self.entries.insert(key, (digest, true));
+        self.order.push_back(key);
+    }
+}
+
+static STAT_DIGEST_CACHE: OnceLock<Mutex<StatDigestCache>> = OnceLock::new();
+
+fn stat_digest_cache() -> &'static Mutex<StatDigestCache> {
+    STAT_DIGEST_CACHE
+        .get_or_init(|| Mutex::new(StatDigestCache::with_capacity(STAT_DIGEST_MAX_ENTRIES)))
+}
+
+fn now_unix_nanos() -> Option<i128> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(i128::from(dur.as_secs()) * 1_000_000_000 + i128::from(dur.subsec_nanos()))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_is_past_racy_window(st: &libc::stat, now_ns: i128) -> bool {
+    let cutoff = now_ns - RACY_WINDOW_NS;
+    let mtime_ns =
+        i128::from(st.st_mtime as i64) * 1_000_000_000 + i128::from(st.st_mtime_nsec as i64);
+    let ctime_ns =
+        i128::from(st.st_ctime as i64) * 1_000_000_000 + i128::from(st.st_ctime_nsec as i64);
+    mtime_ns < cutoff && ctime_ns < cutoff
+}
+
+fn lookup_stat_digest_at(st: &libc::stat, now_ns: i128) -> Option<[u8; 32]> {
+    if !stat_is_past_racy_window(st, now_ns) {
+        return None;
+    }
+    let key = StatKey::from_stat(st)?;
+    stat_digest_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+}
+
+fn record_stat_digest_at(st: &libc::stat, byte_len: u64, digest: [u8; 32], now_ns: i128) {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || byte_len > DEFAULT_MAX_FILE_BYTES as u64
+        || !stat_is_past_racy_window(st, now_ns)
+    {
+        return;
+    }
+    let Some(key) = StatKey::from_stat(st) else {
+        return;
+    };
+    if key.size != byte_len {
+        return;
+    }
+    stat_digest_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, digest);
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn parse_sha256_hex(expected: &str) -> Option<(&str, [u8; 32])> {
+    let hex = expected.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(pairs) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Some((hex, out))
+}
+
+/// Run `op` across `items` on reusable threads, preserving exact input order.
+fn par_map_slice<I: Sync, T: Send>(items: &[I], op: impl Fn(&I) -> T + Sync) -> Vec<T> {
+    static POOL: OnceLock<BatchPool> = OnceLock::new();
+    if items.len() <= 1 || IN_BATCH.get() {
+        return items.iter().map(op).collect();
+    }
+    let threads = BATCH_THREADS.min(items.len());
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(threads));
     POOL.get_or_init(BatchPool::new).run(threads, &|| {
@@ -518,10 +812,10 @@ fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
             let mut local = Vec::new();
             loop {
                 let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= paths.len() {
+                if idx >= items.len() {
                     break;
                 }
-                local.push((idx, op(paths[idx])));
+                local.push((idx, op(&items[idx])));
             }
             local
         }));
@@ -530,7 +824,7 @@ fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
             .unwrap_or_else(PoisonError::into_inner)
             .push(result);
     });
-    let mut slots: Vec<Option<T>> = (0..paths.len()).map(|_| None).collect();
+    let mut slots: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
     for result in results.into_inner().unwrap_or_else(PoisonError::into_inner) {
         for (idx, value) in result.unwrap_or_else(|panic| resume_unwind(panic)) {
             slots[idx] = Some(value);
@@ -540,6 +834,11 @@ fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
         .into_iter()
         .map(|slot| slot.expect("every input mapped"))
         .collect()
+}
+
+/// Run `op` across `paths` on reusable threads, preserving exact input order.
+fn par_map<T: Send>(paths: &[&str], op: impl Fn(&str) -> T + Sync) -> Vec<T> {
+    par_map_slice(paths, |p| op(p))
 }
 
 impl Fs for DiskFs {
@@ -631,27 +930,7 @@ impl Fs for DiskFs {
     /// is resolved by name again and a part swapped for a link meanwhile reaches nothing: each folder and the file
     /// are opened without following a link, and the file is read only where the handle opened is a regular file.
     fn read(&self, path: &str) -> Result<Contents, FsError> {
-        let file = self.open_pinned_file(path)?;
-        let st_before = fstat_file(&file);
-        let mut bytes = Vec::new();
-        (&file)
-            .take(DEFAULT_MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| disk_error(path, &error))?;
-        let digest = if bytes.len() <= DEFAULT_MAX_FILE_BYTES {
-            let sha_hex = content_hash_hex(&bytes);
-            if let Some(st_before) = &st_before {
-                self.record_clean_oid(path, &file, st_before, &bytes, &sha_hex);
-            }
-            format!("sha256:{sha_hex}")
-        } else {
-            String::new()
-        };
-        Ok(Contents {
-            bytes,
-            digest,
-            media_type: String::new(),
-        })
+        self.read_with_now(path, now_unix_nanos())
     }
 
     fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
@@ -694,6 +973,16 @@ impl Fs for DiskFs {
         par_map(paths, |p| self.read(p))
     }
 
+    fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        let now_ns = now_unix_nanos();
+        par_map_slice(checks, |&(path, expected)| {
+            self.verify_one_digest_at(path, expected, now_ns)
+        })
+    }
+
     fn write(&self, path: &str, _bytes: &[u8], _if_digest: &str) -> Result<String, FsError> {
         Err(FsError::internal(format!(
             "{path}: the pre-warm walk is read-only"
@@ -705,6 +994,142 @@ impl Fs for DiskFs {
             "{path}: the pre-warm walk is read-only"
         )))
     }
+}
+
+/// Maximum pinned workspace root descriptors retained for [`DiskContentBacking`].
+const MAX_CACHED_ROOT_FDS: usize = 16;
+
+struct RootFdEntry {
+    dev: u64,
+    ino: u64,
+    fd: Arc<OwnedFd>,
+    last_used: u64,
+    #[cfg(test)]
+    hits: u64,
+}
+
+struct RootFdCache {
+    entries: HashMap<String, RootFdEntry>,
+    clock: u64,
+    max_entries: usize,
+}
+
+impl RootFdCache {
+    fn new() -> Self {
+        Self::with_capacity(MAX_CACHED_ROOT_FDS)
+    }
+
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, workspace_root: &str) -> Option<(u64, u64, Arc<OwnedFd>)> {
+        let entry = self.entries.get_mut(workspace_root)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        #[cfg(test)]
+        {
+            entry.hits += 1;
+        }
+        Some((entry.dev, entry.ino, Arc::clone(&entry.fd)))
+    }
+
+    fn remove_if_same(&mut self, workspace_root: &str, dev: u64, ino: u64) {
+        if self
+            .entries
+            .get(workspace_root)
+            .is_some_and(|e| e.dev == dev && e.ino == ino)
+        {
+            self.entries.remove(workspace_root);
+        }
+    }
+
+    fn insert(&mut self, workspace_root: String, dev: u64, ino: u64, fd: Arc<OwnedFd>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&workspace_root) {
+            self.clock += 1;
+            existing.dev = dev;
+            existing.ino = ino;
+            existing.fd = fd;
+            existing.last_used = self.clock;
+            #[cfg(test)]
+            {
+                existing.hits = 0;
+            }
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+        self.clock += 1;
+        self.entries.insert(
+            workspace_root,
+            RootFdEntry {
+                dev,
+                ino,
+                fd,
+                last_used: self.clock,
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
+    }
+}
+
+static ROOT_FD_CACHE: OnceLock<Mutex<RootFdCache>> = OnceLock::new();
+
+fn root_fd_cache() -> &'static Mutex<RootFdCache> {
+    ROOT_FD_CACHE.get_or_init(|| Mutex::new(RootFdCache::new()))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn open_cached_root(workspace_root: &str) -> Option<Arc<OwnedFd>> {
+    let cached = root_fd_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(workspace_root);
+    if let Some((dev, ino, fd)) = cached {
+        if let Ok(meta) = std::fs::metadata(workspace_root)
+            && meta.is_dir()
+            && meta.dev() == dev
+            && meta.ino() == ino
+            && fstat_fd(&*fd).is_ok_and(|st| st.st_nlink > 0)
+        {
+            return Some(fd);
+        }
+        root_fd_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_if_same(workspace_root, dev, ino);
+    }
+    let real_root = std::fs::canonicalize(workspace_root).ok()?;
+    let fd = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root).ok()?;
+    let st = fstat_fd(&fd).ok()?;
+    let fd = Arc::new(fd);
+    root_fd_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            workspace_root.to_owned(),
+            st.st_dev as u64,
+            st.st_ino as u64,
+            Arc::clone(&fd),
+        );
+    Some(fd)
 }
 
 /// Reopen a shard's omitted text only if the confined file still has the indexed digest.
@@ -736,12 +1161,18 @@ impl ContentBacking for DiskContentBacking {
             parts.push(part);
         }
         let (leaf, parents) = parts.split_last()?;
-        let real_root = std::fs::canonicalize(workspace_root).ok()?;
-        let mut dir = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root).ok()?;
+        let root_fd = open_cached_root(workspace_root)?;
+        let mut sub_dir: Option<OwnedFd> = None;
         for part in parents {
-            dir = open_at(dir.as_raw_fd(), part, OPEN_FOLDER).ok()?;
+            let at = sub_dir
+                .as_ref()
+                .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+            sub_dir = Some(open_at(at, part, OPEN_FOLDER).ok()?);
         }
-        let file = std::fs::File::from(open_at(dir.as_raw_fd(), leaf, OPEN_FILE).ok()?);
+        let leaf_dir = sub_dir
+            .as_ref()
+            .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+        let file = std::fs::File::from(open_at(leaf_dir, leaf, OPEN_FILE).ok()?);
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > DEFAULT_MAX_FILE_BYTES as u64 {
             return None;
@@ -1317,5 +1748,293 @@ mod tests {
         assert!(!side_idx.search("side_edited_one", 5).is_empty());
         assert!(!side_idx.search("side_added_sym", 5).is_empty());
         assert!(!side_idx.search("wt_shared_42", 5).is_empty());
+    }
+
+    #[test]
+    fn verify_digests_uses_git_oid_map_without_reading_clean_tracked_files() {
+        let repo = Folder::new();
+        let outside = Folder::new();
+        let cache = Folder::new();
+        let body = b"pub fn tracked_verify_fast() -> usize { 7 }\n";
+        let file = repo.0.join("lib.rs");
+        std::fs::write(&file, body).unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        for args in [["init", "-q"], ["add", "lib.rs"]] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&repo.0)
+                    .env("HOME", &outside.0)
+                    .env("XDG_CONFIG_HOME", &outside.0)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let root = std::fs::canonicalize(&repo.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let path = format!("{root}/lib.rs");
+        let expected = format!("sha256:{}", content_hash_hex(body));
+
+        // Populate and flush oid_map via an initial read; note ctime is fresh so Tier 2 will not cache it.
+        {
+            let first = DiskFs::new(&root)
+                .unwrap()
+                .with_cache_root(CacheRoot::Direct(cache.0.clone()));
+            assert_eq!(first.read(&path).unwrap().digest, expected);
+        }
+
+        // Fresh DiskFs reloads oid_map and verifies `Same` via Tier 1 with zero file reads.
+        let disk = DiskFs::new(&root)
+            .unwrap()
+            .with_cache_root(CacheRoot::Direct(cache.0.clone()));
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Same]
+        );
+        assert_eq!(disk.verify_oid_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(disk.verify_fallback_reads.load(Ordering::Relaxed), 0);
+
+        // Same-length modification breaks `.git/index` stat-clean match and reports Drifted.
+        std::fs::write(&file, b"pub fn tracked_verify_fast() -> usize { 8 }\n").unwrap();
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Drifted]
+        );
+        assert_eq!(disk.verify_oid_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(disk.verify_fallback_reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn verify_digests_stat_cache_hits_for_older_files_and_detects_drift_missing_and_denied() {
+        let folder = Folder::new();
+        let outside = Folder::new();
+        let body = b"pub fn aged_untracked_file() -> usize { 11 }\n";
+        let file = folder.0.join("aged.rs");
+        let subdir = folder.0.join("subdir");
+        std::fs::write(&file, body).unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        let outside_file = outside.0.join("secret.rs");
+        std::fs::write(&outside_file, body).unwrap();
+        let link = folder.0.join("link.rs");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+
+        // Wait past the strict 2s racy window so both kernel mtime and ctime are strictly older than now - 2s.
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+
+        let root = std::fs::canonicalize(&folder.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let path = format!("{root}/aged.rs");
+        let missing = format!("{root}/missing.rs");
+        let link_path = format!("{root}/link.rs");
+        let dir_path = format!("{root}/subdir");
+        let expected = format!("sha256:{}", content_hash_hex(body));
+        let disk = DiskFs::new(&root).unwrap();
+
+        // First check falls back to reading bytes and populates STAT_DIGEST_CACHE.
+        assert_eq!(
+            disk.verify_digests(&[
+                (path.as_str(), expected.as_str()),
+                (missing.as_str(), expected.as_str()),
+                (link_path.as_str(), expected.as_str()),
+                (dir_path.as_str(), expected.as_str()),
+                (path.as_str(), ""),
+            ]),
+            vec![
+                DigestStatus::Same,
+                DigestStatus::Missing,
+                DigestStatus::Denied,
+                DigestStatus::Denied,
+                DigestStatus::Drifted,
+            ]
+        );
+        let reads_after_first = disk.verify_fallback_reads.load(Ordering::Relaxed);
+        assert_eq!(reads_after_first, 2);
+
+        // Second check on the unchanged aged file hits STAT_DIGEST_CACHE with zero file reads.
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Same]
+        );
+        assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            disk.verify_fallback_reads.load(Ordering::Relaxed),
+            reads_after_first
+        );
+
+        // Modify the file (same length) -> immediately reports Drifted.
+        std::fs::write(&file, b"pub fn aged_untracked_file() -> usize { 12 }\n").unwrap();
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Drifted]
+        );
+
+        // Delete the file -> immediately reports Missing.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Missing]
+        );
+
+        // Swap the path for a symlink pointing at matching bytes -> Denied.
+        std::os::unix::fs::symlink(&outside_file, &file).unwrap();
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Denied]
+        );
+
+        // Swap the path for a directory -> Denied.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected.as_str())]),
+            vec![DigestStatus::Denied]
+        );
+    }
+
+    #[test]
+    fn verify_digests_never_caches_within_racy_window_on_same_length_write() {
+        let folder = Folder::new();
+        let file = folder.0.join("racy.rs");
+        let v1 = b"pub fn same_len() -> u32 { 1 }\n";
+        let v2 = b"pub fn same_len() -> u32 { 2 }\n";
+        assert_eq!(v1.len(), v2.len());
+        std::fs::write(&file, v1).unwrap();
+
+        let root = std::fs::canonicalize(&folder.0)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let path = format!("{root}/racy.rs");
+        let expected_v1 = format!("sha256:{}", content_hash_hex(v1));
+        let disk = DiskFs::new(&root).unwrap();
+
+        // Both read() and verify_digests() within 2s must not trust or store a stat cache entry.
+        assert_eq!(disk.read(&path).unwrap().digest, expected_v1);
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected_v1.as_str())]),
+            vec![DigestStatus::Same]
+        );
+        assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 0);
+
+        // Rapid same-second overwrite with identical length (even with backdated mtime, ctime is fresh).
+        std::fs::write(&file, v2).unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(10);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(past));
+
+        assert_eq!(
+            disk.verify_digests(&[(path.as_str(), expected_v1.as_str())]),
+            vec![DigestStatus::Drifted]
+        );
+        assert_eq!(disk.verify_stat_cache_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stat_digest_cache_enforces_capacity_and_second_chance_eviction() {
+        let make_key = |ino: u64| StatKey {
+            dev: 1,
+            ino,
+            mode: 0o100644,
+            size: 16,
+            mtime: 100,
+            mtime_nsec: 0,
+            ctime: 100,
+            ctime_nsec: 0,
+        };
+        let mut cache = StatDigestCache::with_capacity(2);
+        cache.insert(make_key(1), [1u8; 32]);
+        cache.insert(make_key(2), [2u8; 32]);
+        // Re-touching key 1 keeps it alive on eviction when key 3 arrives.
+        assert_eq!(cache.get(&make_key(1)), Some([1u8; 32]));
+        cache.insert(make_key(3), [3u8; 32]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(&make_key(3)), Some([3u8; 32]));
+    }
+
+    #[test]
+    fn disk_content_backing_caches_root_fd_and_refreshes_when_root_changes() {
+        let scratch = Folder::new();
+        let ws = scratch.0.join("ws_cached_root");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let text_v1 = "pub fn cached_root_v1() {}\n";
+        let sha_v1 = content_hash(text_v1.as_bytes());
+        std::fs::write(ws.join("src/lib.rs"), text_v1).unwrap();
+        let root = ws.to_str().unwrap();
+
+        let backing = DiskContentBacking;
+        assert_eq!(
+            backing
+                .read_verified(root, "src/lib.rs", &sha_v1)
+                .as_deref(),
+            Some(text_v1)
+        );
+        assert_eq!(
+            backing
+                .read_verified(root, "src/lib.rs", &sha_v1)
+                .as_deref(),
+            Some(text_v1)
+        );
+        {
+            let cache = root_fd_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = cache.entries.get(root).expect("root fd cached");
+            assert!(entry.hits >= 1, "expected cached root fd reuse");
+        }
+
+        // Replace workspace root directory with a fresh inode at the exact same path.
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let text_v2 = "pub fn cached_root_v2() {}\n";
+        let sha_v2 = content_hash(text_v2.as_bytes());
+        std::fs::write(ws.join("src/lib.rs"), text_v2).unwrap();
+
+        assert_eq!(backing.read_verified(root, "src/lib.rs", &sha_v1), None);
+        assert_eq!(
+            backing
+                .read_verified(root, "src/lib.rs", &sha_v2)
+                .as_deref(),
+            Some(text_v2)
+        );
+
+        // Removing the root directory drops the stale entry and returns None.
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert_eq!(backing.read_verified(root, "src/lib.rs", &sha_v2), None);
+        assert!(
+            !root_fd_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .contains_key(root)
+        );
+
+        // Verify RootFdCache strictly enforces its capacity cap.
+        let mut small = RootFdCache::with_capacity(2);
+        let dir_fd = Arc::new(
+            crate::disk::code_search_prewarm::open_dir_nofollow(
+                &std::fs::canonicalize(&scratch.0).unwrap(),
+            )
+            .unwrap(),
+        );
+        small.insert("r1".into(), 1, 1, Arc::clone(&dir_fd));
+        small.insert("r2".into(), 1, 2, Arc::clone(&dir_fd));
+        assert!(small.get("r1").is_some());
+        small.insert("r3".into(), 1, 3, Arc::clone(&dir_fd));
+        assert_eq!(small.entries.len(), 2);
+        assert!(small.entries.contains_key("r1"));
+        assert!(!small.entries.contains_key("r2"));
+        assert!(small.entries.contains_key("r3"));
     }
 }

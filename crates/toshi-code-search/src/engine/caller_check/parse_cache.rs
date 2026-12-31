@@ -1,0 +1,300 @@
+//! Bounded process-wide content-addressed LRU cache for parsed tree-sitter trees used by caller-check.
+
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use tree_sitter::Tree;
+
+use super::super::ast::AstLang;
+use crate::sha256::sha256_bytes;
+
+/// Maximum parsed syntax trees retained in the process-wide caller-check parse cache.
+pub(super) const MAX_CACHED_TREES: usize = 512;
+/// Maximum cumulative source bytes represented by cached trees (`32 MiB`).
+pub(super) const MAX_CACHED_SRC_BYTES: usize = 32 * 1024 * 1024;
+/// Files larger than this (`512 KiB`) bypass the cache so a single huge file never flushes smaller entries.
+pub(super) const MAX_SINGLE_FILE_BYTES: usize = 512 * 1024;
+
+type CacheKey = ([u8; 32], AstLang);
+
+struct Entry {
+    tree: Tree,
+    src_bytes: usize,
+    last_used: u64,
+    #[cfg(test)]
+    hits: u64,
+}
+
+pub(super) struct TreeLru {
+    entries: HashMap<CacheKey, Entry>,
+    total_src_bytes: usize,
+    clock: u64,
+    max_trees: usize,
+    max_src_bytes: usize,
+    max_single_file_bytes: usize,
+}
+
+impl TreeLru {
+    fn new() -> Self {
+        Self::with_limits(
+            MAX_CACHED_TREES,
+            MAX_CACHED_SRC_BYTES,
+            MAX_SINGLE_FILE_BYTES,
+        )
+    }
+
+    fn with_limits(max_trees: usize, max_src_bytes: usize, max_single_file_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_src_bytes: 0,
+            clock: 0,
+            max_trees,
+            max_src_bytes,
+            max_single_file_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<Tree> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        #[cfg(test)]
+        {
+            entry.hits += 1;
+        }
+        Some(entry.tree.clone())
+    }
+
+    fn insert(&mut self, key: CacheKey, src_bytes: usize, tree: Tree) {
+        if self.max_trees == 0
+            || src_bytes > self.max_single_file_bytes
+            || src_bytes > self.max_src_bytes
+        {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.clock += 1;
+            existing.last_used = self.clock;
+            return;
+        }
+        while self.entries.len() >= self.max_trees
+            || self.total_src_bytes.saturating_add(src_bytes) > self.max_src_bytes
+        {
+            let Some((&victim, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&victim) {
+                self.total_src_bytes -= evicted.src_bytes;
+            }
+        }
+        self.clock += 1;
+        self.total_src_bytes += src_bytes;
+        self.entries.insert(
+            key,
+            Entry {
+                tree,
+                src_bytes,
+                last_used: self.clock,
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
+    }
+}
+
+static CACHE: OnceLock<Mutex<TreeLru>> = OnceLock::new();
+
+#[cfg(test)]
+static TEST_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn global_cache() -> &'static Mutex<TreeLru> {
+    CACHE.get_or_init(|| Mutex::new(TreeLru::new()))
+}
+
+/// Look up `(sha256(content), lang)` in the bounded parse cache, falling back to `parse_fn` outside
+/// the cache lock on a miss and caching only successful parses within [`MAX_SINGLE_FILE_BYTES`].
+pub(super) fn parse_cached(
+    lang: AstLang,
+    content: &str,
+    parse_fn: impl FnOnce() -> Option<Tree>,
+) -> Option<Tree> {
+    if content.len() > MAX_SINGLE_FILE_BYTES {
+        #[cfg(test)]
+        TEST_MISSES.fetch_add(1, Ordering::Relaxed);
+        return parse_fn();
+    }
+    let key = (sha256_bytes(content.as_bytes()), lang);
+    if let Some(tree) = global_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        #[cfg(test)]
+        TEST_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(tree);
+    }
+    #[cfg(test)]
+    TEST_MISSES.fetch_add(1, Ordering::Relaxed);
+    let tree = parse_fn()?;
+    global_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, content.len(), tree.clone());
+    Some(tree)
+}
+
+#[cfg(test)]
+pub(super) fn test_stats() -> (u64, u64) {
+    (
+        TEST_HITS.load(Ordering::Relaxed),
+        TEST_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn entry_hits_for_test(lang: AstLang, content: &str) -> Option<u64> {
+    let key = (sha256_bytes(content.as_bytes()), lang);
+    global_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .get(&key)
+        .map(|entry| entry.hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use tree_sitter::Parser;
+
+    use super::*;
+
+    fn parse_rust(src: &str) -> Tree {
+        let mut parser = Parser::new();
+        parser.set_language(&AstLang::Rust.grammar()).unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    #[test]
+    fn tree_and_lru_are_send_and_clones_survive_eviction() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Tree>();
+        assert_send::<TreeLru>();
+
+        let src = "pub fn cached_clone_check() -> usize { 42 }\n";
+        let key = (sha256_bytes(src.as_bytes()), AstLang::Rust);
+        let mut lru = TreeLru::with_limits(1, 1024, 1024);
+        lru.insert(key, src.len(), parse_rust(src));
+        let cloned = lru.get(&key).expect("cache hit");
+        let other = "pub fn evictor_fn() {}\n";
+        lru.insert(
+            (sha256_bytes(other.as_bytes()), AstLang::Rust),
+            other.len(),
+            parse_rust(other),
+        );
+        assert!(lru.get(&key).is_none());
+        assert_eq!(cloned.root_node().kind(), "source_file");
+    }
+
+    #[test]
+    fn tree_lru_respects_max_trees_and_lru_order() {
+        let mut lru = TreeLru::with_limits(3, 1024 * 1024, 1024);
+        let sources = [
+            "pub fn f0() {}\n",
+            "pub fn f1() {}\n",
+            "pub fn f2() {}\n",
+            "pub fn f3() {}\n",
+        ];
+        let keys: Vec<_> = sources
+            .iter()
+            .map(|s| (sha256_bytes(s.as_bytes()), AstLang::Rust))
+            .collect();
+        for i in 0..3 {
+            lru.insert(keys[i], sources[i].len(), parse_rust(sources[i]));
+        }
+        // Touch key 0 so key 1 becomes the least recently used entry.
+        assert!(lru.get(&keys[0]).is_some());
+        lru.insert(keys[3], sources[3].len(), parse_rust(sources[3]));
+
+        assert_eq!(lru.entries.len(), 3);
+        assert!(lru.entries.contains_key(&keys[0]));
+        assert!(
+            !lru.entries.contains_key(&keys[1]),
+            "LRU entry must be evicted"
+        );
+        assert!(lru.entries.contains_key(&keys[2]));
+        assert!(lru.entries.contains_key(&keys[3]));
+        assert_eq!(
+            lru.total_src_bytes,
+            sources[0].len() + sources[2].len() + sources[3].len()
+        );
+    }
+
+    #[test]
+    fn tree_lru_respects_max_src_bytes_and_single_file_cap() {
+        let a = "pub fn alpha_cap_fn() { let x = 1; }\n"; // 37 bytes
+        let b = "pub fn beta_cap_fn()  { let y = 2; }\n"; // 37 bytes
+        let c = "pub fn gamma_cap_fn() { let z = 3; }\n"; // 37 bytes
+        let huge = format!("pub fn huge_cap_fn() {{ /* {} */ }}\n", "x".repeat(40));
+        let mut lru = TreeLru::with_limits(16, 80, 50);
+
+        let ka = (sha256_bytes(a.as_bytes()), AstLang::Rust);
+        let kb = (sha256_bytes(b.as_bytes()), AstLang::Rust);
+        let kc = (sha256_bytes(c.as_bytes()), AstLang::Rust);
+        let kh = (sha256_bytes(huge.as_bytes()), AstLang::Rust);
+
+        lru.insert(ka, a.len(), parse_rust(a));
+        lru.insert(kb, b.len(), parse_rust(b));
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.total_src_bytes, a.len() + b.len());
+
+        // Oversized single file must bypass cache without evicting existing entries.
+        lru.insert(kh, huge.len(), parse_rust(&huge));
+        assert!(!lru.entries.contains_key(&kh));
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.total_src_bytes, a.len() + b.len());
+
+        // Promote `a` so inserting `c` evicts `b` to stay within the 80-byte budget.
+        assert!(lru.get(&ka).is_some());
+        lru.insert(kc, c.len(), parse_rust(c));
+        assert!(lru.total_src_bytes <= 80);
+        assert!(lru.entries.contains_key(&ka));
+        assert!(!lru.entries.contains_key(&kb));
+        assert!(lru.entries.contains_key(&kc));
+    }
+
+    #[test]
+    fn parse_cached_separates_languages_and_never_caches_none() {
+        let shared = "function unique_parse_cache_lang_split_9182() { return 1; }\n";
+        let failed = "pub fn unique_parse_cache_none_9182() {}\n";
+
+        assert!(parse_cached(AstLang::Rust, failed, || None).is_none());
+        assert_eq!(entry_hits_for_test(AstLang::Rust, failed), None);
+
+        let mut js_parses = 0usize;
+        let mut ts_parses = 0usize;
+        let parse_lang = |lang: AstLang, count: &mut usize| {
+            parse_cached(lang, shared, || {
+                *count += 1;
+                let mut parser = Parser::new();
+                parser.set_language(&lang.grammar()).ok()?;
+                parser.parse(shared, None)
+            })
+            .unwrap()
+        };
+
+        let _ = parse_lang(AstLang::JavaScript, &mut js_parses);
+        let _ = parse_lang(AstLang::JavaScript, &mut js_parses);
+        let _ = parse_lang(AstLang::TypeScript, &mut ts_parses);
+        let _ = parse_lang(AstLang::TypeScript, &mut ts_parses);
+
+        assert_eq!(js_parses, 1);
+        assert_eq!(ts_parses, 1);
+        assert_eq!(entry_hits_for_test(AstLang::JavaScript, shared), Some(1));
+        assert_eq!(entry_hits_for_test(AstLang::TypeScript, shared), Some(1));
+    }
+}

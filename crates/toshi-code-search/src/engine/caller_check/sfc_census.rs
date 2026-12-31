@@ -74,12 +74,15 @@ pub(super) fn scan_sfc_file(
         if !targets.iter().any(|t| slice.contains(t)) {
             continue;
         }
-        parser.reset();
-        let tree = parser
-            .set_language(&block.lang.grammar())
-            .ok()
-            .and_then(|()| parser.parse(slice, None));
-        parser.reset();
+        let tree = super::parse_cache::parse_cached(block.lang, slice, || {
+            parser.reset();
+            let parsed = parser
+                .set_language(&block.lang.grammar())
+                .ok()
+                .and_then(|()| parser.parse(slice, None));
+            parser.reset();
+            parsed
+        });
         let Some(tree) = tree else {
             report.unverified_files += 1;
             open.entry(block.start_line)
