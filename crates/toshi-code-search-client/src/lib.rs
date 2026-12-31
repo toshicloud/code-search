@@ -7,8 +7,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -112,6 +113,40 @@ impl Default for ClientConfig {
     }
 }
 
+/// Maximum cross-platform Unix domain socket path length accepted by
+/// [`default_user_socket_path`].
+const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Compute the default per-user Unix domain socket path `<xdg_runtime_dir>/<subdir>/v1.sock`.
+///
+/// Returns `None` (never falling back to `/tmp`) unless `xdg_runtime_dir` is `Some`, absolute,
+/// non-empty, free of NUL bytes and parent traversal, `subdir` is a single normal path component,
+/// and the resulting path fits within 100 bytes.
+pub fn default_user_socket_path(xdg_runtime_dir: Option<&Path>, subdir: &str) -> Option<PathBuf> {
+    let dir = xdg_runtime_dir?;
+    let dir_bytes = dir.as_os_str().as_encoded_bytes();
+    if dir_bytes.is_empty()
+        || dir_bytes.contains(&0)
+        || !dir.is_absolute()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    if subdir.is_empty() || subdir.contains('\0') || subdir.contains('/') || subdir.contains('\\') {
+        return None;
+    }
+    let mut sub_components = Path::new(subdir).components();
+    match (sub_components.next(), sub_components.next()) {
+        (Some(Component::Normal(part)), None) if part == OsStr::new(subdir) => {}
+        _ => return None,
+    }
+    let path = dir.join(subdir).join("v1.sock");
+    if path.as_os_str().as_encoded_bytes().len() > MAX_SOCKET_PATH_BYTES {
+        return None;
+    }
+    Some(path)
+}
+
 /// Optional memory caps forwarded when [`CodeSearchClient`] spawns `toshi-code-search serve`.
 ///
 /// When a field is `None`, its CLI flag is omitted so the server applies its environment variable
@@ -174,10 +209,11 @@ impl Starts {
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
         limits: SpawnLimits,
+        socket_path: Option<&Path>,
     ) -> Result<Connection, String> {
         let bin = resolve().ok_or_else(|| config.missing_binary_hint.clone())?;
         self.record(Instant::now(), &config.binary_label)?;
-        Connection::spawn(bin, dispatch, config, limits)
+        Connection::connect_or_spawn(bin, dispatch, config, limits, socket_path)
             .map_err(|err| format!("cannot start {}: {err}", config.binary_label))
     }
 
@@ -203,11 +239,21 @@ fn supervise(
     resolve: Resolver,
     config: Arc<ClientConfig>,
     limits: SpawnLimits,
+    socket_path: Option<PathBuf>,
 ) {
     let mut current: Option<Connection> = None;
-    supervise_on(actions, dispatch, resolve, &config, limits, &mut current);
+    supervise_with_socket(
+        actions,
+        dispatch,
+        resolve,
+        &config,
+        limits,
+        socket_path.as_deref(),
+        &mut current,
+    );
 }
 
+#[cfg(test)]
 fn supervise_on(
     actions: mpsc::Receiver<Action>,
     dispatch: Dispatch,
@@ -216,10 +262,22 @@ fn supervise_on(
     limits: SpawnLimits,
     current: &mut Option<Connection>,
 ) {
+    supervise_with_socket(actions, dispatch, resolve, config, limits, None, current);
+}
+
+fn supervise_with_socket(
+    actions: mpsc::Receiver<Action>,
+    dispatch: Dispatch,
+    resolve: Resolver,
+    config: &Arc<ClientConfig>,
+    limits: SpawnLimits,
+    socket_path: Option<&Path>,
+    current: &mut Option<Connection>,
+) {
     let mut starts = Starts::default();
     for action in actions {
         if current.is_none() && matches!(action, Action::Search(..) | Action::Prewarm(_)) {
-            match starts.launch(&resolve, &dispatch, config, limits) {
+            match starts.launch(&resolve, &dispatch, config, limits, socket_path) {
                 Ok(child) => *current = Some(child),
                 Err(message) => {
                     if let Action::Search(id, _, reply) = action {
@@ -292,12 +350,13 @@ struct Supervisor {
     join: thread::JoinHandle<()>,
 }
 
-/// Lazy, multiplexed stdio client managing a warm `toshi-code-search` child process.
+/// Lazy, multiplexed client managing a warm `toshi-code-search` server over stdio or a shared Unix domain socket.
 pub struct CodeSearchClient {
     supervisor: Mutex<Option<Supervisor>>,
     resolve: Resolver,
     config: Arc<ClientConfig>,
     limits: SpawnLimits,
+    socket_path: Option<PathBuf>,
 }
 
 impl CodeSearchClient {
@@ -320,11 +379,24 @@ impl CodeSearchClient {
         limits: SpawnLimits,
         resolve: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
     ) -> Self {
+        Self::new_with_socket(resolve, config, limits, None)
+    }
+
+    /// Create a client that prefers a shared Unix domain socket daemon at `socket_path`,
+    /// auto-spawning it when absent and transparently falling back to a stdio child if
+    /// socket transport is unavailable.
+    pub fn new_with_socket(
+        resolve: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        config: ClientConfig,
+        limits: SpawnLimits,
+        socket_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             supervisor: Mutex::new(None),
             resolve: Arc::new(resolve),
             config: Arc::new(config),
             limits,
+            socket_path,
         }
     }
 
@@ -339,10 +411,11 @@ impl CodeSearchClient {
         let resolve = self.resolve.clone();
         let config = self.config.clone();
         let limits = self.limits;
+        let socket_path = self.socket_path.clone();
         let tx = dispatch.clone();
         let join = thread::Builder::new()
             .name("search-supervisor".into())
-            .spawn(move || supervise(actions, tx, resolve, config, limits))
+            .spawn(move || supervise(actions, tx, resolve, config, limits, socket_path))
             .map_err(|err| ClientError::Unavailable(err.to_string()))?;
         *supervisor = Some(Supervisor {
             dispatch: dispatch.clone(),

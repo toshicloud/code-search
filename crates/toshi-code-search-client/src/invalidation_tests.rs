@@ -54,6 +54,7 @@ fn invalidate_blocks_when_supervisor_queue_is_full_and_preserves_fifo() {
         resolve: Arc::new(|| None),
         config: Arc::new(ClientConfig::default()),
         limits: SpawnLimits::default(),
+        socket_path: None,
     });
     let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -115,6 +116,7 @@ fn disconnected_invalidate_forgets_dead_supervisor() {
         resolve: Arc::new(|| None),
         config: Arc::new(ClientConfig::default()),
         limits: SpawnLimits::default(),
+        socket_path: None,
     };
     client.invalidate("project", &["a.rs".into()]);
     assert!(client.supervisor.lock().unwrap().is_none());

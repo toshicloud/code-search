@@ -1,9 +1,15 @@
-//! Four threads handle queued searches and outlines without blocking the dispatcher.
+//! Worker threads handle queued searches and outlines without blocking dispatchers.
 //! Cancellation is registered before enqueueing, including for work not yet started.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io::{self, Stdout};
+#[cfg(unix)]
+use std::io::BufReader;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -40,10 +46,62 @@ use toshi_code_search::engine::is_denied_secret_path;
 
 const MAX_SEARCHES: usize = 4;
 const MAX_PENDING_SEARCHES: usize = 16;
+#[cfg(unix)]
+const MAX_SOCKET_SEARCHES: usize = 8;
+#[cfg(unix)]
+const MAX_SOCKET_PENDING_SEARCHES: usize = 64;
+#[cfg(unix)]
+const MAX_SOCKET_CLIENTS: usize = 64;
+#[cfg(unix)]
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTLINE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 /// The most hits a reply offers for follow-up by position.
 const MAX_HIT_SEEDS: usize = 3;
 const TICK: Duration = Duration::from_millis(200);
+const STDIO_CONN_ID: u64 = 0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServeMode {
+    Stdio,
+    #[cfg(unix)]
+    Socket,
+}
+
+impl ServeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            #[cfg(unix)]
+            Self::Socket => "socket",
+        }
+    }
+}
+
+struct ReplySink {
+    writer: Mutex<Box<dyn Write + Send>>,
+}
+
+impl ReplySink {
+    fn new<W: Write + Send + 'static>(writer: W) -> Arc<Self> {
+        Arc::new(Self {
+            writer: Mutex::new(Box::new(writer)),
+        })
+    }
+
+    fn send(&self, resp: Response) -> io::Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match write_response(&mut *writer, &resp) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
+                &mut *writer,
+                &Response::error(resp.id, "frame_too_large", "response exceeds frame limit"),
+            ),
+            result => result,
+        }
+    }
+}
 
 enum Incoming {
     Frame(Vec<u8>),
@@ -92,16 +150,20 @@ enum Work {
     GitSnapshot(GitSnapshotParams),
 }
 
+type RequestKey = (u64, u64);
+
 struct QueuedRequest {
+    conn_id: u64,
     id: u64,
     work: Work,
     cancelled: Arc<AtomicBool>,
+    sink: Arc<ReplySink>,
 }
 
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<QueuedRequest>,
-    cancels: HashMap<u64, Arc<AtomicBool>>,
+    cancels: HashMap<RequestKey, Arc<AtomicBool>>,
     stopping: bool,
 }
 
@@ -110,40 +172,54 @@ struct Server {
     ready: Condvar,
     in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
-    writer: Mutex<Stdout>,
     cache: CodeSearchCache,
     freshness: disk::freshness::DiskFreshnessStore,
+    mode: ServeMode,
+    max_pending: usize,
 }
 
 impl Server {
-    fn touch(&self) {
-        *self.last_activity.lock().unwrap() = Instant::now();
+    fn new(mode: ServeMode, max_pending: usize) -> Self {
+        Self {
+            queue: Mutex::default(),
+            ready: Condvar::new(),
+            in_flight: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
+            cache: new_server_cache(),
+            freshness: disk::freshness::DiskFreshnessStore::default(),
+            mode,
+            max_pending,
+        }
     }
 
-    fn send(&self, resp: Response) -> io::Result<()> {
-        let mut writer = self.writer.lock().unwrap();
-        match write_response(&mut *writer, &resp) {
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
-                &mut *writer,
-                &Response::error(resp.id, "frame_too_large", "response exceeds frame limit"),
-            ),
-            result => result,
-        }
+    fn touch(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
     }
 
     fn process_queue(&self) {
         loop {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while queue.pending.is_empty() && !queue.stopping {
-                queue = self.ready.wait(queue).unwrap();
+                queue = self
+                    .ready
+                    .wait(queue)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if queue.stopping {
                 return;
             }
             let QueuedRequest {
+                conn_id,
                 id,
                 work,
                 cancelled,
+                sink,
             } = queue.pending.pop_front().unwrap();
             drop(queue);
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -166,10 +242,16 @@ impl Server {
                 }
             }))
             .unwrap_or_else(|_| Response::error(id, "internal", "search failed"));
-            let mut queue = self.queue.lock().unwrap();
-            let cancelled = queue.cancels.remove(&id).unwrap().load(Ordering::Relaxed);
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_cancelled = queue
+                .cancels
+                .remove(&(conn_id, id))
+                .is_none_or(|flag| flag.load(Ordering::Relaxed));
             drop(queue);
-            let _ = self.send(if cancelled {
+            let _ = sink.send(if was_cancelled {
                 Response::error(id, "cancelled", "search cancelled")
             } else {
                 response
@@ -180,19 +262,64 @@ impl Server {
         }
     }
 
+    #[cfg(unix)]
+    fn cancel_connection(&self, conn_id: u64) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&(cid, _), flag) in &queue.cancels {
+            if cid == conn_id {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        let before = queue.pending.len();
+        let mut removed_keys = Vec::new();
+        queue.pending.retain(|item| {
+            if item.conn_id == conn_id {
+                removed_keys.push((item.conn_id, item.id));
+                false
+            } else {
+                true
+            }
+        });
+        let removed = before - queue.pending.len();
+        for key in removed_keys {
+            queue.cancels.remove(&key);
+        }
+        if removed > 0 {
+            self.in_flight.fetch_sub(removed, Ordering::Release);
+            self.ready.notify_all();
+        }
+    }
+
     fn stop(&self) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.stopping = true;
         for flag in queue.cancels.values() {
             flag.store(true, Ordering::Relaxed);
         }
-        self.in_flight
-            .fetch_sub(queue.pending.len(), Ordering::Release);
-        queue.pending.clear();
+        let dropped = queue.pending.len();
+        let mut dropped_keys = Vec::with_capacity(dropped);
+        for item in queue.pending.drain(..) {
+            dropped_keys.push((item.conn_id, item.id));
+        }
+        for key in dropped_keys {
+            queue.cancels.remove(&key);
+        }
+        self.in_flight.fetch_sub(dropped, Ordering::Release);
         self.ready.notify_all();
     }
 
-    fn dispatch(&self, request: Request) -> Result<Option<Response>, Response> {
+    fn dispatch(
+        &self,
+        conn_id: u64,
+        sink: &Arc<ReplySink>,
+        request: Request,
+    ) -> Result<Option<Response>, Response> {
         let Request { id, method, params } = request;
         if !params.is_object() {
             return Err(Response::error(
@@ -206,6 +333,7 @@ impl Server {
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL_VERSION,
+                "mode": self.mode.as_str(),
             }),
             "prewarm" => {
                 let params: PrewarmParams = decode(id, params)?;
@@ -225,8 +353,11 @@ impl Server {
             }
             "cancel" => {
                 let params: CancelParams = decode(id, params)?;
-                let queue = self.queue.lock().unwrap();
-                let flag = queue.cancels.get(&params.request_id);
+                let queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let flag = queue.cancels.get(&(conn_id, params.request_id));
                 if let Some(flag) = flag {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -247,24 +378,33 @@ impl Server {
                     "git_snapshot" => Work::GitSnapshot(decode(id, params)?),
                     _ => Work::Search(decode(id, params)?),
                 };
-                let mut queue = self.queue.lock().unwrap();
-                if queue.cancels.contains_key(&id) {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.stopping {
+                    return Err(Response::error(id, "unavailable", "server stopping"));
+                }
+                let key = (conn_id, id);
+                if queue.cancels.contains_key(&key) {
                     return Err(Response::error(
                         id,
                         "invalid_argument",
                         "duplicate search id",
                     ));
                 }
-                if queue.pending.len() >= MAX_PENDING_SEARCHES {
+                if queue.pending.len() >= self.max_pending {
                     return Err(Response::error(id, "unavailable", "search queue full"));
                 }
                 let cancelled = Arc::new(AtomicBool::new(false));
-                queue.cancels.insert(id, cancelled.clone());
+                queue.cancels.insert(key, cancelled.clone());
                 self.in_flight.fetch_add(1, Ordering::Release);
                 queue.pending.push_back(QueuedRequest {
+                    conn_id,
                     id,
                     work,
                     cancelled,
+                    sink: sink.clone(),
                 });
                 self.ready.notify_one();
                 return Ok(None);
@@ -369,24 +509,31 @@ pub fn serve_with_config(config: ServeConfig) -> i32 {
     serve_until(config, &ExitDeadline::disabled(), None)
 }
 
+/// Serve multiple same-UID clients concurrently over a Unix domain socket at `socket_path`,
+/// inside a process that continues afterwards.
+#[cfg(unix)]
+pub fn serve_socket_with_config(config: ServeConfig, socket_path: &Path) -> i32 {
+    serve_socket_until(config, socket_path, &ExitDeadline::disabled())
+}
+
 /// [`serve_with_config`] as all this process does: it also stops once `parent_gone` returns, and exits the process itself
 /// where stopping takes longer than [`HARD_EXIT_AFTER`].
 pub(crate) fn serve_process(config: ServeConfig, parent_gone: Option<ParentGone>) -> i32 {
     serve_until(config, &ExitDeadline::after(HARD_EXIT_AFTER), parent_gone)
 }
 
+/// [`serve_socket_with_config`] as all this process does, arming [`HARD_EXIT_AFTER`] once
+/// shutdown begins so a stuck background thread cannot keep the daemon alive.
+#[cfg(unix)]
+pub(crate) fn serve_socket_process(config: ServeConfig, socket_path: &Path) -> i32 {
+    serve_socket_until(config, socket_path, &ExitDeadline::after(HARD_EXIT_AFTER))
+}
+
 fn serve_until(config: ServeConfig, exit: &ExitDeadline, parent_gone: Option<ParentGone>) -> i32 {
     disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
     let idle_secs = config.idle_secs;
-    let server = Arc::new(Server {
-        queue: Mutex::default(),
-        ready: Condvar::new(),
-        in_flight: AtomicUsize::new(0),
-        last_activity: Mutex::new(Instant::now()),
-        writer: Mutex::new(io::stdout()),
-        cache: new_server_cache(),
-        freshness: disk::freshness::DiskFreshnessStore::default(),
-    });
+    let server = Arc::new(Server::new(ServeMode::Stdio, MAX_PENDING_SEARCHES));
+    let sink = ReplySink::new(io::stdout());
     for _ in 0..MAX_SEARCHES {
         let server = server.clone();
         thread::spawn(move || server.process_queue());
@@ -413,7 +560,11 @@ fn serve_until(config: ServeConfig, exit: &ExitDeadline, parent_gone: Option<Par
                     server.touch();
                     work_was_active = false;
                 }
-                let elapsed = server.last_activity.lock().unwrap().elapsed();
+                let elapsed = server
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .elapsed();
                 if idle_exit_due(idle_secs, in_flight, prewarm_in_flight, elapsed) {
                     break;
                 }
@@ -431,27 +582,203 @@ fn serve_until(config: ServeConfig, exit: &ExitDeadline, parent_gone: Option<Par
                 Ok(req) if req.method == "shutdown" && req.params.is_object() => {
                     exit.arm();
                     server.stop();
-                    let _ = server.send(Response::success(req.id, json!({"ok": true})));
+                    let _ = sink.send(Response::success(req.id, json!({"ok": true})));
                     disk::shutdown_if_started();
                     return 0;
                 }
-                Ok(req) => match server.dispatch(req) {
+                Ok(req) => match server.dispatch(STDIO_CONN_ID, &sink, req) {
                     Ok(None) => continue,
                     Ok(Some(resp)) | Err(resp) => resp,
                 },
             },
         };
-        if server.send(reply).is_err() {
+        if sink.send(reply).is_err() {
             break;
         }
     }
     exit.arm();
     server.stop();
-    let _ = server
-        .ready
-        .wait_timeout_while(server.queue.lock().unwrap(), TICK, |_| {
-            server.in_flight.load(Ordering::Acquire) != 0
-        });
+    let _ = server.ready.wait_timeout_while(
+        server
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        TICK,
+        |_| server.in_flight.load(Ordering::Acquire) != 0,
+    );
+    disk::shutdown_if_started();
+    0
+}
+
+#[cfg(unix)]
+struct ClientGuard {
+    server: Arc<Server>,
+    active_clients: Arc<AtomicUsize>,
+    conn_id: u64,
+}
+
+#[cfg(unix)]
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.server.cancel_connection(self.conn_id);
+        self.server.touch();
+        self.active_clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(unix)]
+fn try_acquire_client(active_clients: &AtomicUsize, max_clients: usize) -> bool {
+    let mut current = active_clients.load(Ordering::Acquire);
+    while current < max_clients {
+        match active_clients.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn handle_socket_client(
+    server: Arc<Server>,
+    stream: UnixStream,
+    conn_id: u64,
+    _guard: ClientGuard,
+) {
+    let Ok(write_stream) = stream.try_clone() else {
+        return;
+    };
+    let _ = write_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+    let sink = ReplySink::new(write_stream);
+    let mut reader = BufReader::new(stream);
+    loop {
+        let incoming = match read_line_capped(&mut reader, MAX_FRAME_BYTES) {
+            Ok(FrameRead::Line(bytes)) => Incoming::Frame(bytes),
+            Ok(FrameRead::TooLarge) => Incoming::TooLarge,
+            Ok(FrameRead::Eof) => Incoming::Eof,
+            Err(_) => Incoming::IoError,
+        };
+        server.touch();
+        let reply = match incoming {
+            Incoming::Eof | Incoming::IoError => break,
+            Incoming::TooLarge => {
+                Response::error(0, "frame_too_large", "request exceeds frame limit")
+            }
+            Incoming::Frame(frame) => match serde_json::from_slice::<Request>(&frame) {
+                Err(error) => Response::error(0, "invalid_argument", error.to_string()),
+                Ok(req) if req.method == "shutdown" && req.params.is_object() => {
+                    // Shared socket mode: shutdown closes only this client's connection.
+                    let _ = sink.send(Response::success(req.id, json!({"ok": true})));
+                    break;
+                }
+                Ok(req) => match server.dispatch(conn_id, &sink, req) {
+                    Ok(None) => continue,
+                    Ok(Some(resp)) | Err(resp) => resp,
+                },
+            },
+        };
+        if sink.send(reply).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn serve_socket_until(config: ServeConfig, socket_path: &Path, exit: &ExitDeadline) -> i32 {
+    let bound = match crate::socket::bind(socket_path) {
+        Ok(crate::socket::BindOutcome::Bound(bound)) => bound,
+        Ok(crate::socket::BindOutcome::AlreadyRunning) => return 0,
+        Err(error) => {
+            eprintln!(
+                "toshi-code-search: socket {}: {error}",
+                socket_path.display()
+            );
+            return 1;
+        }
+    };
+    disk::configure_limits(config.pool_capacity, config.prewarm_max_bytes);
+    let idle_secs = config.idle_secs;
+    let server = Arc::new(Server::new(ServeMode::Socket, MAX_SOCKET_PENDING_SEARCHES));
+    for _ in 0..MAX_SOCKET_SEARCHES {
+        let server = server.clone();
+        thread::spawn(move || server.process_queue());
+    }
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let next_conn_id = AtomicU64::new(1);
+    let mut work_was_active = false;
+    loop {
+        match bound.poll_readable(TICK) {
+            Ok(true) => loop {
+                match bound.accept_same_uid() {
+                    Ok(crate::socket::AcceptResult::Stream(stream)) => {
+                        if !try_acquire_client(&active_clients, MAX_SOCKET_CLIENTS) {
+                            continue;
+                        }
+                        server.touch();
+                        work_was_active = true;
+                        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let guard = ClientGuard {
+                            server: server.clone(),
+                            active_clients: active_clients.clone(),
+                            conn_id,
+                        };
+                        let client_server = server.clone();
+                        let _ = thread::Builder::new()
+                            .name(format!("search-client-{conn_id}"))
+                            .spawn(move || {
+                                handle_socket_client(client_server, stream, conn_id, guard);
+                            });
+                    }
+                    Ok(crate::socket::AcceptResult::RejectedPeer) => continue,
+                    Ok(crate::socket::AcceptResult::WouldBlock) => break,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(20));
+                        break;
+                    }
+                }
+            },
+            Ok(false) => {}
+            Err(_) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let clients = active_clients.load(Ordering::Acquire);
+        let in_flight = server.in_flight.load(Ordering::Acquire);
+        let prewarm_in_flight = disk::prewarm_in_flight();
+        if clients > 0 || in_flight > 0 || prewarm_in_flight > 0 {
+            server.touch();
+            work_was_active = true;
+            continue;
+        }
+        if work_was_active {
+            server.touch();
+            work_was_active = false;
+        }
+        let elapsed = server
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed();
+        if !bound.still_bound() || idle_exit_due(idle_secs, in_flight, prewarm_in_flight, elapsed) {
+            break;
+        }
+    }
+    exit.arm();
+    server.stop();
+    let _ = server.ready.wait_timeout_while(
+        server
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        TICK,
+        |_| server.in_flight.load(Ordering::Acquire) != 0,
+    );
+    drop(bound);
     disk::shutdown_if_started();
     0
 }

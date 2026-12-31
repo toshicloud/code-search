@@ -1,7 +1,14 @@
-//! Child process ownership, `ping` handshake negotiation, and pipe draining.
+//! Transport ownership (stdio child process or shared Unix domain socket),
+//! `ping` handshake negotiation, and pipe draining.
 
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::net::Shutdown;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -10,7 +17,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::protocol::{PROTOCOL_VERSION, frame, read_responses};
-use crate::{Action, ClientConfig, Dispatch, Pending, QUEUE_SIZE, SpawnLimits, lock, next_id};
+use crate::{
+    Action, ClientConfig, Dispatch, MAX_SOCKET_PATH_BYTES, Pending, QUEUE_SIZE, SpawnLimits, lock,
+    next_id,
+};
 
 const STDERR_LIMIT: usize = 4096;
 
@@ -62,8 +72,14 @@ impl Stderr {
     }
 }
 
+enum Transport {
+    Stdio(Child),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
 pub(crate) struct Connection {
-    child: Child,
+    transport: Transport,
     pub(crate) pending: Pending,
     pub(crate) writer: mpsc::SyncSender<Vec<u8>>,
     stderr: Stderr,
@@ -87,8 +103,166 @@ pub(crate) fn spawn_args_with_limits(config: &ClientConfig, limits: SpawnLimits)
     args
 }
 
+#[cfg(unix)]
+pub(crate) fn spawn_socket_args(
+    config: &ClientConfig,
+    limits: SpawnLimits,
+    socket_path: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = spawn_args_with_limits(config, limits)
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    args.push(OsString::from("--socket"));
+    args.push(socket_path.as_os_str().to_owned());
+    args
+}
+
+#[cfg(unix)]
+fn validate_socket_path(socket_path: &Path) -> io::Result<()> {
+    let bytes = socket_path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() > MAX_SOCKET_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix domain socket path",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn reap_detached_child(mut child: Child) {
+    let _ = thread::Builder::new()
+        .name("search-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 impl Connection {
-    pub(crate) fn spawn(
+    pub(crate) fn connect_or_spawn(
+        bin: PathBuf,
+        dispatch: &Dispatch,
+        config: &Arc<ClientConfig>,
+        limits: SpawnLimits,
+        socket_path: Option<&Path>,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        if let Some(socket_path) = socket_path
+            && let Ok(conn) = Self::connect_unix(&bin, dispatch, config, limits, socket_path)
+        {
+            return Ok(conn);
+        }
+        #[cfg(not(unix))]
+        let _ = socket_path;
+        Self::spawn_stdio(bin, dispatch, config, limits)
+    }
+
+    #[cfg(unix)]
+    fn connect_unix(
+        bin: &Path,
+        dispatch: &Dispatch,
+        config: &Arc<ClientConfig>,
+        limits: SpawnLimits,
+        socket_path: &Path,
+    ) -> io::Result<Self> {
+        validate_socket_path(socket_path)?;
+        let stream = match UnixStream::connect(socket_path) {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Self::spawn_and_connect_unix(bin, config, limits, socket_path)?
+            }
+            Err(err) => return Err(err),
+        };
+        Self::attach_unix(stream, dispatch, config)
+    }
+
+    #[cfg(unix)]
+    fn spawn_and_connect_unix(
+        bin: &Path,
+        config: &ClientConfig,
+        limits: SpawnLimits,
+        socket_path: &Path,
+    ) -> io::Result<UnixStream> {
+        let mut child = Some(
+            Command::new(bin)
+                .args(spawn_socket_args(config, limits, socket_path))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let deadline = Instant::now() + config.ping_timeout;
+        let backoffs_ms = [10u64, 20, 40, 80, 100];
+        let mut attempt = 0usize;
+        let result = loop {
+            let delay = Duration::from_millis(backoffs_ms[attempt.min(backoffs_ms.len() - 1)]);
+            attempt += 1;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                thread::sleep(delay.min(remaining));
+            }
+            match UnixStream::connect(socket_path) {
+                Ok(stream) => break Ok(stream),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    if let Some(proc) = child.as_mut()
+                        && let Ok(Some(status)) = proc.try_wait()
+                    {
+                        child = None;
+                        if !status.success() {
+                            break Err(io::Error::other(format!(
+                                "socket daemon exited with status {status}"
+                            )));
+                        }
+                        // Status 0 indicates another concurrent instance won the lock; keep waiting.
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(err);
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        if let Some(proc) = child {
+            reap_detached_child(proc);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    fn attach_unix(
+        stream: UnixStream,
+        dispatch: &Dispatch,
+        config: &Arc<ClientConfig>,
+    ) -> io::Result<Self> {
+        let read_stream = stream.try_clone()?;
+        let write_stream = stream.try_clone()?;
+        let (writer, frames) = mpsc::sync_channel(QUEUE_SIZE);
+        let mut connection = Self {
+            transport: Transport::Unix(stream),
+            pending: Pending::default(),
+            writer,
+            stderr: Stderr::default(),
+            config: config.clone(),
+        };
+        if let Err(err) = connection.start_io(read_stream, write_stream, dispatch, frames, true) {
+            connection.stop();
+            return Err(err);
+        }
+        Ok(connection)
+    }
+
+    fn spawn_stdio(
         bin: PathBuf,
         dispatch: &Dispatch,
         config: &Arc<ClientConfig>,
@@ -100,20 +274,27 @@ impl Connection {
         if cfg!(target_os = "macos") {
             command.args(["--parent-pid", &std::process::id().to_string()]);
         }
-        let child = command
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
         let (writer, frames) = mpsc::sync_channel(QUEUE_SIZE);
         let mut connection = Self {
-            child,
+            transport: Transport::Stdio(child),
             pending: Pending::default(),
             writer,
             stderr: Stderr::default(),
             config: config.clone(),
         };
-        if let Err(err) = connection.start_io(dispatch, frames) {
+        if let Err(err) = connection
+            .stderr
+            .drain(stderr_pipe)
+            .and_then(|()| connection.start_io(stdout, stdin, dispatch, frames, false))
+        {
             connection.stop();
             return Err(io::Error::other(
                 connection.stderr.diagnostic(&err.to_string()),
@@ -122,11 +303,18 @@ impl Connection {
         Ok(connection)
     }
 
-    fn start_io(&mut self, dispatch: &Dispatch, frames: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
-        self.stderr
-            .drain(self.child.stderr.take().expect("piped stderr"))?;
-        let mut stdin = self.child.stdin.take().expect("piped stdin");
-        let stdout = self.child.stdout.take().expect("piped stdout");
+    fn start_io<R, W>(
+        &mut self,
+        reader: R,
+        mut writer: W,
+        dispatch: &Dispatch,
+        frames: mpsc::Receiver<Vec<u8>>,
+        require_exact_version: bool,
+    ) -> io::Result<()>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
         let reading = self.pending.clone();
         let writing = self.pending.clone();
         let reader_done = dispatch.clone();
@@ -139,7 +327,7 @@ impl Connection {
         thread::Builder::new()
             .name("search-reader".into())
             .spawn(move || {
-                let _ = read_responses(stdout, &reading);
+                let _ = read_responses(reader, &reading);
                 lock(&reading).remove(&ping);
                 let _ = reader_done.send(Action::Closed(reading));
             })?;
@@ -147,7 +335,7 @@ impl Connection {
             .name("search-writer".into())
             .spawn(move || {
                 for frame in frames {
-                    if stdin.write_all(&frame).is_err() {
+                    if writer.write_all(&frame).is_err() {
                         let _ = writer_done.send(Action::Closed(writing));
                         break;
                     }
@@ -172,6 +360,19 @@ impl Connection {
                 self.config.binary_label
             )));
         }
+        if require_exact_version
+            && result.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
+        {
+            let version = result
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("missing");
+            return Err(io::Error::other(format!(
+                "incompatible {} version {version}; expected {}",
+                self.config.binary_label,
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
         if response.error.is_some() || result.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(io::Error::other(format!(
                 "invalid {} ping response",
@@ -182,15 +383,24 @@ impl Connection {
     }
 
     pub(crate) fn shutdown(mut self) {
-        if let Ok(bytes) = frame(next_id(), "shutdown", json!({})) {
-            let _ = self.writer.try_send(bytes);
-        }
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+        match &mut self.transport {
+            Transport::Stdio(child) => {
+                if let Ok(bytes) = frame(next_id(), "shutdown", json!({})) {
+                    let _ = self.writer.try_send(bytes);
+                }
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => thread::sleep(Duration::from_millis(10)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            #[cfg(unix)]
+            Transport::Unix(_) => {
+                // Close only this client's stream so the shared daemon keeps serving peers.
+                self.stop();
             }
         }
     }
@@ -208,7 +418,7 @@ impl Connection {
             .spawn()
             .expect("spawn sleep");
         Self {
-            child,
+            transport: Transport::Stdio(child),
             pending: Pending::default(),
             writer,
             stderr: Stderr::default(),
@@ -217,8 +427,16 @@ impl Connection {
     }
 
     fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.transport {
+            Transport::Stdio(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(unix)]
+            Transport::Unix(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
