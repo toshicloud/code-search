@@ -784,6 +784,13 @@ fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
     RUNTIME.session_prewarmer()
 }
 
+pub(super) fn is_global_prewarmer(prewarmer: &Arc<SessionPrewarmer>) -> bool {
+    RUNTIME
+        .prewarmer
+        .get()
+        .is_some_and(|global| Arc::ptr_eq(global, prewarmer))
+}
+
 /// Stop the prewarmer and the idle reaper, waiting [`SHUTDOWN_JOIN_TIMEOUT`] for both together.
 pub(crate) fn shutdown_if_started() {
     let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;

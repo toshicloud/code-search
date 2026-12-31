@@ -14,6 +14,7 @@ mod lines;
 mod slice;
 #[path = "code_search_uncertainty.rs"]
 mod uncertainty;
+pub(super) use uncertainty::looks_like_regex_or_code_syntax;
 
 pub(crate) use lines::{
     bounded, bounded_numbered, bounded_numbered_to, bounded_to, clip, shown_path,

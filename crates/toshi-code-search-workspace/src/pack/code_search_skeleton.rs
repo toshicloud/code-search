@@ -3,18 +3,239 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use crate::{FsError, FsErrorKind, ReadPolicy};
+
+use super::super::fs::Fs;
+use super::super::{path, sandbox_fs};
 use super::{
-    CodeSearchArgs, LINE_BYTES, SEARCH_CANDIDATES, Scope, WorkspaceCodeSearch, below_prefix, diff,
-    format,
+    CodeSearchArgs, CodeSearchServices, Failure, LINE_BYTES, Outcome, SEARCH_CANDIDATES, Scope,
+    WorkspaceCodeSearch, answer_hits, below_prefix, diff, done, format, lock, relative_prefix,
+    within,
 };
-use crate::code_search::{SymbolDef, SymbolKind};
+use crate::code_search::{
+    SymbolDef, SymbolKind, is_junk_dir, is_obvious_binary_ext, is_walk_cancelled,
+};
 use crate::pack::provenance::{Answer, PathRole};
+use toshi_code_search::engine::is_denied_secret_path;
 
 #[path = "code_search_enoent.rs"]
 pub(super) mod enoent;
 
 pub(crate) const SKELETON_MAX_BYTES: usize = 10_000;
 const MAX_CONFIRM: usize = 128;
+
+/// Zero-walk fast path for cold `mode="skeleton"` when the caller names explicit regular file
+/// path(s) via `query` or `path_prefix`. Returns `None` to fall through to the standard indexed
+/// path whenever any candidate is missing, a directory, glob/wildcard, denied, gitignored,
+/// oversized, binary, or symlink-escaped.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_indexless_skeleton(
+    workspace: &str,
+    folder: &str,
+    base: &str,
+    has_prefix: bool,
+    max_file_bytes: usize,
+    args: &CodeSearchArgs,
+    fs: &dyn Fs,
+    policy: Option<&ReadPolicy>,
+    services: &CodeSearchServices<'_>,
+    selection: &lock::Selection,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<Outcome> {
+    if is_cancelled() {
+        return Some(Err(Failure::Host(FsError::cancelled())));
+    }
+    let candidates = collect_explicit_file_candidates(workspace, folder, has_prefix, &args.query)?;
+    for (rel, abs) in &candidates {
+        if sandbox_fs::check_read(policy, abs).is_err() || is_denied_secret_path(rel) {
+            return None;
+        }
+        if selection
+            .glob
+            .as_ref()
+            .is_some_and(|glob| !glob.matches(rel))
+        {
+            return None;
+        }
+        if rel.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+            return None;
+        }
+        if !has_prefix && (has_junk_ancestor(rel) || is_obvious_binary_ext(rel)) {
+            return None;
+        }
+    }
+
+    let mut ephemeral = WorkspaceCodeSearch::with_max_file_bytes(workspace, max_file_bytes).ok()?;
+    if let Some(store) = services.cache.parse_cache() {
+        ephemeral = ephemeral.with_parse_cache(store);
+    }
+    let rel_paths: Vec<String> = candidates.iter().map(|(rel, _)| rel.clone()).collect();
+    let prefix = relative_prefix(folder, workspace);
+    let leased_prefix = has_prefix
+        .then_some(prefix.as_str())
+        .filter(|p| !p.is_empty());
+    if let Err(err) =
+        ephemeral.load_ignore_files_for_paths(fs, policy, &rel_paths, leased_prefix, is_cancelled)
+    {
+        return is_walk_cancelled(&err).then(|| Err(Failure::Host(FsError::cancelled())));
+    }
+    if candidates
+        .iter()
+        .any(|(rel, _)| ephemeral.is_ignored_path(rel, false))
+    {
+        return None;
+    }
+
+    if is_cancelled() {
+        return Some(Err(Failure::Host(FsError::cancelled())));
+    }
+    let abs_refs: Vec<&str> = candidates.iter().map(|(_, abs)| abs.as_str()).collect();
+    let stats = fs.stat_batch(&abs_refs);
+    if stats.len() != candidates.len() {
+        return None;
+    }
+    for ((_, abs), stat_res) in candidates.iter().zip(stats) {
+        match stat_res {
+            Ok(Some(stat)) => {
+                if stat.dir || stat.size > max_file_bytes as u64 {
+                    return None;
+                }
+                let Ok(stat_abs) = path::absolute(&stat.path) else {
+                    return None;
+                };
+                if stat_abs != *abs || !within(workspace, &stat_abs) || !within(folder, &stat_abs) {
+                    return None;
+                }
+            }
+            Err(err) if err.kind == FsErrorKind::Cancelled => {
+                return Some(Err(Failure::Host(FsError::cancelled())));
+            }
+            Ok(None) | Err(_) => return None,
+        }
+    }
+
+    if is_cancelled() {
+        return Some(Err(Failure::Host(FsError::cancelled())));
+    }
+    let reads = fs.read_batch(&abs_refs);
+    if reads.len() != candidates.len() {
+        return None;
+    }
+    for ((_, abs), read_res) in candidates.iter().zip(reads) {
+        match read_res {
+            Ok(contents) => {
+                if contents.bytes.len() > max_file_bytes || contents.bytes.contains(&0) {
+                    return None;
+                }
+                let text = match String::from_utf8(contents.bytes) {
+                    Ok(text) => text,
+                    Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                };
+                if text.len() > max_file_bytes {
+                    return None;
+                }
+                if ephemeral.upsert_on_edit(abs, &text, policy) != Ok(true) {
+                    return None;
+                }
+            }
+            Err(err) if err.kind == FsErrorKind::Cancelled => {
+                return Some(Err(Failure::Host(FsError::cancelled())));
+            }
+            Err(_) => return None,
+        }
+    }
+    if is_cancelled() {
+        return Some(Err(Failure::Host(FsError::cancelled())));
+    }
+
+    let scope = Scope::new(
+        Some(prefix.as_str()).filter(|prefix| !prefix.is_empty()),
+        &[],
+        policy,
+        fs,
+    )
+    .with_services(services)
+    .with_glob(selection.glob.as_ref());
+    {
+        let mut known = scope.read_back.borrow_mut();
+        for (rel, _) in &candidates {
+            known.insert(rel.clone(), true);
+        }
+    }
+    let under = if workspace == base {
+        ""
+    } else {
+        path::below(base, workspace).unwrap_or(workspace)
+    };
+    let answer = answer_hits(&ephemeral, args, &[], under, &scope);
+    Some(Ok(done(answer)))
+}
+
+fn has_junk_ancestor(rel: &str) -> bool {
+    rel.rsplit_once('/').is_some_and(|(parent, _)| {
+        parent
+            .split('/')
+            .any(|seg| !seg.is_empty() && is_junk_dir(seg))
+    })
+}
+
+fn collect_explicit_file_candidates(
+    workspace: &str,
+    folder: &str,
+    has_prefix: bool,
+    query: &str,
+) -> Option<Vec<(String, String)>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        if !has_prefix || folder == workspace {
+            return None;
+        }
+        let rel = path::below(workspace, folder)?;
+        return Some(vec![(rel.to_owned(), folder.to_owned())]);
+    }
+    let ws_root = workspace.trim_end_matches('/');
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for raw_token in trimmed.split(|c: char| c.is_whitespace() || c == ',') {
+        if raw_token.is_empty() {
+            continue;
+        }
+        if raw_token.contains(['*', '?', '[', ']', '{', '}', '\0']) {
+            return None;
+        }
+        let normalized = raw_token.replace('\\', "/");
+        if normalized.starts_with('/')
+            || normalized.starts_with('~')
+            || normalized.contains("://")
+            || normalized.ends_with('/')
+        {
+            return None;
+        }
+        if normalized.split('/').any(|part| part == "..") {
+            return None;
+        }
+        let mut rel_tok = normalized.as_str();
+        while let Some(rest) = rel_tok.strip_prefix("./") {
+            rel_tok = rest;
+        }
+        if rel_tok.is_empty() || rel_tok == "." {
+            return None;
+        }
+        let abs = path::absolute(&format!("{ws_root}/{rel_tok}")).ok()?;
+        if abs == workspace || !within(workspace, &abs) || !within(folder, &abs) {
+            return None;
+        }
+        let rel = path::below(workspace, &abs)?.to_owned();
+        if seen.insert(abs.clone()) {
+            candidates.push((rel, abs));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.truncate(MAX_CONFIRM);
+    Some(candidates)
+}
 
 fn indexed_candidates<'a>(
     search: &WorkspaceCodeSearch,

@@ -15,6 +15,7 @@ use crate::ReadPolicy;
 use super::super::fs::{Contents, DigestStatus, Fs, Stat};
 use super::super::sandbox_fs;
 use super::glob::CompiledGlobFilter;
+use super::lazy::{self, LazyOutcome, ReplayListFs};
 use super::trace::{self, Scope};
 use super::{
     CodeSearchArgs, CodeSearchServices, Confirmed, DiffKind, DiffSource, Failure, MAX_GONE_ROUNDS,
@@ -145,6 +146,17 @@ pub(super) fn history_path_readable(root: &str, rel: &str, policy: Option<&ReadP
         && sandbox_fs::check_read(policy, &format!("{}/{rel}", root.trim_end_matches('/'))).is_ok()
 }
 
+/// Deferred prewarm join strategy when a cold `Search`/`Auto` query falls below the Lazy-AST
+/// threshold and needs to join an in-flight background prewarm before walking the workspace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeferredPrewarmWait {
+    None,
+    /// Startup/shared handle: wait for in-flight publication into `lock` itself.
+    SharedSlot,
+    /// Pooled lookup: wait for a ready pooled workspace that lexically covers the asked root.
+    Pooled,
+}
+
 /// How [`answer_from`] holds an index: the folder its paths are shown below (`""` for none), whether a cold walk of
 /// a folder below its root is merged into it ([`WorkspaceCodeSearch::merge_cold_subtree_at`]), never so for the
 /// shared index, and the flight its cold walks share, where it has one.
@@ -152,6 +164,8 @@ pub(super) struct Answering<'a> {
     pub(super) selection: &'a Selection,
     pub(super) under: &'a str,
     pub(super) subtrees: bool,
+    pub(super) allow_lazy: bool,
+    pub(super) wait_prewarm_after_lazy: DeferredPrewarmWait,
     pub(super) flight: Option<FlightKey<'a>>,
     pub(super) is_cancelled: &'a dyn Fn() -> bool,
 }
@@ -175,6 +189,8 @@ enum Cold {
     Warm,
     /// It is cold there and takes no walk of the folder alone: the caller answers otherwise.
     Refused,
+    /// A deferred prewarm wait returned a ready pooled index for this root.
+    Pooled(Arc<RwLock<WorkspaceCodeSearch>>),
     /// A cold walk answered.
     Answered(Box<Outcome>),
 }
@@ -220,6 +236,15 @@ pub(super) fn answer_from(
     match when_cold(lock, folder, prefix, &ask, &how) {
         Cold::Warm => {}
         Cold::Refused => return (None, gone),
+        Cold::Pooled(pooled) => {
+            let pooled_how = Answering {
+                allow_lazy: false,
+                wait_prewarm_after_lazy: DeferredPrewarmWait::None,
+                flight: None,
+                ..how
+            };
+            return answer_from(&pooled, args, folder, fs, policy, services, pooled_how);
+        }
         Cold::Answered(outcome) => return (Some(*outcome), gone),
     }
     let (mut refreshed, mut rounds, mut changed) = (false, 0, 0);
@@ -463,12 +488,14 @@ fn when_cold(
         (index.fresh_for_cold_walk(), index.mutation_generation())
     };
     let outcome = match prefix {
-        None => cold_answer(lock, cold, ask),
-        Some(prefix) => cold_subtree_answer(lock, cold, folder, prefix, ask),
+        None => cold_answer(lock, cold, folder, ask, how),
+        Some(prefix) => Cold::Answered(Box::new(cold_subtree_answer(
+            lock, cold, folder, prefix, ask,
+        ))),
     };
     // The flight ends once what it walked is installed or merged, never before.
     drop(lead);
-    Cold::Answered(Box::new(outcome))
+    outcome
 }
 
 /// The answer from `walked`, an empty index of the same root ([`WorkspaceCodeSearch::fresh_for_cold_walk`]) made
@@ -479,20 +506,90 @@ fn when_cold(
 fn cold_answer(
     lock: &RwLock<WorkspaceCodeSearch>,
     (mut walked, mut start_mutation): (WorkspaceCodeSearch, u64),
+    folder: &str,
     ask: &Asking<'_, '_>,
-) -> Outcome {
+    how: &Answering<'_>,
+) -> Cold {
+    let mut replay_fs: Option<ReplayListFs<'_>> = None;
+    if how.allow_lazy {
+        let root = walked.workspace_root().to_owned();
+        let max_file_bytes = walked.max_file_bytes();
+        match lazy::try_lazy_search(
+            &root,
+            ask.under,
+            max_file_bytes,
+            ask.args,
+            ask.fs,
+            ask.policy,
+            ask.services,
+            ask.selection,
+            ask.is_cancelled,
+        ) {
+            LazyOutcome::Answered(outcome) => return Cold::Answered(Box::new(outcome)),
+            LazyOutcome::Cancelled => {
+                return Cold::Answered(Box::new(Err(Failure::Host(FsError::cancelled()))));
+            }
+            LazyOutcome::Error(err) => return Cold::Answered(Box::new(unindexed(err))),
+            LazyOutcome::BelowThreshold(cached_lists) => {
+                // Workspace is small (< LAZY_COLD_MIN_FILES): if an in-flight prewarm was deferred
+                // for Lazy-AST, join it now before doing a full foreground walk.
+                if let Some(coord) = ask.services.cache.prewarm_coordinator() {
+                    match how.wait_prewarm_after_lazy {
+                        DeferredPrewarmWait::None => {}
+                        DeferredPrewarmWait::SharedSlot => {
+                            let _ =
+                                coord.wait_or_cancel_in_flight(&root, ask.policy, ask.is_cancelled);
+                            if (ask.is_cancelled)() {
+                                return Cold::Answered(Box::new(Err(Failure::Host(
+                                    FsError::cancelled(),
+                                ))));
+                            }
+                            if read(lock).is_workspace_indexed() {
+                                return Cold::Warm;
+                            }
+                        }
+                        DeferredPrewarmWait::Pooled => {
+                            let ready =
+                                coord.wait_or_cancel_in_flight(&root, ask.policy, ask.is_cancelled);
+                            if (ask.is_cancelled)() {
+                                return Cold::Answered(Box::new(Err(Failure::Host(
+                                    FsError::cancelled(),
+                                ))));
+                            }
+                            if let Some(pooled) = ready {
+                                let usable = {
+                                    let index = read(&pooled);
+                                    index.is_workspace_indexed()
+                                        && index.covers(&root)
+                                        && index.covers(folder)
+                                };
+                                if usable {
+                                    return Cold::Pooled(pooled);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !cached_lists.is_empty() {
+                    replay_fs = Some(ReplayListFs::new(ask.fs, cached_lists));
+                }
+            }
+        }
+    }
+    let walk_fs: &dyn Fs = replay_fs.as_ref().map_or(ask.fs, |replay| replay);
     let (args, limit) = (ask.args, ask.args.display_limit());
     let scope = Scope::new(None, &[], ask.policy, ask.fs)
         .with_services(ask.services)
         .with_glob(ask.selection.glob.as_ref())
         .with_diff_source(ask.diff_source.clone());
     for walk in 1..=MAX_COLD_WALKS {
-        if let Err(error) = walked.index_workspace_with_cancel(ask.fs, ask.policy, ask.is_cancelled)
+        if let Err(error) =
+            walked.index_workspace_with_cancel(walk_fs, ask.policy, ask.is_cancelled)
         {
-            return unindexed(error);
+            return Cold::Answered(Box::new(unindexed(error)));
         }
         if (ask.is_cancelled)() {
-            return Err(Failure::Host(FsError::cancelled()));
+            return Cold::Answered(Box::new(Err(Failure::Host(FsError::cancelled()))));
         }
         let mut index = write(lock);
         if index.is_workspace_indexed() {
@@ -509,21 +606,21 @@ fn cold_answer(
         index.install_cold_workspace_at_mutation(walked, start_mutation);
         drop(index);
         let index = read(lock);
-        return Ok(answered(
+        return Cold::Answered(Box::new(Ok(answered(
             &index,
             args,
             &trace::ranked(&index, args, limit, &scope),
             ask.under,
             &scope,
-        ));
+        ))));
     }
-    Ok(answered(
+    Cold::Answered(Box::new(Ok(answered(
         &walked,
         args,
         &trace::ranked(&walked, args, limit, &scope),
         ask.under,
         &scope,
-    ))
+    ))))
 }
 
 /// The answer from `walked`, an empty index of the same root made at the index's mutation generation `start_mutation`, once it has

@@ -12,10 +12,11 @@ use super::fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found};
 use super::provenance::Answer;
 use super::{Done, Failure, Outcome, path, tool};
 use crate::code_search::{
-    CodeSearchCache, FlightTarget, SearchHit, WorkspaceCodeSearch, is_walk_cancelled,
+    CodeSearchCache, DEFAULT_MAX_FILE_BYTES, FlightTarget, SearchHit, WorkspaceCodeSearch,
+    is_walk_cancelled,
 };
 use crate::test_reports::TestReportCache;
-use lock::{Answering, FlightKey, answer_from};
+use lock::{Answering, DeferredPrewarmWait, FlightKey, answer_from};
 use trace::Scope;
 
 const _: () = assert!(MAX_TRANSITIVE_DEPTH == crate::code_search::MAX_TRANSITIVE_DEPTH);
@@ -49,6 +50,8 @@ mod diff;
 mod format;
 #[path = "code_search_glob.rs"]
 pub mod glob;
+#[path = "code_search_lazy.rs"]
+mod lazy;
 #[path = "code_search_lock.rs"]
 pub mod lock;
 #[path = "code_search_skeleton.rs"]
@@ -258,22 +261,90 @@ pub fn run_code_search_with_cancel(
     let (mut selection, shared) =
         lock::Selection::prepare(args, search, &workspace, &folder, policy)
             .map_err(Failure::Host)?;
-    // Publication at startup fills the existing handle. Never hold its read lock while waiting.
+    // Non-blocking readiness check (never waits for an in-flight prewarm yet).
+    // Only a warm (indexed) session entry suppresses pooled lookup so an unindexed session slot
+    // created during a cold lazy query still adopts a completed background prewarm on Query 2+.
+    let warm_covering = cache.warm_covering(session, policy, &folder);
+    let session_warm = warm_covering.as_ref().is_some_and(|idx| {
+        let guard = lock::read(idx);
+        let rel = relative_prefix(&folder, guard.workspace_root());
+        let prefix = (!rel.is_empty()).then_some(rel.as_str());
+        guard.covers_indexed_prefix(prefix)
+    });
     let mut pooled = None;
-    if let Some(coord) = cache.prewarm_coordinator() {
+    if shared.is_none()
+        && !session_warm
+        && let Some(coord) = cache.prewarm_coordinator()
+    {
+        pooled = coord.lookup_ready(&workspace, policy);
+    }
+    let (shared_warm, active_max_file_bytes) = match shared.as_deref() {
+        Some(root) => {
+            let guard = lock::read(search);
+            let rel = relative_prefix(&folder, root);
+            let prefix = (!rel.is_empty()).then_some(rel.as_str());
+            (guard.covers_indexed_prefix(prefix), guard.max_file_bytes())
+        }
+        None => (false, DEFAULT_MAX_FILE_BYTES),
+    };
+    let pooled_warm = pooled.as_ref().is_some_and(|idx| {
+        let guard = lock::read(idx);
+        guard.is_workspace_indexed() && guard.covers(&workspace) && guard.covers(&folder)
+    });
+    let index_ready = shared_warm || session_warm || pooled_warm;
+
+    // Cold-start fast paths run BEFORE blocking on an in-flight prewarm so Query 1 on a large
+    // repository returns immediately without waiting for a full-workspace tree-sitter walk.
+    if !index_ready && args.diff_kind() == Ok(None) && args.mode() == Ok(SearchMode::Skeleton) {
+        let base_hint = shared.as_deref().unwrap_or(&workspace);
+        if let Some(outcome) = skeleton::try_indexless_skeleton(
+            &workspace,
+            &folder,
+            base_hint,
+            has_prefix,
+            active_max_file_bytes,
+            args,
+            fs,
+            policy,
+            &services,
+            &selection,
+            is_cancelled,
+        ) {
+            return refine_missing_prefix(outcome, &workspace, &folder, has_prefix, fs, policy);
+        }
+    }
+    let lazy_eligible = !index_ready
+        && !has_prefix
+        && args.diff_kind() == Ok(None)
+        && matches!(args.mode(), Ok(SearchMode::Search | SearchMode::Auto))
+        && args.to.as_deref().is_none_or(|to| to.trim().is_empty())
+        && !args.query.trim().is_empty();
+
+    // Publication at startup fills the existing handle. Never hold its read lock while waiting.
+    // When `lazy_eligible` is true, defer joining an in-flight prewarm into `cold_answer` so a
+    // cold large repo answers immediately via Lazy-AST instead of blocking behind a full walk.
+    let mut deferred_shared_wait = false;
+    let mut deferred_pooled_wait = false;
+    if !index_ready && let Some(coord) = cache.prewarm_coordinator() {
         if let Some(root) = shared.as_deref() {
             if !lock::read(search).is_workspace_indexed() {
-                let _ = coord.wait_or_cancel_in_flight(root, policy, is_cancelled);
+                if lazy_eligible {
+                    deferred_shared_wait = true;
+                } else {
+                    let _ = coord.wait_or_cancel_in_flight(root, policy, is_cancelled);
+                    if is_cancelled() {
+                        return Err(Failure::Host(FsError::cancelled()));
+                    }
+                }
+            }
+        } else if !session_warm && pooled.is_none() {
+            if lazy_eligible {
+                deferred_pooled_wait = true;
+            } else {
+                pooled = coord.wait_or_cancel_in_flight(&workspace, policy, is_cancelled);
                 if is_cancelled() {
                     return Err(Failure::Host(FsError::cancelled()));
                 }
-            }
-        } else if cache.warm_covering(session, policy, &workspace).is_none() {
-            pooled = coord
-                .lookup_ready(&workspace, policy)
-                .or_else(|| coord.wait_or_cancel_in_flight(&workspace, policy, is_cancelled));
-            if is_cancelled() {
-                return Err(Failure::Host(FsError::cancelled()));
             }
         }
     }
@@ -294,6 +365,12 @@ pub fn run_code_search_with_cancel(
             selection: &selection,
             under: "",
             subtrees: false,
+            allow_lazy: lazy_eligible && pooled_root.is_none(),
+            wait_prewarm_after_lazy: if deferred_shared_wait && pooled_root.is_none() {
+                DeferredPrewarmWait::SharedSlot
+            } else {
+                DeferredPrewarmWait::None
+            },
             flight: Some(flight),
             is_cancelled,
         };
@@ -323,6 +400,12 @@ pub fn run_code_search_with_cancel(
         selection: &selection,
         under,
         subtrees: true,
+        allow_lazy: lazy_eligible,
+        wait_prewarm_after_lazy: if deferred_pooled_wait {
+            DeferredPrewarmWait::Pooled
+        } else {
+            DeferredPrewarmWait::None
+        },
         flight: Some(flight),
         is_cancelled,
     };

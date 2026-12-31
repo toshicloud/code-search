@@ -1,0 +1,547 @@
+//! Unit tests for cold-start Lazy-AST search.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use super::*;
+use crate::code_search::{CodeSearchCache, PrewarmCoordinator};
+use crate::pack::code_search::{CodeSearchServices, Failure, run_code_search_with_cancel};
+use crate::pack::fs::test_fs::MemFs;
+use crate::parse_cache::{BlobKey, InMemoryParseBlobStore, ParseBlobStore};
+
+struct SpyPrewarmCoordinator {
+    bg_calls: Mutex<Vec<(String, Option<ReadPolicy>)>>,
+    waits: AtomicUsize,
+}
+
+impl SpyPrewarmCoordinator {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bg_calls: Mutex::default(),
+            waits: AtomicUsize::new(0),
+        })
+    }
+
+    fn bg_calls(&self) -> Vec<(String, Option<ReadPolicy>)> {
+        self.bg_calls.lock().unwrap().clone()
+    }
+}
+
+impl PrewarmCoordinator for SpyPrewarmCoordinator {
+    fn lookup_ready(
+        &self,
+        _canonical_root: &str,
+        _policy: Option<&ReadPolicy>,
+    ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
+        None
+    }
+
+    fn wait_or_cancel_in_flight(
+        &self,
+        _canonical_root: &str,
+        _policy: Option<&ReadPolicy>,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>> {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn start_background_prewarm(&self, canonical_root: &str, policy: Option<&ReadPolicy>) {
+        self.bg_calls
+            .lock()
+            .unwrap()
+            .push((canonical_root.to_owned(), policy.cloned()));
+    }
+}
+
+struct CountingParseStore {
+    inner: InMemoryParseBlobStore,
+    parsed_blobs: AtomicUsize,
+}
+
+impl CountingParseStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: InMemoryParseBlobStore::new(),
+            parsed_blobs: AtomicUsize::new(0),
+        })
+    }
+
+    fn parsed_count(&self) -> usize {
+        self.parsed_blobs.load(Ordering::Relaxed)
+    }
+}
+
+impl ParseBlobStore for CountingParseStore {
+    fn get_blob(&self, key: &BlobKey) -> Option<crate::code_search::AstFileAnalysis> {
+        self.inner.get_blob(key)
+    }
+
+    fn put_blob(&self, key: &BlobKey, analysis: &crate::code_search::AstFileAnalysis) {
+        self.parsed_blobs.fetch_add(1, Ordering::Relaxed);
+        self.inner.put_blob(key, analysis);
+    }
+
+    fn load_manifest(&self, workspace_id: &str) -> Option<crate::parse_cache::MerkleManifest> {
+        self.inner.load_manifest(workspace_id)
+    }
+
+    fn save_manifest(&self, workspace_id: &str, manifest: &crate::parse_cache::MerkleManifest) {
+        self.inner.save_manifest(workspace_id, manifest);
+    }
+}
+
+fn sample_repo(extra_noise: usize) -> MemFs {
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "/w/src/auth.rs".into(),
+            "pub fn verify_session_token(raw: &str) -> bool {\n    !raw.is_empty()\n}\n".into(),
+        ),
+        (
+            "/w/src/router.rs".into(),
+            "pub fn dispatch_http_route(path: &str) -> usize {\n    path.len()\n}\n".into(),
+        ),
+        (
+            "/w/src/metrics.rs".into(),
+            "pub fn record_latency_sample_42(ms: u64) -> u64 {\n    ms\n}\n".into(),
+        ),
+    ];
+    for i in 0..extra_noise {
+        files.push((
+            format!("/w/src/noise_{i:02}.rs"),
+            format!("pub fn unrelated_helper_{i:02}(v: usize) -> usize {{ v + {i} }}\n"),
+        ));
+    }
+    MemFs::from_owned(&files)
+}
+
+#[test]
+fn cold_auto_and_search_parse_only_matching_files_and_never_claim_complete_caller_check() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let fs = sample_repo(12);
+    for mode in [None, Some("search".to_owned())] {
+        let parse_store = CountingParseStore::new();
+        let coord = SpyPrewarmCoordinator::new();
+        let cache = CodeSearchCache::default()
+            .with_parse_cache(Arc::clone(&parse_store) as Arc<dyn ParseBlobStore>)
+            .with_prewarm_coordinator(Arc::clone(&coord) as Arc<dyn PrewarmCoordinator>);
+        let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+        let policy = ReadPolicy::default();
+        let args = CodeSearchArgs {
+            query: "verify_session_token".into(),
+            mode: mode.clone(),
+            ..Default::default()
+        };
+        let out = run_code_search_with_cancel(
+            CodeSearchServices::indexes(&search, &cache),
+            &args,
+            &fs,
+            "s1",
+            Some(&policy),
+            Some("/w"),
+            &|| false,
+        )
+        .expect("lazy search succeeds");
+
+        assert!(out.text.contains("src/auth.rs"), "{mode:?}: {}", out.text);
+        assert!(
+            out.text.contains("verify_session_token"),
+            "{mode:?}: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("caller_check: complete"),
+            "partial lazy subset must never emit caller_check: complete: {}",
+            out.text
+        );
+        assert_eq!(
+            parse_store.parsed_count(),
+            1,
+            "only the 1 matching file should be AST-parsed out of 15 ({mode:?})"
+        );
+        assert_eq!(
+            coord.waits.load(Ordering::Relaxed),
+            0,
+            "lazy search must not block on wait_or_cancel_in_flight"
+        );
+        assert!(
+            !search.read().unwrap().is_workspace_indexed(),
+            "lazy ephemeral index must not mark full workspace indexed"
+        );
+    }
+}
+
+#[test]
+fn background_prewarm_starts_only_when_policy_is_present() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let fs = sample_repo(6);
+    let args = CodeSearchArgs {
+        query: "verify_session_token".into(),
+        ..Default::default()
+    };
+
+    // policy = None -> must NOT start background prewarm.
+    let coord_none = SpyPrewarmCoordinator::new();
+    let cache_none = CodeSearchCache::default()
+        .with_prewarm_coordinator(Arc::clone(&coord_none) as Arc<dyn PrewarmCoordinator>);
+    let search_none = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search_none, &cache_none),
+        &args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/auth.rs"), "{}", out.text);
+    assert!(
+        coord_none.bg_calls().is_empty(),
+        "background prewarm must not fire without a policy"
+    );
+
+    // policy = Some(...) -> MUST trigger background prewarm asynchronously.
+    let coord_some = SpyPrewarmCoordinator::new();
+    let cache_some = CodeSearchCache::default()
+        .with_prewarm_coordinator(Arc::clone(&coord_some) as Arc<dyn PrewarmCoordinator>);
+    let search_some = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let policy = ReadPolicy {
+        read_denies: vec!["/w/secrets/**".into()],
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search_some, &cache_some),
+        &args,
+        &fs,
+        "s1",
+        Some(&policy),
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/auth.rs"), "{}", out.text);
+    assert_eq!(coord_some.bg_calls(), vec![("/w".to_owned(), Some(policy))]);
+}
+
+#[test]
+fn denied_secret_policy_and_gitignored_files_are_never_read_or_leaked() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let mut files: Vec<(String, String)> = vec![
+        ("/w/.gitignore".into(), "ignored/**\n*.gen.rs\n".into()),
+        (
+            "/w/src/public.rs".into(),
+            "pub fn secret_probe_target() -> usize { 1 }\n".into(),
+        ),
+        ("/w/.env".into(), "secret_probe_target=HUNTER2_ENV\n".into()),
+        (
+            "/w/private/hidden.rs".into(),
+            "pub fn secret_probe_target() { /* HUNTER2_POLICY */ }\n".into(),
+        ),
+        (
+            "/w/ignored/skip.rs".into(),
+            "pub fn secret_probe_target() { /* HUNTER2_IGNORE */ }\n".into(),
+        ),
+        (
+            "/w/src/out.gen.rs".into(),
+            "pub fn secret_probe_target() { /* HUNTER2_GEN */ }\n".into(),
+        ),
+    ];
+    for i in 0..6 {
+        files.push((
+            format!("/w/src/pad_{i}.rs"),
+            format!("pub fn pad_{i}() {{}}\n"),
+        ));
+    }
+    let fs = MemFs::from_owned(&files).with_links(&[("/w/src/link.rs", "/outside/escape.rs")]);
+    fs.put(
+        "/w/src/link.rs",
+        "pub fn secret_probe_target() { /* HUNTER2_LINK */ }\n",
+    );
+    let policy = ReadPolicy {
+        read_denies: vec!["/w/private/**".into()],
+        ..Default::default()
+    };
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let cache = CodeSearchCache::default();
+    let args = CodeSearchArgs {
+        query: "secret_probe_target".into(),
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        Some(&policy),
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/public.rs"), "{}", out.text);
+    for forbidden in [
+        ".env",
+        "HUNTER2_ENV",
+        "private/hidden.rs",
+        "HUNTER2_POLICY",
+        "ignored/skip.rs",
+        "HUNTER2_IGNORE",
+        "out.gen.rs",
+        "HUNTER2_GEN",
+        "src/link.rs",
+        "HUNTER2_LINK",
+    ] {
+        assert!(
+            !out.text.contains(forbidden),
+            "leaked {forbidden}: {}",
+            out.text
+        );
+    }
+    for untouched in [
+        "/w/.env",
+        "/w/private/hidden.rs",
+        "/w/ignored/skip.rs",
+        "/w/src/out.gen.rs",
+    ] {
+        assert!(
+            !fs.touched(untouched),
+            "must never touch {untouched}: {:?}",
+            fs.calls()
+        );
+    }
+}
+
+#[test]
+fn regex_multi_token_glob_and_max_bytes_work_in_lazy_mode() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "/w/src/alpha.rs".into(),
+            "pub fn record_latency_sample_42(ms: u64) -> u64 {\n    // multi token latency sample\n    ms + 42\n}\n".into(),
+        ),
+        (
+            "/w/src/beta.rs".into(),
+            "pub fn record_latency_other(ms: u64) -> u64 {\n    ms\n}\n".into(),
+        ),
+        (
+            "/w/docs/guide.md".into(),
+            "# record_latency_sample_42 guide\nmulti token latency sample\n".into(),
+        ),
+    ];
+    for i in 0..6 {
+        files.push((
+            format!("/w/src/filler_{i}.rs"),
+            format!("pub fn filler_{i}() {{}}\n"),
+        ));
+    }
+    let fs = MemFs::from_owned(&files);
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let cache = CodeSearchCache::default();
+
+    // Regex-like query selects the regex-matching file first.
+    let regex_args = CodeSearchArgs {
+        query: "record_latency_sample_[0-9]+".into(),
+        ..Default::default()
+    };
+    let regex_out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &regex_args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(
+        regex_out.text.contains("src/alpha.rs"),
+        "{}",
+        regex_out.text
+    );
+
+    // Multi-token + glob filtering excludes docs/guide.md.
+    let glob_args = CodeSearchArgs {
+        query: "latency sample 42".into(),
+        glob: Some(super::super::GlobFilter::One("src/**/*.rs".into())),
+        ..Default::default()
+    };
+    let glob_out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &glob_args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(glob_out.text.contains("src/alpha.rs"), "{}", glob_out.text);
+    assert!(
+        !glob_out.text.contains("docs/guide.md"),
+        "{}",
+        glob_out.text
+    );
+
+    // max_bytes cap is strictly enforced.
+    let cap_args = CodeSearchArgs {
+        query: "record_latency_sample_42".into(),
+        max_bytes: Some(256),
+        ..Default::default()
+    };
+    let cap_out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &cap_args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(
+        cap_out.text.len() <= 256,
+        "len={} > 256: {}",
+        cap_out.text.len(),
+        cap_out.text
+    );
+}
+
+#[test]
+fn cancellation_mid_walk_aborts_cleanly_without_background_prewarm() {
+    let _guard = LazyMinFilesGuard::set(4);
+    struct CancelOnReadBatch {
+        inner: MemFs,
+        cancelled: AtomicBool,
+    }
+    impl Fs for CancelOnReadBatch {
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            self.inner.stat(path)
+        }
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            self.inner.read(path)
+        }
+        fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.inner.read_batch(paths)
+        }
+        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+            self.inner.list(path)
+        }
+        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+            self.inner.write(path, bytes, if_digest)
+        }
+        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+            self.inner.delete(path, if_digest)
+        }
+    }
+
+    let fs = CancelOnReadBatch {
+        inner: sample_repo(8),
+        cancelled: AtomicBool::new(false),
+    };
+    let coord = SpyPrewarmCoordinator::new();
+    let cache = CodeSearchCache::default()
+        .with_prewarm_coordinator(Arc::clone(&coord) as Arc<dyn PrewarmCoordinator>);
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let policy = ReadPolicy::default();
+    let args = CodeSearchArgs {
+        query: "verify_session_token".into(),
+        ..Default::default()
+    };
+    let outcome = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        Some(&policy),
+        Some("/w"),
+        &|| fs.cancelled.load(Ordering::SeqCst),
+    );
+    assert_eq!(outcome, Err(Failure::Host(FsError::cancelled())));
+    assert!(
+        coord.bg_calls().is_empty(),
+        "cancelled search must not trigger background prewarm"
+    );
+}
+
+#[test]
+fn below_threshold_falls_through_to_normal_full_indexing_without_double_listing() {
+    let _guard = LazyMinFilesGuard::set(10);
+    let fs = sample_repo(2); // 5 files total < 10
+    let coord = SpyPrewarmCoordinator::new();
+    let cache = CodeSearchCache::default()
+        .with_prewarm_coordinator(Arc::clone(&coord) as Arc<dyn PrewarmCoordinator>);
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let args = CodeSearchArgs {
+        query: "verify_session_token".into(),
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/auth.rs"), "{}", out.text);
+    assert!(
+        search.read().unwrap().is_workspace_indexed(),
+        "below threshold must fall through and populate full workspace index"
+    );
+    assert_eq!(
+        fs.count("list /w"),
+        1,
+        "fallback walk must reuse cached directory listing"
+    );
+    assert!(coord.bg_calls().is_empty());
+}
+
+#[test]
+fn lazy_search_honors_active_index_max_file_bytes() {
+    let _guard = LazyMinFilesGuard::set(4);
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "/w/src/small.rs".into(),
+            "pub fn max_bytes_needle() -> usize { 1 }\n".into(),
+        ),
+        (
+            "/w/src/oversized.rs".into(),
+            format!(
+                "pub fn max_bytes_needle() -> usize {{ /* {} */ 2 }}\n",
+                "x".repeat(200)
+            ),
+        ),
+    ];
+    for i in 0..5 {
+        files.push((
+            format!("/w/src/pad_{i}.rs"),
+            format!("pub fn pad_{i}() {{}}\n"),
+        ));
+    }
+    let fs = MemFs::from_owned(&files);
+    let search = RwLock::new(WorkspaceCodeSearch::with_max_file_bytes("/w", 128).unwrap());
+    let cache = CodeSearchCache::default();
+    let args = CodeSearchArgs {
+        query: "max_bytes_needle".into(),
+        ..Default::default()
+    };
+    let out = run_code_search_with_cancel(
+        CodeSearchServices::indexes(&search, &cache),
+        &args,
+        &fs,
+        "s1",
+        None,
+        Some("/w"),
+        &|| false,
+    )
+    .unwrap();
+    assert!(out.text.contains("src/small.rs"), "{}", out.text);
+    assert!(
+        !out.text.contains("src/oversized.rs"),
+        "oversized file exceeding active max_file_bytes must be skipped: {}",
+        out.text
+    );
+}

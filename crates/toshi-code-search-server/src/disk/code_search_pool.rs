@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use crate::protocol::SandboxReadPolicyWire;
 use crate::workspace::code_search::{PrewarmCoordinator, WorkspaceCodeSearch};
 use crate::workspace::{ReadPolicy, policy_partition};
 
-use super::{SessionPrewarmer, reaper::register_shared_index, session_prewarmer};
+use super::{
+    SessionPrewarmer, ensure_idle_reaper, is_global_prewarmer, is_serve_process, prewarm_enabled,
+    reaper::register_shared_index, session_prewarmer,
+};
 
 /// Default maximum number of workspace indexes kept warm in the shared pool.
 pub const DEFAULT_SHARED_POOL_CAPACITY: usize = 2;
@@ -270,6 +274,26 @@ impl PrewarmCoordinator for BundlePrewarmCoordinator {
         // Also closes the race where publication finished between the fast path
         // and our first acquisition of the flight mutex.
         runner.pool.lookup_ready(key)
+    }
+
+    fn start_background_prewarm(&self, canonical_root: &str, policy: Option<&ReadPolicy>) {
+        let Some(policy) = policy else {
+            return;
+        };
+        if !prewarm_enabled() {
+            return;
+        }
+        if is_global_prewarmer(&self.0) {
+            if !is_serve_process() {
+                return;
+            }
+            ensure_idle_reaper(crate::disk::new_code_search);
+        }
+        let asked = SandboxReadPolicyWire {
+            read_denies: policy.read_denies.clone(),
+            read_exceptions: policy.read_exceptions.clone(),
+        };
+        let _ = self.0.enqueue_scoped(canonical_root, asked);
     }
 }
 

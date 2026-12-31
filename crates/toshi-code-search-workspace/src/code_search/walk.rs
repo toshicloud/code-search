@@ -28,6 +28,7 @@ pub(super) const READ_CHUNK: usize = 32;
 const LIST_BATCH: usize = 32;
 /// How many entries are stated in one batch.
 const STAT_CHUNK: usize = 64;
+mod discover;
 mod parse;
 use parse::{ParseInput, ParsePool, ReadableFile, prepare_all};
 
@@ -72,14 +73,14 @@ const JUNK_DIRS: &[&str] = &[
 ];
 
 /// Whether the root-relative folder `rel` is named as one of [`JUNK_DIRS`].
-fn is_junk_dir(rel: &str) -> bool {
+pub(crate) fn is_junk_dir(rel: &str) -> bool {
     rel.rsplit('/')
         .next()
         .is_some_and(|name| JUNK_DIRS.contains(&name))
 }
 
 /// Whether root-relative `rel` has an extension that is always binary, so a walk skips it before reading it.
-fn is_obvious_binary_ext(rel: &str) -> bool {
+pub(crate) fn is_obvious_binary_ext(rel: &str) -> bool {
     let Some(ext) = rel
         .rsplit('/')
         .next()
@@ -721,7 +722,7 @@ impl WorkspaceCodeSearch {
 }
 
 /// Parse a `"sha256:<hex64>"` content digest into its raw 32 bytes.
-fn parse_sha256_digest(digest: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_sha256_digest(digest: &str) -> Option<[u8; 32]> {
     digest
         .strip_prefix("sha256:")
         .filter(|hex| is_valid_hex64(hex))
