@@ -23,6 +23,8 @@ use crate::workspace::{FsErrorKind, ReadPolicy};
 const RACY_WINDOW_NS: i128 = 2_000_000_000;
 /// Above this many changed files, reset the index so the next search does one clean walk.
 const MAX_FRESHNESS_CHANGES: usize = 128;
+/// Bounded retry attempts when a concurrent writer advances generation during sync.
+const MAX_SYNC_RETRIES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileSig {
@@ -145,45 +147,97 @@ impl DiskFreshnessStore {
         disk: &DiskFs,
         policy: Option<&ReadPolicy>,
     ) {
-        let Some((generation, indexed)) = index_state(search) else {
-            return;
-        };
-        if !indexed {
-            return;
-        }
-        let Some(snapshot) = self.get_matching(search, generation) else {
-            // No snapshot yet (e.g. background prewarm finished before the first search):
-            // capture one now so all subsequent searches stay fresh.
-            self.capture(search, real_root, policy);
-            return;
-        };
-        let sync_now_ns = now_ns();
-        let seen_seq = snapshot.force_sync_seq;
-        let was_force_sync = snapshot.force_sync;
-        let outcome = check_changes(search, &snapshot, real_root, disk, policy);
-        match outcome {
-            CheckOutcome::Clean => {
-                if was_force_sync {
-                    self.finish_force_sync(search, seen_seq, sync_now_ns);
-                }
+        self.sync_if_indexed_with_hook(search, real_root, disk, policy, &mut || {});
+    }
+
+    fn sync_if_indexed_with_hook(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        real_root: &Path,
+        disk: &DiskFs,
+        policy: Option<&ReadPolicy>,
+        before_apply: &mut dyn FnMut(),
+    ) {
+        for attempt in 0..MAX_SYNC_RETRIES {
+            let Some((generation, indexed)) = index_state(search) else {
+                return;
+            };
+            if !indexed {
+                return;
             }
-            CheckOutcome::Reset => {
-                {
-                    let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
-                    index.reset();
-                }
-                self.remove(search);
-            }
-            CheckOutcome::Apply(plan) => {
-                let Some(next_snap) =
-                    apply_plan(search, snapshot, plan, real_root, sync_now_ns, policy)
-                else {
-                    self.remove(search);
+            let snapshot = match self.lookup_snapshot(search, generation) {
+                SnapshotLookup::Matched(snap) => snap,
+                SnapshotLookup::Absent if attempt == 0 => {
+                    // No snapshot yet (e.g. background prewarm finished before the first search):
+                    // capture one now so all subsequent searches stay fresh.
+                    self.capture(search, real_root, policy);
                     return;
-                };
-                self.put_synced(search, next_snap, seen_seq);
+                }
+                SnapshotLookup::Absent | SnapshotLookup::StaleForced => {
+                    // A forced invalidation was pending or a concurrent non-freshness writer moved
+                    // generation past our baseline; fail closed with reset rather than baselining
+                    // over missed creations.
+                    self.reset_and_remove(search);
+                    return;
+                }
+                SnapshotLookup::Stale if attempt == 0 => {
+                    self.capture(search, real_root, policy);
+                    return;
+                }
+                SnapshotLookup::Stale => {
+                    self.reset_and_remove(search);
+                    return;
+                }
+            };
+            let sync_now_ns = now_ns();
+            let seen_seq = snapshot.force_sync_seq;
+            let was_force_sync = snapshot.force_sync;
+            let outcome = check_changes(search, &snapshot, real_root, disk, policy);
+            match outcome {
+                CheckOutcome::Clean => {
+                    if was_force_sync {
+                        self.finish_force_sync(search, generation, seen_seq, sync_now_ns);
+                    }
+                    return;
+                }
+                CheckOutcome::Reset => {
+                    self.reset_and_remove(search);
+                    return;
+                }
+                CheckOutcome::Apply(plan) => {
+                    before_apply();
+                    match self.apply_and_commit(
+                        search,
+                        snapshot,
+                        plan,
+                        real_root,
+                        sync_now_ns,
+                        seen_seq,
+                        policy,
+                    ) {
+                        ApplyOutcome::Committed => return,
+                        ApplyOutcome::NotIndexed => {
+                            self.remove(search);
+                            return;
+                        }
+                        ApplyOutcome::GenerationMismatch => {
+                            // Another writer committed between check_changes and the write lock;
+                            // retry against the updated generation without dropping the snapshot.
+                            continue;
+                        }
+                    }
+                }
             }
         }
+        // Retry budget exhausted under sustained concurrent mutation: fail closed so the caller
+        // walks cleanly rather than returning stale results or baselining over missed creations.
+        self.reset_and_remove(search);
+    }
+
+    fn reset_and_remove(&self, search: &Arc<RwLock<WorkspaceCodeSearch>>) {
+        let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
+        index.reset();
+        self.remove(search);
     }
 
     /// Capture an initial snapshot when an index just became indexed (or its generation moved).
@@ -261,8 +315,9 @@ impl DiskFreshnessStore {
             }
         }
 
-        // Record subdirectories (including previously empty ones) without holding the index lock.
-        let mut queue = vec![String::new()];
+        // Record subdirectories (including previously empty ones nested under populated parents)
+        // without holding the index lock.
+        let mut queue: Vec<String> = dirs.keys().cloned().collect();
         let mut seen_dirs: BTreeSet<String> = dirs.keys().cloned().collect();
         while let Some(dir_rel) = queue.pop() {
             let dir_abs = if dir_rel.is_empty() {
@@ -342,9 +397,36 @@ impl DiskFreshnessStore {
         }
     }
 
+    fn lookup_snapshot(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        generation: u64,
+    ) -> SnapshotLookup {
+        let key = Arc::as_ptr(search) as usize;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let Some((weak, snap)) = entries.get(&key) else {
+            return SnapshotLookup::Absent;
+        };
+        if weak
+            .upgrade()
+            .is_none_or(|alive| !Arc::ptr_eq(&alive, search))
+        {
+            return SnapshotLookup::Absent;
+        }
+        if snap.generation == generation {
+            SnapshotLookup::Matched(snap.clone())
+        } else if snap.force_sync {
+            SnapshotLookup::StaleForced
+        } else {
+            SnapshotLookup::Stale
+        }
+    }
+
     fn finish_force_sync(
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        expected_generation: u64,
         seen_seq: u64,
         synced_at_ns: i128,
     ) {
@@ -357,10 +439,64 @@ impl DiskFreshnessStore {
         if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search)) {
             return;
         }
-        if snap.force_sync_seq == seen_seq {
+        if snap.generation == expected_generation && snap.force_sync_seq == seen_seq {
             snap.force_sync = false;
             snap.captured_at_ns = synced_at_ns;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_and_commit(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        mut snap: Snapshot,
+        plan: RefreshPlan,
+        real_root: &Path,
+        captured_at_ns: i128,
+        seen_seq: u64,
+        policy: Option<&ReadPolicy>,
+    ) -> ApplyOutcome {
+        let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
+        if !index.is_workspace_indexed() {
+            return ApplyOutcome::NotIndexed;
+        }
+        if index.generation() != snap.generation {
+            return ApplyOutcome::GenerationMismatch;
+        }
+        for rel in &plan.deletes {
+            let abs = real_root.join(rel).to_string_lossy().into_owned();
+            index.remove_path(&abs);
+            snap.files.remove(rel);
+        }
+        for (rel, text, sig) in plan.upserts {
+            let abs = real_root.join(&rel).to_string_lossy().into_owned();
+            match index.upsert_on_edit(&abs, &text, policy) {
+                Ok(true) => {
+                    snap.files.insert(rel, sig);
+                }
+                Ok(false) | Err(_) => {
+                    snap.files.remove(&rel);
+                }
+            }
+        }
+        let new_generation = index.generation();
+        for dir_rel in plan.removed_dirs {
+            snap.dirs.remove(&dir_rel);
+            snap.meta_files.remove(&format!("{dir_rel}/.gitignore"));
+        }
+        for (dir_rel, sig) in plan.new_dirs {
+            snap.dirs.insert(dir_rel, sig);
+        }
+        for (meta_rel, meta_sig) in plan.meta_updates {
+            snap.meta_files.insert(meta_rel, meta_sig);
+        }
+        snap.pending_paths.clear();
+        snap.generation = new_generation;
+        snap.captured_at_ns = captured_at_ns;
+        // Commit the snapshot while still holding `search.write()` so no concurrent reader or
+        // retrying sync can observe `new_generation` before `self.entries` reflects it.
+        self.put_synced(search, snap, seen_seq);
+        ApplyOutcome::Committed
     }
 
     fn put_synced(
@@ -414,6 +550,19 @@ impl DiskFreshnessStore {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|k, (weak, _)| *k != key && weak.strong_count() > 0);
     }
+}
+
+enum SnapshotLookup {
+    Matched(Snapshot),
+    Absent,
+    Stale,
+    StaleForced,
+}
+
+enum ApplyOutcome {
+    Committed,
+    NotIndexed,
+    GenerationMismatch,
 }
 
 enum CheckOutcome {
@@ -702,54 +851,6 @@ fn check_changes(
     })
 }
 
-fn apply_plan(
-    search: &Arc<RwLock<WorkspaceCodeSearch>>,
-    mut snap: Snapshot,
-    plan: RefreshPlan,
-    real_root: &Path,
-    captured_at_ns: i128,
-    policy: Option<&ReadPolicy>,
-) -> Option<Snapshot> {
-    let new_generation = {
-        let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
-        if !index.is_workspace_indexed() || index.generation() != snap.generation {
-            return None;
-        }
-        for rel in &plan.deletes {
-            let abs = real_root.join(rel).to_string_lossy().into_owned();
-            index.remove_path(&abs);
-            snap.files.remove(rel);
-        }
-        for (rel, text, sig) in plan.upserts {
-            let abs = real_root.join(&rel).to_string_lossy().into_owned();
-            match index.upsert_on_edit(&abs, &text, policy) {
-                Ok(true) => {
-                    snap.files.insert(rel, sig);
-                }
-                Ok(false) | Err(_) => {
-                    snap.files.remove(&rel);
-                }
-            }
-        }
-        index.generation()
-    };
-
-    for dir_rel in plan.removed_dirs {
-        snap.dirs.remove(&dir_rel);
-        snap.meta_files.remove(&format!("{dir_rel}/.gitignore"));
-    }
-    for (dir_rel, sig) in plan.new_dirs {
-        snap.dirs.insert(dir_rel, sig);
-    }
-    for (meta_rel, meta_sig) in plan.meta_updates {
-        snap.meta_files.insert(meta_rel, meta_sig);
-    }
-    snap.pending_paths.clear();
-    snap.generation = new_generation;
-    snap.captured_at_ns = captured_at_ns;
-    Some(snap)
-}
-
 fn index_state(search: &Arc<RwLock<WorkspaceCodeSearch>>) -> Option<(u64, bool)> {
     let index = search.read().unwrap_or_else(PoisonError::into_inner);
     Some((index.generation(), index.is_workspace_indexed()))
@@ -821,4 +922,137 @@ fn read_meta_sig(path: &Path, policy: Option<&ReadPolicy>, with_hash: bool) -> O
     let sig = stat_file(path)?;
     let hash = if with_hash { hash_file(path)? } else { 0 };
     Some(MetaSig { sig, hash })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "toshi-freshness-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn concurrent_refresh_during_force_sync_retries_instead_of_dropping_snapshot() {
+        let scratch = Scratch::new("concurrent-force-sync");
+        let root_str = scratch.0.to_str().unwrap().to_owned();
+        fs::write(scratch.0.join("a.rs"), "pub fn alpha_one() {}\n").unwrap();
+
+        let disk = DiskFs::open(&root_str).unwrap();
+        let mut idx = WorkspaceCodeSearch::new(&root_str).unwrap();
+        idx.index_workspace(&disk, None).unwrap();
+        let search = Arc::new(RwLock::new(idx));
+        let store = Arc::new(DiskFreshnessStore::default());
+        store.capture_if_stale(&search, &scratch.0, None);
+
+        // Edit a.rs so both Search A and Search B compute a RefreshPlan against the initial generation.
+        fs::write(scratch.0.join("a.rs"), "pub fn alpha_two() {}\n").unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let b_search = Arc::clone(&search);
+        let b_store = Arc::clone(&store);
+        let b_root = scratch.0.clone();
+        let b_root_str = root_str.clone();
+        let b_release = Arc::clone(&release);
+        let b_handle = thread::spawn(move || {
+            let b_disk = DiskFs::open(&b_root_str).unwrap();
+            let mut fired = false;
+            b_store.sync_if_indexed_with_hook(&b_search, &b_root, &b_disk, None, &mut || {
+                if !fired {
+                    fired = true;
+                    entered_tx.send(()).unwrap();
+                    b_release.wait();
+                }
+            });
+        });
+
+        // Wait until Search B has completed check_changes against gen G and is paused before apply.
+        entered_rx.recv().unwrap();
+
+        // Search A commits its refresh (G -> G+1).
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        let gen_after_a = search.read().unwrap().generation();
+
+        // Now create b.rs and mark force_sync at G+1 before releasing Search B.
+        fs::write(scratch.0.join("b.rs"), "pub fn beta_created() {}\n").unwrap();
+        assert!(store.mark_force_sync(&search, &scratch.0, gen_after_a));
+
+        release.wait();
+        b_handle.join().unwrap();
+
+        // Search B must have retried against G+1 (not dropped the snapshot) and indexed b.rs.
+        let guard = search.read().unwrap();
+        assert!(
+            guard.is_workspace_indexed(),
+            "concurrent retry preserves the warm index"
+        );
+        assert!(
+            !guard.search("alpha_two", 10).is_empty(),
+            "a.rs edit present"
+        );
+        assert!(
+            !guard.search("beta_created", 10).is_empty(),
+            "b.rs creation under force_sync must not be lost"
+        );
+        let final_gen = guard.generation();
+        drop(guard);
+        assert!(
+            store.get_matching(&search, final_gen).is_some(),
+            "snapshot remains active and aligned with final generation"
+        );
+    }
+
+    #[test]
+    fn exhausted_sync_retries_fail_closed_by_resetting_index() {
+        let scratch = Scratch::new("exhausted-retries");
+        let root_str = scratch.0.to_str().unwrap().to_owned();
+        fs::write(scratch.0.join("a.rs"), "pub fn retry_one() {}\n").unwrap();
+
+        let disk = DiskFs::open(&root_str).unwrap();
+        let mut idx = WorkspaceCodeSearch::new(&root_str).unwrap();
+        idx.index_workspace(&disk, None).unwrap();
+        let search = Arc::new(RwLock::new(idx));
+        let store = DiskFreshnessStore::default();
+        store.capture_if_stale(&search, &scratch.0, None);
+
+        fs::write(scratch.0.join("a.rs"), "pub fn retry_two() {}\n").unwrap();
+        let mut bump = 0usize;
+        store.sync_if_indexed_with_hook(&search, &scratch.0, &disk, None, &mut || {
+            // Simulate an external writer mutating the index on every attempt before apply_and_commit.
+            bump += 1;
+            let extra = scratch.0.join(format!("ext_{bump}.rs"));
+            let body = format!("pub fn ext_{bump}() {{}}\n");
+            fs::write(&extra, &body).unwrap();
+            let mut guard = search.write().unwrap();
+            let _ = guard.upsert_on_edit(extra.to_str().unwrap(), &body, None);
+        });
+
+        assert!(
+            !search.read().unwrap().is_workspace_indexed(),
+            "unresolvable concurrent generation drift must fail closed by resetting the index"
+        );
+    }
 }

@@ -645,6 +645,8 @@ fn attrs_has_working_tree_filters(attrs_text: &str) -> bool {
                     || l.starts_with("working-tree-encoding=")
                     || l == "ident"
                     || l == "crlf"
+                    || l == "text"
+                    || (l.starts_with("text=") && l != "text=false")
             })
     })
 }
@@ -1520,16 +1522,49 @@ mod tests {
             "policy-denied nested .gitattributes must fail closed"
         );
 
-        // Tracked nested .gitattributes with filter=lfs or eol=crlf must fail closed.
-        for rule in ["*.rs filter=lfs\n", "*.rs eol=crlf\n"] {
+        // Tracked nested .gitattributes with filter=lfs, eol=crlf, text, or text=auto must fail closed.
+        for rule in [
+            "*.rs filter=lfs\n",
+            "*.rs eol=crlf\n",
+            "*.rs text\n",
+            "*.rs text=auto\n",
+        ] {
             std::fs::write(&nested_attrs, rule).unwrap();
             assert!(
                 GitIndexSnapshot::load(&repo.0).is_none(),
                 "nested .gitattributes with {rule:?} must fail closed"
             );
         }
-        std::fs::write(&nested_attrs, "*.rs merge=ours\n").unwrap();
-        assert!(GitIndexSnapshot::load(&repo.0).is_some());
+        // Negative/unset text attributes (-text, !text, text=false, binary) do not transform working-tree bytes.
+        for benign in [
+            "*.rs merge=ours\n",
+            "*.bin -text\n",
+            "*.bin !text\n",
+            "*.bin text=false\n",
+            "*.png binary\n",
+        ] {
+            std::fs::write(&nested_attrs, benign).unwrap();
+            assert!(
+                GitIndexSnapshot::load(&repo.0).is_some(),
+                "benign nested .gitattributes {benign:?} must preserve snapshot"
+            );
+        }
+
+        // Loading a subdirectory ignores sibling nested .gitattributes outside that subdirectory.
+        let sibling_attrs = repo.0.join("other/.gitattributes");
+        std::fs::create_dir_all(repo.0.join("other")).unwrap();
+        std::fs::write(&sibling_attrs, "*.rs filter=lfs\n").unwrap();
+        git(&["add", "other/.gitattributes"]);
+        let deny_other = ReadPolicy {
+            read_denies: vec![repo.0.join("other/**").to_str().unwrap().to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            GitIndexSnapshot::load_readable(&repo.0.join("sub"), Some(&deny_other)).is_some(),
+            "subdirectory load must not open or fail on sibling .gitattributes outside sub"
+        );
+        // Clean up sibling .gitattributes before verifying root-level config checks below.
+        git(&["rm", "-q", "-f", "other/.gitattributes"]);
 
         // [core] safecrlf = true (and filter/include/includeIf) in a large config must fail closed.
         for snippet in [

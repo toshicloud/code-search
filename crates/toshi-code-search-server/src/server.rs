@@ -856,7 +856,14 @@ fn search(
     let Some(base_str) = base.to_str() else {
         return Response::error(id, "permission_denied", "non-UTF-8 workspace root");
     };
-    let disk = match disk::DiskFs::open_readable(base_str, policy) {
+    // Subtree (`path_prefix`) requests skip `.git/index` loading so opening `DiskFs` never reads
+    // workspace-wide `.git/` metadata or sibling `.gitattributes` files outside the leased subtree.
+    let disk = if root == workspace {
+        disk::DiskFs::open_readable(base_str, policy)
+    } else {
+        disk::DiskFs::open_without_git_index(base_str)
+    };
+    let disk = match disk {
         Ok(disk) => disk,
         Err(error) => return io_error(error),
     };

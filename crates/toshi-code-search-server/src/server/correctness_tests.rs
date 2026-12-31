@@ -482,3 +482,58 @@ fn invalidate_empty_paths_preserves_warm_index_and_syncs_same_second_same_length
         ".gitignore change must trigger reset and drop ignored file: {ignored:?}"
     );
 }
+
+#[test]
+fn invalidate_empty_paths_detects_creation_inside_previously_empty_nested_directory() {
+    let _pool_lock = disk::shared_pool_test_lock();
+    let repo = TempRepo::new("inv-empty-dir");
+    repo.write("src/a.rs", "pub fn existing_src_sym() {}\n");
+    fs::create_dir_all(repo.path().join("src/empty")).expect("create nested empty dir");
+
+    let cache = new_server_cache();
+    let freshness = disk::freshness::DiskFreshnessStore::default();
+    let sandbox = Some(SandboxReadPolicyWire::default());
+
+    let warm = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "existing_src_sym"}),
+        sandbox.clone(),
+    );
+    assert!(!warm.is_error);
+    assert!(warm.text.contains("src/a.rs"), "{warm:?}");
+
+    let shared_before = disk::existing_shared_code_searches(repo.path())
+        .pop()
+        .expect("shared index");
+
+    // Create a new file inside the previously empty nested directory, then invalidate([]).
+    repo.write("src/empty/new.rs", "pub fn born_in_empty_dir() {}\n");
+    invalidate(
+        &cache,
+        &freshness,
+        InvalidateParams {
+            root: repo.path().to_str().unwrap().to_owned(),
+            paths: vec![],
+        },
+    );
+
+    assert!(
+        shared_before.read().unwrap().is_workspace_indexed(),
+        "empty-paths invalidate preserves the warm shared index"
+    );
+
+    let found = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "born_in_empty_dir"}),
+        sandbox,
+    );
+    assert!(!found.is_error, "{found:?}");
+    assert!(
+        found.text.contains("src/empty/new.rs"),
+        "creation inside previously empty nested directory must be discovered: {found:?}"
+    );
+}

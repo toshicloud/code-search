@@ -250,3 +250,54 @@ fn warm_shared_index_is_reused_by_path_prefix_without_leaking_siblings_and_cold_
         "warm path_prefix queries should reuse the shared pool without populating per-session cache"
     );
 }
+
+#[test]
+fn cold_path_prefix_does_not_open_sibling_tracked_gitattributes_outside_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("repo");
+    let sibling_attrs = repo.join("other/.gitattributes");
+    fs::write(&sibling_attrs, "*.rs filter=lfs\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Confirm `open_without_git_index` skips loading `.git/index` and sibling `.gitattributes`.
+    assert!(
+        !disk::DiskFs::open_without_git_index(repo.to_str().unwrap())
+            .unwrap()
+            .has_git_index()
+    );
+
+    // Deny `other/**` in policy and remove permissions on `other/.gitattributes` to verify a cold
+    // `path_prefix: "sub"` query never opens or depends on sibling `.gitattributes`.
+    fs::set_permissions(&sibling_attrs, fs::Permissions::from_mode(0o000)).unwrap();
+    let reply = cold_search(&repo, "sub", Some(repo.join("other/**")));
+    let _ = fs::set_permissions(&sibling_attrs, fs::Permissions::from_mode(0o644));
+
+    assert!(reply.error.is_none(), "{reply:?}");
+    let res: SearchResult = serde_json::from_value(reply.result).unwrap();
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.referenced_paths,
+        vec!["sub/deep/keep.rs", "sub/keep.rs"]
+    );
+    assert!(!res.text.contains("secret.rs"), "{res:?}");
+}
