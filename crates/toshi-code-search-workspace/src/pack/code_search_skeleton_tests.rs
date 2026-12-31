@@ -679,13 +679,16 @@ mod indexless_fast_path_tests {
                 "{target}: {}",
                 out.text
             );
-            for secret in [
+            for forbidden in [
                 "super_secret_env",
                 "private_secret",
                 "gitignored_fn",
                 "linked_outside",
             ] {
-                assert!(!out.text.contains(secret), "{target} leaked {secret}");
+                assert!(
+                    !out.text.contains(forbidden),
+                    "{target} unexpectedly included denied marker"
+                );
             }
             assert!(
                 !fs.inner.touched("/ws/.env") && !fs.inner.touched("/ws/private/key.rs"),
