@@ -141,6 +141,7 @@ pub(super) fn reap_once_with(
         toshi_code_search::clear_shared_content_cache();
         crate::disk::disk_fs::clear_idle_caches();
         crate::workspace::pack::code_search::clear_skeleton_file_cache();
+        crate::workspace::code_search::clear_cochange_cache();
         release_allocator_memory();
     } else {
         crate::disk::disk_fs::prune_stale_root_fds();

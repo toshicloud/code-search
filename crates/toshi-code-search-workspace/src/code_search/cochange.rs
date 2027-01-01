@@ -405,8 +405,15 @@ struct HistoryView {
     index: Mutex<Option<Option<Arc<CochangeIndex>>>>,
 }
 
-const MAX_HISTORY_VIEWS: usize = 8;
+const MAX_HISTORY_VIEWS: usize = 16;
 static HISTORY: Mutex<VecDeque<Arc<HistoryView>>> = Mutex::new(VecDeque::new());
+
+/// Clear the process-wide shared co-change history cache (e.g. on idle reclamation).
+pub fn clear_cochange_cache() {
+    let mut views = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    views.clear();
+    views.shrink_to_fit();
+}
 
 fn history_view(
     provider: &Arc<dyn GitHistoryProvider>,

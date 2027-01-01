@@ -203,6 +203,7 @@ fn cochange_head_watermark_caches_until_head_changes() {
 
 #[test]
 fn shared_history_respects_repo_head_subtree_and_visibility() {
+    // Use a distinct lineage prefix so concurrent tests cannot collide on keys.
     let provider = Arc::new(InMemoryGitHistory::new());
     let store = Arc::new(crate::shard_store::InMemoryShardStore::new());
     let commits = vec![plain("1", &["a.rs", "b.rs"]), plain("2", &["a.rs", "b.rs"])];
@@ -213,8 +214,8 @@ fn shared_history_respects_repo_head_subtree_and_visibility() {
             .with_shard_store(store.clone())
             .with_git_history(provider.clone())
     };
-    let a = workspace("/one", "shared");
-    let b = workspace("/two", "shared");
+    let a = workspace("/one", "shared-distinct");
+    let b = workspace("/two", "shared-distinct");
     let shell = a.cochange_prewarm_shell().unwrap();
     shell.prewarm_cochange();
     let first = a.cochange_index(None).unwrap();
@@ -222,10 +223,10 @@ fn shared_history_respects_repo_head_subtree_and_visibility() {
     assert_eq!(provider.commits_calls(), 1);
     let sibling_history = Arc::new(InMemoryGitHistory::new());
     sibling_history.set_repo("/two", "first", commits.clone());
-    let sibling = workspace("/two", "shared").with_git_history(sibling_history.clone());
+    let sibling = workspace("/two", "shared-distinct").with_git_history(sibling_history.clone());
     assert!(Arc::ptr_eq(&first, &sibling.cochange_index(None).unwrap()));
     assert_eq!(sibling_history.commits_calls(), 0);
-    for other in [workspace("/three", "other"), workspace("/two/sub", "shared")] {
+    for other in [workspace("/three", "other-distinct"), workspace("/two/sub", "shared-distinct")] {
         assert!(!Arc::ptr_eq(&first, &other.cochange_index(None).unwrap()));
     }
     let policy = ReadPolicy { read_denies: vec!["/one/b.rs".into()], read_exceptions: vec![] };

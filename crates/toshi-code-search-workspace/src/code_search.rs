@@ -40,6 +40,7 @@ use crate::parse_cache::{MerkleManifest, ParseBlobStore, content_hash_hex};
 
 mod cache;
 mod cochange;
+pub use cochange::clear_cochange_cache;
 mod denied_cache;
 mod query;
 pub mod trigram_grep;
