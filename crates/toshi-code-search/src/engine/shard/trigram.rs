@@ -82,11 +82,27 @@ impl ShardTrigrams {
             let key = u32_at(data, at)?;
             let meta = u64_at(data, at + 4)?;
             let high = ((meta >> 32) & META_HIGH_MASK) as usize;
-            let df = meta as u32 as usize;
+            let df = frequency(meta) as usize;
+            if df == 0 || df > doc_count || (df > doc_count / 8) != (meta & FLAG_BITSET != 0) {
+                return None;
+            }
             if !is_valid_trigram_key(key) || prev.is_some_and(|p| p >= key) {
                 return None;
             }
             prev = Some(key);
+            if meta & FLAG_BITSET != 0 {
+                if meta & META_INLINE != 0 || high != expected_post_off {
+                    return None;
+                }
+                let bits = slice_at(postings_slice, high, doc_count.div_ceil(8))?;
+                if (!doc_count.is_multiple_of(8) && *bits.last()? >> (doc_count % 8) != 0)
+                    || bits.iter().map(|b| b.count_ones() as usize).sum::<usize>() != df
+                {
+                    return None;
+                }
+                expected_post_off += bits.len();
+                continue;
+            }
             if meta & META_INLINE != 0 {
                 if df != 1 || high >= doc_count {
                     return None;
@@ -165,7 +181,7 @@ impl ShardTrigrams {
     }
 
     pub(super) fn df(&self, data: &[u8], trigram: u32) -> u32 {
-        self.meta(data, trigram).unwrap_or(0) as u32
+        self.meta(data, trigram).map_or(0, frequency)
     }
 
     pub(super) fn candidates(&self, data: &[u8], doc_count: usize, query: &TrigramQuery) -> Option<Vec<u32>> {
@@ -192,11 +208,19 @@ impl ShardTrigrams {
                     let Some(meta) = self.meta(data, key) else { return Some(Vec::new()) };
                     metas.push(meta);
                 }
-                metas.sort_unstable_by_key(|&meta| meta as u32);
-                let mut lists = metas.into_iter().map(|meta| {
+                metas.sort_unstable_by_key(|&meta| frequency(meta));
+                let (sparse, dense) = metas.split_at(metas.partition_point(|m| m & FLAG_BITSET == 0));
+                let postings = &data[self.postings..self.bits];
+                if sparse.is_empty() {
+                    if dense.is_empty() {
+                        return None;
+                    }
+                    return Some(dense_intersection(postings, dense, docs).collect());
+                }
+                let mut lists = sparse.iter().map(|&meta| {
                     let high = ((meta >> 32) & META_HIGH_MASK) as u32;
                     TrigramPostings {
-                        bytes: &data[self.postings..self.bits],
+                        bytes: postings,
                         pos: high as usize,
                         inline: (meta & META_INLINE != 0).then_some(high),
                         remaining: meta as u32,
@@ -210,6 +234,13 @@ impl ShardTrigrams {
                         break;
                     }
                     intersect(&mut acc, list)?;
+                }
+                for &meta in dense {
+                    if acc.is_empty() {
+                        break;
+                    }
+                    let bits = &postings[(meta >> 32) as usize..];
+                    acc.retain(|&id| bits[id as usize / 8] & (1 << (id % 8)) != 0);
                 }
                 Some(acc)
             }
@@ -263,6 +294,36 @@ fn intersect(acc: &mut Vec<u32>, other: impl Iterator<Item = Result<u32, ()>>) -
     }
     acc.truncate(write);
     Some(())
+}
+
+fn frequency(meta: u64) -> u32 {
+    (meta & !FLAG_BITSET) as u32
+}
+
+/// AND one word at a time; the last partial word must not read the next list.
+fn dense_intersection<'a>(postings: &'a [u8], metas: &'a [u64], docs: usize) -> impl Iterator<Item = u32> + 'a {
+    let len = docs.div_ceil(8);
+    (0..len).step_by(8).flat_map(move |off| {
+        let n = (len - off).min(8);
+        let mut word = u64::MAX;
+        for &meta in metas {
+            let at = (meta >> 32) as usize + off;
+            let mut chunk = [0; 8];
+            chunk[..n].copy_from_slice(&postings[at..at + n]);
+            word &= u64::from_le_bytes(chunk);
+            if word == 0 {
+                break;
+            }
+        }
+        std::iter::from_fn(move || {
+            if word == 0 {
+                return None;
+            }
+            let id = (off * 8) as u32 + word.trailing_zeros();
+            word &= word - 1;
+            Some(id)
+        })
+    })
 }
 
 struct TrigramPostings<'a> {

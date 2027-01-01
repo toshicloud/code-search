@@ -31,8 +31,8 @@ pub trait IndexShardStore: Send + Sync {
     /// The shard kept under `key`, where there is one.
     fn load_shard(&self, key: &str) -> Option<ShardBytes>;
 
-    /// Read only the header + paths/docs prefix needed to score shard overlap without loading or
-    /// decompressing search sections. Defaults to [`Self::load_shard`].
+    /// Read only the header + paths/docs prefix needed to score shard overlap without loading
+    /// search sections. Defaults to [`Self::load_shard`].
     fn load_shard_prefix(&self, key: &str) -> Option<ShardBytes> {
         self.load_shard(key)
     }
@@ -44,7 +44,7 @@ pub trait IndexShardStore: Send + Sync {
     /// Load and open the shard kept under `key`.
     ///
     /// Stores that retain `Weak<ImmutableShard>` handles can override this so sibling worktrees
-    /// share inflated sections instead of re-inflating private buffers.
+    /// share validated metadata and avoid repeated checksum and layout checks.
     fn load_opened_shard(&self, key: &str) -> Option<Arc<ImmutableShard>> {
         self.load_shard(key).and_then(ImmutableShard::open).map(Arc::new)
     }

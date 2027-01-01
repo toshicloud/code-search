@@ -171,7 +171,6 @@ impl EditPrep {
 
 /// One file's index entry and what its parse-cache lookup found, made by [`prepare_walk_file`] with no index held.
 pub(super) struct PreparedWalkFile {
-    pub(super) rel: String,
     pub(super) doc: Option<PreparedDoc>,
     pub(super) cache_hit: bool,
     pub(super) cache_miss: bool,
@@ -200,7 +199,6 @@ pub(super) fn prepare_walk_file_with_sha256(
     // Never hashed, parsed or cached: the index would refuse it anyway.
     if is_denied_secret_path(&rel) {
         return PreparedWalkFile {
-            rel,
             doc: None,
             cache_hit: false,
             cache_miss: false,
@@ -214,14 +212,13 @@ pub(super) fn prepare_walk_file_with_sha256(
     let cache_miss = matches!(stored, Some((_, false)));
     let analysis = stored.map(|(analysis, _)| analysis);
     let doc = prepare_doc_with_sha256(
-        rel.clone(),
+        rel,
         content,
         analysis,
         hash.as_deref(),
         max_file_bytes,
     );
     PreparedWalkFile {
-        rel,
         doc,
         cache_hit,
         cache_miss,
@@ -341,10 +338,10 @@ impl WorkspaceCodeSearch {
         }
         let root = self.root_prefix();
         let set = self
-            .files
-            .iter()
+            .index
+            .live_paths()
             .filter(|rel| sandbox_fs::check_read(Some(policy), &format!("{root}/{rel}")).is_err())
-            .cloned()
+            .map(str::to_owned)
             .collect();
         self.denied_cache.insert(key, set)
     }
@@ -370,7 +367,7 @@ impl WorkspaceCodeSearch {
         let root = self.root_prefix();
         move |rel| {
             denied.as_ref().is_none_or(|(policy, denied)| {
-                if self.files.contains(rel) {
+                if self.index.has_file(rel) {
                     !denied.contains(rel)
                 } else {
                     sandbox_fs::check_read(Some(policy), &format!("{root}/{rel}")).is_ok()
@@ -391,7 +388,7 @@ impl WorkspaceCodeSearch {
             return Ok(());
         };
         let indexed = path::below(&self.workspace_root, resolved).filter(|rel| {
-            self.files.contains(*rel) && format!("{}/{rel}", self.root_prefix()) == resolved
+            self.index.has_file(rel) && format!("{}/{rel}", self.root_prefix()) == resolved
         });
         if let Some(rel) = indexed {
             let key = (self.generation, sandbox_fs::policy_read_digest(policy));
@@ -479,7 +476,6 @@ impl WorkspaceCodeSearch {
     /// denied sets.
     pub(super) fn take_walk(&mut self, built: Self) {
         self.index = built.index;
-        self.files = built.files;
         self.escaped = built.escaped;
         self.gitignore = built.gitignore;
         self.gitignore_from_file = built.gitignore_from_file;
@@ -664,16 +660,7 @@ impl WorkspaceCodeSearch {
             .as_deref()
             .and_then(|hash| self.cached_analysis(&rel, content, hash, stats));
         self.bump();
-        let taken = self.index.upsert_file_with_analysis_and_hash(
-            rel.clone(),
-            content,
-            analysis,
-            hash.as_deref(),
-        );
-        if taken {
-            self.files.insert(rel);
-        }
-        taken
+        self.index.upsert_file_with_analysis_and_hash(rel, content, analysis, hash.as_deref())
     }
 
     /// Commit a [`PreparedWalkFile`], counting its cache hit or miss and indexing its document. One with no document
@@ -684,7 +671,6 @@ impl WorkspaceCodeSearch {
         stats: &mut IndexStats,
     ) -> bool {
         let PreparedWalkFile {
-            rel,
             doc,
             cache_hit,
             cache_miss,
@@ -697,11 +683,7 @@ impl WorkspaceCodeSearch {
             return false;
         };
         self.bump();
-        let taken = self.index.upsert_prepared(doc);
-        if taken {
-            self.files.insert(rel);
-        }
-        taken
+        self.index.upsert_prepared(doc)
     }
 
     /// Index `content` as the file `rel` from `prepared` where it was made for `rel`, else as
@@ -716,10 +698,6 @@ impl WorkspaceCodeSearch {
             return self.insert(rel, content, None);
         };
         self.bump();
-        let taken = self.index.upsert_prepared(doc);
-        if taken {
-            self.files.insert(rel);
-        }
-        taken
+        self.index.upsert_prepared(doc)
     }
 }

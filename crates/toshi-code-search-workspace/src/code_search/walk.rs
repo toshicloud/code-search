@@ -224,7 +224,7 @@ impl WorkspaceCodeSearch {
                 .and_then(|s| self.lineage_id(s.as_ref()))
                 .is_some();
             // A successful seal drops the live index; compact only a retained index.
-            if self.files.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
+            if self.index.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
                 self.seal_base_shard();
             }
             if !self.index.is_sealed() {
@@ -280,7 +280,6 @@ impl WorkspaceCodeSearch {
 
     fn reset_empty(&mut self) {
         self.index = empty_index(self.max_file_bytes);
-        self.files.clear();
         self.escaped.clear();
         self.gitignore.clear_nested();
         self.workspace_indexed = false;
@@ -349,7 +348,7 @@ impl WorkspaceCodeSearch {
                             return Err(WALK_CANCELLED.to_owned());
                         }
                     }
-                    stats.indexed = self.files.len();
+                    stats.indexed = self.index.len();
                     self.last_walk_capped = stats.capped;
                     return Ok((stats, false));
                 }
@@ -395,7 +394,7 @@ impl WorkspaceCodeSearch {
         }
         let parse_timed_out = walk.parse_timed_out;
         let mut stats = walk.stats;
-        stats.indexed = self.files.len();
+        stats.indexed = self.index.len();
         self.last_walk_capped = stats.capped;
         Ok((stats, parse_timed_out))
     }
@@ -526,7 +525,7 @@ impl WorkspaceCodeSearch {
     /// Whether queuing one more file or folder would pass a limit: `walk` holds as many files as may still be
     /// indexed, or has indexed as many bytes.
     fn at_limit(&self, walk: &WalkState<'_>) -> bool {
-        self.files.len() + walk.files.len() >= self.max_indexed_files
+        self.index.len() + walk.files.len() >= self.max_indexed_files
             || walk.indexed_bytes >= self.max_indexed_bytes
     }
 
@@ -632,7 +631,7 @@ impl WorkspaceCodeSearch {
             }
             let room = self
                 .max_indexed_files
-                .saturating_sub(self.files.len())
+                .saturating_sub(self.index.len())
                 .max(1);
             let take = READ_CHUNK.min(room).min(walk.files.len());
             let chunk = walk.files.drain(..take).collect();
@@ -668,7 +667,7 @@ impl WorkspaceCodeSearch {
         )?;
         walk.check_cancelled()?;
         for (prepared, text_len) in prepared.into_iter().zip(lens) {
-            if self.files.len() >= self.max_indexed_files
+            if self.index.len() >= self.max_indexed_files
                 || walk.indexed_bytes.saturating_add(text_len) > self.max_indexed_bytes
             {
                 walk.stats.capped = true;

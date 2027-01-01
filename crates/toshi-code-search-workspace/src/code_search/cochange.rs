@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use toshi_code_search::engine::is_denied_secret_path;
 
@@ -12,7 +12,7 @@ use super::WorkspaceCodeSearch;
 use crate::ReadPolicy;
 use crate::git_history::{CommitRecord, GitHistoryProvider};
 pub use crate::git_history::{MAX_COMMIT_BODY_BYTES, MAX_COMMITS, MAX_FILES_PER_COMMIT};
-use crate::pack::sandbox_fs::policy_partition;
+use crate::pack::sandbox_fs::{policy_may_withhold_below, policy_partition};
 
 pub const MIN_JACCARD: f64 = 0.35;
 pub const MIN_CONFIDENCE: f64 = 0.60;
@@ -387,20 +387,48 @@ mod rose_tests {
     }
 }
 
-#[derive(Default)]
-struct CochangeState {
-    head: Option<String>,
-    /// The history of `head` as each policy partition may read it, the newest last.
-    indexes: Vec<(Option<String>, Option<Arc<CochangeIndex>>)>,
+/// History is relative to the workspace, even for a subtree of a worktree.
+#[derive(PartialEq, Eq)]
+enum HistoryScope {
+    Repo { lineage: String, prefix: String },
+    Root(String),
 }
 
-/// How many policies' views of one HEAD are kept.
-const MAX_HISTORY_VIEWS: usize = 4;
+struct HistoryView {
+    // A lineage is already a stable cross-worktree identity. Without one,
+    // keep unrelated providers with the same root spelling separate.
+    provider: Option<Weak<dyn GitHistoryProvider>>,
+    scope: HistoryScope,
+    head: String,
+    partition: Option<String>,
+    // None until built, then cache even unavailable history for this HEAD.
+    index: Mutex<Option<Option<Arc<CochangeIndex>>>>,
+}
 
-#[derive(Default)]
-pub(crate) struct CochangeCache {
-    state: RwLock<CochangeState>,
-    build_lock: Mutex<()>,
+const MAX_HISTORY_VIEWS: usize = 8;
+static HISTORY: Mutex<VecDeque<Arc<HistoryView>>> = Mutex::new(VecDeque::new());
+
+fn history_view(
+    provider: &Arc<dyn GitHistoryProvider>,
+    scope: HistoryScope,
+    head: String,
+    partition: Option<String>,
+) -> Arc<HistoryView> {
+    let provider = matches!(scope, HistoryScope::Root(_)).then(|| Arc::downgrade(provider));
+    let mut views = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    views.retain(|v| v.provider.as_ref().is_none_or(|p| p.strong_count() != 0));
+    let hit = views.iter().position(|v| {
+        v.scope == scope && v.head == head && v.partition == partition
+            && v.provider.as_ref().zip(provider.as_ref()).is_none_or(|(a, b)| a.ptr_eq(b))
+    });
+    let view = hit.and_then(|at| views.remove(at)).unwrap_or_else(|| {
+        Arc::new(HistoryView { provider, scope, head, partition, index: Mutex::default() })
+    });
+    if views.len() >= MAX_HISTORY_VIEWS {
+        views.pop_front();
+    }
+    views.push_back(Arc::clone(&view));
+    view
 }
 
 impl WorkspaceCodeSearch {
@@ -408,7 +436,6 @@ impl WorkspaceCodeSearch {
     #[must_use]
     pub fn with_git_history(mut self, provider: Arc<dyn GitHistoryProvider>) -> Self {
         self.git_history = Some(provider);
-        self.cochange = CochangeCache::default();
         self
     }
 
@@ -416,24 +443,23 @@ impl WorkspaceCodeSearch {
         self.git_history.clone()
     }
 
-    fn cached_cochange(
-        &self,
-        head: &str,
-        partition: Option<&str>,
-    ) -> Option<Option<Arc<CochangeIndex>>> {
-        let state = self
-            .cochange
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.head.as_deref() != Some(head) {
-            return None;
+    fn history_scope(&self, policy: Option<&ReadPolicy>) -> HistoryScope {
+        let root = self.workspace_root.as_str();
+        // An absolute policy can give two roots different visibility even with identical rules.
+        if !policy_may_withhold_below(policy, root)
+            && let Some(store) = self.shard_store.as_ref()
+            && let Some(lineage) = store.repo_lineage_id(root)
+        {
+            let mut worktree = root;
+            while let Some((parent, _)) = worktree.rsplit_once('/')
+                && !parent.is_empty()
+                && store.repo_lineage_id(parent).as_ref() == Some(&lineage)
+            {
+                worktree = parent;
+            }
+            return HistoryScope::Repo { lineage, prefix: root[worktree.len()..].to_owned() };
         }
-        state
-            .indexes
-            .iter()
-            .find(|(held, _)| held.as_deref() == partition)
-            .map(|(_, index)| index.clone())
+        HistoryScope::Root(root.to_owned())
     }
 
     /// Whether history may name the workspace-relative `rel`: never a secret file, nor one `policy` refuses.
@@ -445,52 +471,22 @@ impl WorkspaceCodeSearch {
     /// score, count or commit-size cut.
     fn cochange_index(&self, policy: Option<&ReadPolicy>) -> Option<Arc<CochangeIndex>> {
         let provider = self.git_history.as_ref()?;
-        let partition = policy_partition(policy);
-        let partition = partition.as_deref();
-        let mut head = provider.head_fingerprint(&self.workspace_root)?;
-        if let Some(cached) = self.cached_cochange(&head, partition) {
-            return cached;
+        let head = provider.head_fingerprint(&self.workspace_root)?;
+        let view = history_view(provider, self.history_scope(policy), head, policy_partition(policy));
+        // Only builders of this exact view wait on one another, never unrelated Git reads.
+        let mut slot = view.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
         }
-        // Serialize cold/stale history loads per workspace without holding the state
-        // lock across git/index work, so concurrent callers coalesce onto one load.
-        let _build = self
-            .cochange
-            .build_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = self.cached_cochange(&head, partition) {
-            return cached;
-        }
-        // Re-read HEAD under build_lock so a waiter with a stale fingerprint never
-        // overwrites a newer snapshot built while it waited.
-        let latest = provider.head_fingerprint(&self.workspace_root)?;
-        if latest != head {
-            head = latest;
-            if let Some(cached) = self.cached_cochange(&head, partition) {
-                return cached;
-            }
-        }
-        // Cache a miss for this HEAD too, so unavailable history isn't fetched on every query.
         let built = provider
             .recent_commits_readable(&self.workspace_root, MAX_COMMITS, &|rel| {
                 self.history_allows(rel, policy)
             })
             .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
-        let mut state = self
-            .cochange
-            .state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.head.as_deref() != Some(head.as_str()) {
-            state.indexes.clear();
-            state.head = Some(head);
+        // A checkout racing the read must not publish the new history under the old HEAD.
+        if provider.head_fingerprint(&self.workspace_root).as_ref() == Some(&view.head) {
+            *slot = Some(built.clone());
         }
-        if state.indexes.len() >= MAX_HISTORY_VIEWS {
-            state.indexes.remove(0);
-        }
-        state
-            .indexes
-            .push((partition.map(str::to_owned), built.clone()));
         built
     }
 

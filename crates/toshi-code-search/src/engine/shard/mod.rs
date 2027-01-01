@@ -1,12 +1,11 @@
 //! `TSHCS001`, the immutable base shard of a code search index: one sectioned, little-endian binary a store keeps
-//! by key ([`crate::shard_store::IndexShardStore`]). [`ImmutableShard`] reads raw sections in place and shares
-//! inflated sections across clones.
+//! by key ([`crate::shard_store::IndexShardStore`]). [`ImmutableShard`] reads all search sections in place.
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `11` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `12` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
-//!   The high id bit marks a raw length (`u64`) followed by the deflated section.
+//!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
 //!   UTF-8 bytes.
 //! - [`SEC_DOCS`]: one fixed record of [`DOC_RECORD_LEN`] bytes per base id: the raw digest, the content's
@@ -16,8 +15,8 @@
 //! - [`SEC_FALLBACK_SYMS`]: `count: u32`, `buf_len: u32`, one record per symbol of a file no AST parse covers
 //!   (`name_off: u32, name_len: u32, kind: u8, is_test: u8, 0u16, start_line: u64, end_line: u64`), then the names.
 //! - [`SEC_CONTENT`]: raw UTF-8 or deflated text, omitted for [`FLAG_CONTENT_EXTERNAL`] docs (zero offset and length).
-//! - [`SEC_TERMS`]: `term_count: u32`, `table_len: u32` (a power of two above the count), `buf_len: u32`,
-//!   `offsets: [u32; T + 1]`, an FNV-1a linear-probe table of `id + 1` (`0` empty), then the UTF-8 terms.
+//! - [`SEC_TERMS`]: `count: u32`, one `u32` restart offset per 16 strings, then sorted front-coded blocks.
+//!   A restart stores length and UTF-8; other entries store shared bytes, suffix length and UTF-8 suffix (LEB128 lengths).
 //! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
 //!   postings_off: u64, postings_len: u64`, offsets from the section's start), then per field its entries
 //!   `(term_id: u32, meta: u64)` ascending by term, and its postings. A `meta` with bit 63 set is one doc inline
@@ -27,16 +26,20 @@
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
-//!   doc delta postings without term frequencies, then one bit per doc that must be searched even on a miss.
+//!   then postings and one bit per doc to search even on a miss. Bit 31 of meta marks a raw bitset of
+//!   ceil(docs / 8) bytes when df > docs / 8; sparse entries use inline singletons or LEB128 deltas.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
 //! - Trailer: the SHA-256 of every byte before it.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
 pub(super) mod content_cache;
+mod front;
 pub(crate) mod graph_read;
 pub(crate) mod graph_write;
+mod postings;
 mod read;
+pub(crate) mod scratch;
 pub(crate) mod trigram;
 mod write;
 
@@ -65,14 +68,9 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v11 adds exact-case trigram keys (`EXACT_CASE_BIT`) alongside ASCII-folded trigrams for windows with uppercase ASCII.
-pub(crate) const VERSION: u32 = 11;
-const SEC_FLAG_DEFLATED: u32 = 1 << 31;
-const MAX_SECTION_RAW_BYTES: usize = 256 * 1024 * 1024;
-
-fn can_deflate(id: u32) -> bool {
-    matches!(id, SEC_TERMS | SEC_FIELDS | SEC_GRAPH | SEC_TRIGRAMS)
-}
+/// v12 maps every search section directly and front-codes both dictionaries.
+pub(crate) const VERSION: u32 = 12;
+const FLAG_BITSET: u64 = 1 << 31;
 
 pub(crate) const SEC_PATHS: u32 = 1;
 pub(crate) const SEC_DOCS: u32 = 2;
@@ -198,19 +196,6 @@ fn kind_from_code(code: u8) -> Option<SymbolKind> {
     KINDS.get(usize::from(code)).copied()
 }
 
-/// The slot `hash` starts probing at in a table of `table_len` (a power of two) slots, alike on every platform.
-fn home_slot(hash: u64, table_len: usize) -> usize {
-    (hash & (table_len as u64 - 1)) as usize
-}
-
-/// The smallest power-of-two table above `count` terms that keeps the load at or under 0.7.
-fn term_table_len(count: usize) -> usize {
-    let mut len = 1usize;
-    while len <= count || count.saturating_mul(10) > len.saturating_mul(7) {
-        len = len.saturating_mul(2);
-    }
-    len
-}
 
 /// `len` bytes of `bytes` at `off`, where they are all there.
 fn slice_at(bytes: &[u8], off: usize, len: usize) -> Option<&[u8]> {

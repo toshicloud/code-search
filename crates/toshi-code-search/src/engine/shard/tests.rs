@@ -24,24 +24,6 @@ fn reseal(bytes: &mut [u8]) {
     bytes[body..].copy_from_slice(&digest);
 }
 
-/// Expose a packed section for structural corruption tests without corrupting the deflate stream.
-fn unpack(mut bytes: Vec<u8>, id: u32) -> Vec<u8> {
-    let entry = HEADER_FIXED_LEN + SECTIONS.iter().position(|&s| s == id).unwrap() * DIR_ENTRY_LEN;
-    if u32_at(&bytes, entry) == Some(id | SEC_FLAG_DEFLATED) {
-        let (off, len) = section(&bytes, id | SEC_FLAG_DEFLATED);
-        let raw = miniz_oxide::inflate::decompress_to_vec(&bytes[off + 8..off + len]).unwrap();
-        let start = (bytes.len() - DIGEST_LEN).next_multiple_of(SECTION_ALIGN);
-        bytes.resize(start, 0);
-        bytes.extend_from_slice(&raw);
-        bytes.resize(bytes.len() + DIGEST_LEN, 0);
-        put_u32(&mut bytes, entry, id);
-        bytes[entry + 4..entry + 12].copy_from_slice(&(start as u64).to_le_bytes());
-        bytes[entry + 12..entry + 20].copy_from_slice(&(raw.len() as u64).to_le_bytes());
-        reseal(&mut bytes);
-    }
-    assert!(open(bytes.clone()).is_some());
-    bytes
-}
 
 /// The directory's `(offset, len)` of section `id`.
 fn section(bytes: &[u8], id: u32) -> (usize, usize) {
@@ -162,18 +144,18 @@ fn shard_round_trips_paths_docs_symbols_terms_and_postings() {
 
     assert_eq!(shard.term_count(), 4);
     for (id, term) in ["greet", "hello", "orphan", "zeta"].iter().enumerate() {
-        assert_eq!((shard.lookup_term(term), shard.term(id as u32)), (Some(id as u32), Some(*term)));
+        assert_eq!((shard.lookup_term(term), shard.term(id as u32).as_deref()), (Some(id as u32), Some(*term)));
     }
     assert_eq!(shard.lookup_term("absent"), None);
     // Live ids 19, 7, 40 rank as 0, 1, 2 by path.
     let id = |text| shard.lookup_term(text).unwrap();
-    assert_eq!(shard.postings(FIELD_PROD_SYMBOL, id("greet")), Some(vec![(1, 4)]));
-    assert_eq!(shard.postings(FIELD_PATH, id("greet")), Some(vec![(1, 4)]));
-    assert_eq!(shard.postings(FIELD_PATH, id("hello")), Some(vec![(0, 1), (2, 5)]));
-    assert_eq!(shard.postings(FIELD_BODY, id("zeta")), Some(vec![(0, 300), (1, 1), (2, 2)]));
+    assert_eq!(shard.postings(FIELD_PROD_SYMBOL, id("greet")).map(|p| p.collect::<Vec<_>>()), Some(vec![(1, 4)]));
+    assert_eq!(shard.postings(FIELD_PATH, id("greet")).map(|p| p.collect::<Vec<_>>()), Some(vec![(1, 4)]));
+    assert_eq!(shard.postings(FIELD_PATH, id("hello")).map(|p| p.collect::<Vec<_>>()), Some(vec![(0, 1), (2, 5)]));
+    assert_eq!(shard.postings(FIELD_BODY, id("zeta")).map(|p| p.collect::<Vec<_>>()), Some(vec![(0, 300), (1, 1), (2, 2)]));
     assert_eq!((shard.doc_freq(FIELD_BODY, id("zeta")), shard.doc_freq(FIELD_PATH, id("greet"))), (Some(3), Some(1)));
-    assert_eq!(shard.postings(FIELD_TEST_SYMBOL, id("greet")), None);
-    assert_eq!(shard.postings(FIELD_DOC_HEADER, id("orphan")), None);
+    assert_eq!(shard.postings(FIELD_TEST_SYMBOL, id("greet")).map(|p| p.collect::<Vec<_>>()), None);
+    assert_eq!(shard.postings(FIELD_DOC_HEADER, id("orphan")).map(|p| p.collect::<Vec<_>>()), None);
     assert_eq!(shard.field_stats(FIELD_BODY), Some((11, 2)));
     assert_eq!(shard.field_stats(FIELD_COUNT), None);
 }
@@ -198,7 +180,8 @@ fn shard_bytes_are_independent_of_live_term_and_graph_order() {
     input.graph.reexports.reverse();
     assert_eq!(write_shard(&input).unwrap(), original);
     let shard = open(original).unwrap();
-    let graph = shard.graph();
+    let names = Default::default();
+    let graph = shard.graph(&names);
     let names: Vec<_> = (1..=graph.sym_count()).map(|id| graph.sym_str(id).unwrap()).collect();
     assert!(names.is_sorted());
 }
@@ -271,9 +254,9 @@ fn shard_of_a_live_index_matches_it_raw_and_deflated() {
         for id in 0..index.interner.count() as u32 {
             let text = index.interner.term_str(id);
             let canonical = shard.lookup_term(text).unwrap();
-            assert_eq!(shard.term(canonical), Some(text));
+            assert_eq!(shard.term(canonical).as_deref(), Some(text));
             let from_shard = shard.postings(at, canonical).map(|p| {
-                let mut live: Vec<_> = p.into_iter().map(|(base, tf)| (base_to_live[base as usize], tf)).collect();
+                let mut live: Vec<_> = p.map(|(base, tf)| (base_to_live[base as usize], tf)).collect();
                 live.sort_unstable();
                 live
             });
@@ -287,8 +270,8 @@ fn an_empty_shard_round_trips() {
     let empty = || ShardFieldInput { total_tokens: 0, doc_count: 0, postings: Vec::new() };
     let input = ShardInput { docs: Vec::new(), terms: Vec::new(), fields: [empty(), empty(), empty(), empty(), empty()], graph: ShardGraphInput::default() };
     let shard = open(write_shard(&input).unwrap()).expect("opens");
-    assert_eq!((shard.doc_count(), shard.term_count(), shard.graph().sym_count()), (0, 0, 0));
-    assert!(!shard.graph().has_file_graph(0));
+    assert_eq!((shard.doc_count(), shard.term_count(), shard.graph(&Default::default()).sym_count()), (0, 0, 0));
+    assert!(!shard.graph(&Default::default()).has_file_graph(0));
     assert_eq!((shard.doc_id_by_path("a"), shard.lookup_term("a")), (None, None));
 }
 
@@ -345,7 +328,7 @@ fn shard_open_refuses_invalid_utf8_and_out_of_bounds_offsets() {
 
     let (terms, _) = section(&good, SEC_TERMS);
     let mut bad_term = good.clone();
-    let term_buf = terms + 12 + 4 * 5 + 4 * u32_at(&good, terms + 4).unwrap() as usize;
+    let term_buf = terms + u32_at(&good, terms + 4).unwrap() as usize + 1;
     bad_term[term_buf] = 0xC3;
     reseal(&mut bad_term);
     assert!(open(bad_term).is_none(), "a term that is no UTF-8");
@@ -368,7 +351,7 @@ fn shard_open_refuses_invalid_utf8_and_out_of_bounds_offsets() {
     reseal(&mut far_section);
     assert!(open(far_section).is_none(), "a section past the shard");
 
-    let mut far_doc = unpack(good.clone(), SEC_FIELDS);
+    let mut far_doc = good.clone();
     let (fields, _) = section(&far_doc, SEC_FIELDS);
     let entries = fields + usize_at(&far_doc, fields + 16).unwrap();
     far_doc[entries + 4..entries + 12].copy_from_slice(&(META_INLINE | (7u64 << 32) | 1).to_le_bytes());
@@ -439,7 +422,8 @@ fn graph_input() -> ShardGraphInput<'static> {
 #[test]
 fn shard_graph_round_trips_pool_files_and_by_name_indexes() {
     let shard = open(sample_with(graph_input())).expect("opens");
-    let g = shard.graph();
+    let names = Default::default();
+    let g = shard.graph(&names);
     let id = |s: &str| g.lookup_sym(s).expect(s);
     let text = |id: SymId| g.sym_str(id.get()).unwrap();
     assert_eq!(g.sym_count(), 6);
@@ -512,15 +496,15 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
 
 #[test]
 fn shard_graph_open_refuses_every_malformed_part() {
-    let good = unpack(sample_with(graph_input()), SEC_GRAPH);
+    let good = sample_with(graph_input());
     assert!(open(good.clone()).is_some());
     let (syms, imps, refs) = (graph_part(&good, GP_SYM_OFFSETS + 1).0, graph_part(&good, GP_IMP_OFFSETS + 1).0, graph_part(&good, GP_REF_OFFSETS + 1).0);
     let (sym_offsets, bits) = (graph_part(&good, GP_SYM_OFFSETS).0, graph_part(&good, GP_HAS_GRAPH).0);
     let (defs_index, defs) = (graph_part(&good, GP_DEFS_INDEX).0, graph_part(&good, GP_DEFS_INDEX + 1).0);
     let sites = graph_part(&good, GP_REFS_INDEX + 1).0;
     let reexports = graph_part(&good, GP_REEXPORTS_INDEX + 1).0;
-    let (pool, pool_len) = graph_part(&good, GP_POOL);
-    let pool_buf = pool + pool_len - u32_at(&good, pool + 8).unwrap() as usize;
+    let (pool, _) = graph_part(&good, GP_POOL);
+    let pool_buf = pool + u32_at(&good, pool + 4).unwrap() as usize + 1;
     let dir = (0..SECTIONS.len()).map(|at| HEADER_FIXED_LEN + at * DIR_ENTRY_LEN).find(|&e| u32_at(&good, e) == Some(SEC_GRAPH)).unwrap();
     let graph_len = usize_at(&good, dir + 12).unwrap() as u64;
 
@@ -569,7 +553,7 @@ fn shard_graph_open_refuses_every_malformed_part() {
 
 #[test]
 fn shard_open_refuses_defs_row_pointing_at_a_differently_named_symbol() {
-    let good = unpack(sample_with(graph_input()), SEC_GRAPH);
+    let good = sample_with(graph_input());
     let defs = graph_part(&good, GP_DEFS_INDEX + 1).0;
     refuses(&good, "a defs_by_name row naming a symbol with a different name", |b| b[defs + 1] ^= 1);
 }
@@ -582,7 +566,8 @@ fn shard_graph_round_trips_aliased_import_ref() {
     let dup = graph.refs[0];
     graph.refs.push(dup);
     let shard = open(sample_with(graph)).expect("opens");
-    let g = shard.graph();
+    let names = Default::default();
+    let g = shard.graph(&names);
     let bar = g.lookup_sym("bar").expect("bar");
     let sites: Vec<_> = g.refs_by_name(bar).map(|r| (r.file_id, r.ref_idx)).collect();
     assert_eq!(sites, [(1, 0)], "the duplicate by-name row is written once");
@@ -597,15 +582,16 @@ fn shard_graph_round_trips_path_qualified_reexport() {
     graph.files[1].imports[0].imported_name = "foo::bar";
     graph.reexports[0].name = "bar";
     let shard = open(sample_with(graph)).expect("opens");
-    let g = shard.graph();
+    let names = Default::default();
+    let g = shard.graph(&names);
     let bar = g.lookup_sym("bar").expect("bar");
     assert_eq!(g.reexports_by_name(bar).collect::<Vec<_>>(), [(1, 0)]);
 }
 
 #[test]
 fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
-    let good = unpack(sample_with(graph_input()), SEC_GRAPH);
-    let greet_id = open(good.clone()).expect("opens").graph().lookup_sym("greet").expect("greet");
+    let good = sample_with(graph_input());
+    let greet_id = open(good.clone()).expect("opens").graph(&Default::default()).lookup_sym("greet").expect("greet");
     let imps = graph_part(&good, GP_IMP_OFFSETS + 1).0;
     refuses(&good, "a re-export row naming a non-reexport import", |b| b[imps + 1] &= !1);
     let reexports_index = graph_part(&good, GP_REEXPORTS_INDEX).0;
@@ -615,7 +601,7 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
     let file = &mut graph.files[1];
     file.refs.resize(5, file.refs[1]);
     graph.refs = (1..5).map(|ref_idx| GraphRefSiteInput { ref_idx, ..graph.refs[1] }).collect();
-    let good = unpack(sample_with(graph), SEC_GRAPH);
+    let good = sample_with(graph);
     let sites = graph_part(&good, GP_REFS_INDEX + 1).0;
     assert_eq!(&good[sites..sites + 8], &[1, 4, 0, 0, 0, 0, 0, 0]);
     for gap in [u32::MAX, u32::MAX - 1] {
@@ -627,12 +613,12 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v10_shards_at_v11() {
-    assert_eq!(VERSION, 11);
-    let v11 = sample_with(graph_input());
-    assert!(open(v11.clone()).unwrap().compiler_edges().is_empty());
-    for version in [6, 7, 8, 9, 10] {
-        refuses(&v11, "old shard header", |b| put_u32(b, 8, version));
+fn shard_open_rejects_v6_through_v11_shards_at_v12() {
+    assert_eq!(VERSION, 12);
+    let v12 = sample_with(graph_input());
+    assert!(open(v12.clone()).unwrap().compiler_edges().is_empty());
+    for version in [6, 7, 8, 9, 10, 11] {
+        refuses(&v12, "old shard header", |b| put_u32(b, 8, version));
     }
 }
 
@@ -649,55 +635,6 @@ fn raw_doc_deflation_starts_at_256_bytes() {
     assert_eq!(shard.content(2).as_deref(), Some(&text[..255]));
 }
 
-#[test]
-fn deflated_sections_are_bounded_and_only_for_search_data() {
-    let terms: Vec<_> = (0..100).map(|i| format!("repeated_term_prefix_{i}")).collect();
-    let mut input = sample_input(graph_input());
-    input.terms.extend(terms.iter().map(String::as_str));
-    let bytes = write_shard(&input).unwrap();
-    let shard = open(bytes.clone()).unwrap();
-    for id in [SEC_TERMS, SEC_FIELDS, SEC_GRAPH, SEC_TRIGRAMS] {
-        let (at, len) = section(&bytes, id | SEC_FLAG_DEFLATED);
-        let raw = u64_at(&bytes, at).unwrap();
-        assert!(raw > len as u64);
-        refuses(&bytes, "bad deflate stream", |b| b[at + 8..at + len].fill(0xff));
-        for n in [0, raw - 1, raw + 1, MAX_SECTION_RAW_BYTES as u64 + 1] {
-            refuses(&bytes, "bad raw length", |b| b[at..at + 8].copy_from_slice(&n.to_le_bytes()));
-        }
-    }
-    for (i, &id) in SECTIONS.iter().enumerate().filter(|&(_, &id)| !can_deflate(id)) {
-        refuses(&bytes, "unexpected deflate flag", |b| put_u32(b, HEADER_FIXED_LEN + i * DIR_ENTRY_LEN, id | SEC_FLAG_DEFLATED));
-    }
-    assert_eq!(shard.lookup_term(&terms[99]), Some(102));
-    assert_eq!(shard.term(102), Some(terms[99].as_str()));
-    assert_eq!(shard.postings(FIELD_BODY, shard.lookup_term("zeta").unwrap()), Some(vec![(0, 300), (1, 1), (2, 2)]));
-    assert_eq!(shard.graph().file_ref_count(1), 2);
-    assert!(shard.trigram_entry_count() > 0);
-    assert!(shard.mapping_identity().1 > bytes.len());
-    let mut plain = bytes.clone();
-    for id in [SEC_TERMS, SEC_FIELDS, SEC_GRAPH, SEC_TRIGRAMS] {
-        plain = unpack(plain, id);
-    }
-    let shared_bytes: crate::shard_store::ShardBytes = Arc::new(bytes.clone());
-    let opened_a = ImmutableShard::open(shared_bytes.clone()).expect("open a");
-    let opened_b = ImmutableShard::open(shared_bytes.clone()).expect("open b");
-    let cloned_a = opened_a.clone().with_external_content(None);
-    assert!(opened_a.shares_buffers_with(&cloned_a));
-    assert_eq!(opened_a.mapping_identity(), cloned_a.mapping_identity());
-    assert!(!opened_a.shares_buffers_with(&opened_b));
-    assert_ne!(
-        opened_a.mapping_identity().0,
-        opened_b.mapping_identity().0,
-        "independent opens of compressed bytes must not collide behind the raw ShardBytes pointer"
-    );
-    assert_eq!(opened_a.mapping_identity().1, opened_b.mapping_identity().1);
-
-    let plain_shared: crate::shard_store::ShardBytes = Arc::new(plain.clone());
-    let plain_a = ImmutableShard::open(plain_shared.clone()).unwrap();
-    let plain_b = ImmutableShard::open(plain_shared).unwrap();
-    assert_eq!(plain_a.mapping_identity().1, plain.len());
-    assert_eq!(plain_a.mapping_identity(), plain_b.mapping_identity());
-}
 
 #[test]
 fn graph_checkpoints_restart_the_stream_exactly() {
@@ -710,9 +647,10 @@ fn graph_checkpoints_restart_the_stream_exactly() {
         enclosing_idx: Some(i / 16),
         ..file.refs[(i % 2) as usize]
     }).collect();
-    let bytes = unpack(sample_with(graph), SEC_GRAPH);
+    let bytes = sample_with(graph);
     let shard = open(bytes.clone()).unwrap();
-    let g = shard.graph();
+    let names = Default::default();
+    let g = shard.graph(&names);
     assert_eq!(g.file_ref_count(1), 130);
     let key = |r: super::super::graph::CompactRef| (r.target_name, r.receiver, r.enclosing_idx, r.line_and_flags);
     let all: Vec<_> = g.file_refs(1).map(key).collect();
@@ -789,208 +727,5 @@ fn shard_compiler_edges_round_trip_and_reject_corrupt_section() {
     assert!(write_shard_with_compiler_edges(&input, &encoded[..encoded.len() - 1]).is_err());
 }
 
-#[test]
-fn header_only_reopen_loads_only_winning_full_shard_and_falls_through_on_corrupt_trailer() {
-    use std::collections::{BTreeMap, HashMap};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::sha256::sha256_hex;
-    use crate::shard_store::IndexShardStore;
-
-    struct CountingPrefixStore {
-        shards: Mutex<HashMap<String, Vec<u8>>>,
-        prefix_loads: AtomicUsize,
-        full_loads: AtomicUsize,
-    }
-
-    impl CountingPrefixStore {
-        fn new() -> Self {
-            Self {
-                shards: Mutex::new(HashMap::new()),
-                prefix_loads: AtomicUsize::new(0),
-                full_loads: AtomicUsize::new(0),
-            }
-        }
-
-        fn reset_counts(&self) {
-            self.prefix_loads.store(0, Ordering::Relaxed);
-            self.full_loads.store(0, Ordering::Relaxed);
-        }
-
-        fn corrupt_trailer(&self, key: &str) {
-            let mut map = self.shards.lock().unwrap();
-            let bytes = map.get_mut(key).unwrap();
-            let last = bytes.len() - 1;
-            bytes[last] ^= 0xff;
-        }
-    }
-
-    impl IndexShardStore for CountingPrefixStore {
-        fn load_shard(&self, key: &str) -> Option<ShardBytes> {
-            self.full_loads.fetch_add(1, Ordering::Relaxed);
-            let bytes = self.shards.lock().unwrap().get(key)?.clone();
-            Some(Arc::new(bytes))
-        }
-
-        fn load_shard_prefix(&self, key: &str) -> Option<ShardBytes> {
-            self.prefix_loads.fetch_add(1, Ordering::Relaxed);
-            let map = self.shards.lock().unwrap();
-            let full = map.get(key)?;
-            let prefix_end = ImmutableShard::prefix_len(full, full.len() as u64)?;
-            assert!(prefix_end < full.len(), "prefix must omit search sections and trailer");
-            Some(Arc::new(full[..prefix_end].to_vec()))
-        }
-
-        fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
-            let owned = bytes.to_vec();
-            self.shards.lock().unwrap().insert(key.to_owned(), owned.clone());
-            Some(Arc::new(owned))
-        }
-    }
-
-    let make_files = |changed: usize| -> Vec<(String, String)> {
-        (0..20)
-            .map(|i| {
-                let body = if i < changed {
-                    format!("pub fn changed_item_{i}() -> usize {{ {i} + 1000 }}\n")
-                } else {
-                    format!("pub fn base_item_{i}() -> usize {{ {i} }}\n")
-                };
-                (format!("src/f{i:02}.rs"), body)
-            })
-            .collect()
-    };
-
-    let store = CountingPrefixStore::new();
-    let seal_candidate = |key: &str, changed: usize| {
-        let mut idx = CodeSearchIndex::new();
-        for (path, body) in make_files(changed) {
-            assert!(idx.upsert_file(&path, &body));
-        }
-        assert!(idx.seal_to_shard(&store, key));
-    };
-
-    // Candidate overlap against live (changed=0): A=20/20 (100%), B=17/20 (85%), C=15/20 (75%).
-    seal_candidate("cand_a", 0);
-    seal_candidate("cand_b", 3);
-    seal_candidate("cand_c", 5);
-    store.reset_counts();
-
-    let live_files: BTreeMap<String, Option<String>> = make_files(0)
-        .into_iter()
-        .map(|(p, body)| (p, Some(sha256_hex(body.as_bytes()))))
-        .collect();
-    let candidates = vec!["cand_c".to_owned(), "cand_a".to_owned(), "cand_b".to_owned()];
-
-    // Normal case: all 3 prefixes are scored, but ONLY the winning shard (cand_a) is full-loaded.
-    let mut reopened = CodeSearchIndex::new();
-    let (matched, _, key) = reopened.reopen_nearest_shard(&store, &candidates, &live_files, 10, usize::MAX).unwrap();
-    assert_eq!(key, "cand_a");
-    assert_eq!(matched.len(), 20);
-    assert_eq!(store.prefix_loads.load(Ordering::Relaxed), 3);
-    assert_eq!(store.full_loads.load(Ordering::Relaxed), 1);
-
-    // Direct prefix scorer checks: min_files, denied secret path, and <70% overlap.
-    let prefix_a = store.load_shard_prefix("cand_a").unwrap();
-    assert_eq!(
-        ImmutableShard::score_overlap_prefix((*prefix_a).as_ref(), &live_files, 10, false),
-        Some((20, 0))
-    );
-    assert_eq!(ImmutableShard::score_overlap_prefix((*prefix_a).as_ref(), &live_files, 21, false), None);
-
-    // Corrupt trailer on top-scoring shard: prefix still ranks cand_a first, full open fails SHA-256,
-    // and reopen falls through cleanly to cand_b without full-loading cand_c.
-    store.corrupt_trailer("cand_a");
-    store.reset_counts();
-
-    let mut fallback = CodeSearchIndex::new();
-    let (matched, _, key) = fallback.reopen_nearest_shard(&store, &candidates, &live_files, 10, usize::MAX).unwrap();
-    assert_eq!(key, "cand_b");
-    assert_eq!(matched.len(), 17);
-    assert_eq!(store.prefix_loads.load(Ordering::Relaxed), 3);
-    assert_eq!(store.full_loads.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn deflated_trigrams_stay_lazy_until_queried_and_still_reject_corruption() {
-    use super::trigram::extract_trigram_query;
-
-    let mut input = sample_input(graph_input());
-    let terms: Vec<_> = (0..120).map(|i| format!("lazy_trigram_sample_{i:03}")).collect();
-    input.terms.extend(terms.iter().map(String::as_str));
-    let docs_owned: Vec<String> = (0..40)
-        .map(|i| format!("pub fn lazy_widget_{i:02}() {{ /* repeated_widget_alpha_{i:02} */ }}\n"))
-        .collect();
-    input.docs = docs_owned
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let mut d = doc(i as u32, "placeholder", text);
-            d.path = "";
-            d
-        })
-        .collect();
-    let paths: Vec<String> = (0..40).map(|i| format!("src/mod_{i:02}.rs")).collect();
-    for (d, p) in input.docs.iter_mut().zip(&paths) {
-        d.path = p;
-    }
-    input.fields = [
-        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
-        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
-        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
-        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
-        ShardFieldInput { total_tokens: 0, doc_count: 0, postings: vec![] },
-    ];
-    input.graph = ShardGraphInput::default();
-
-    let bytes = write_shard(&input).expect("writes shard");
-    let (at, len) = section(&bytes, SEC_TRIGRAMS | SEC_FLAG_DEFLATED);
-    let raw_len = u64_at(&bytes, at).expect("raw length") as usize;
-    assert!(raw_len > len, "trigrams section must actually be deflated");
-
-    let shard = open(bytes.clone()).expect("opens valid deflated shard");
-    let cloned = shard.clone();
-    assert_eq!(shard.trigram_section_len(), raw_len);
-
-    // Before any trigram query, zero inflated trigram bytes are retained.
-    let heap_before = shard.heap_bytes();
-    let map_before = shard.mapping_identity().1;
-    assert!(shard.trigram_entry_count() > 0);
-    assert_eq!(shard.heap_bytes(), heap_before);
-
-    // First trigram query inflates once and caches on the shared OnceLock.
-    let query = extract_trigram_query("repeated_widget_alpha", true, true).expect("query");
-    let cands_a = shard.trigram_candidates(&query).expect("candidates");
-    assert_eq!(cands_a.len(), 40);
-    let heap_after = shard.heap_bytes();
-    let map_after = shard.mapping_identity().1;
-    assert_eq!(heap_after - heap_before, raw_len);
-    assert_eq!(map_after - map_before, raw_len);
-
-    // Clone shares the exact same materialized buffer with no extra bytes.
-    let cands_b = cloned.trigram_candidates(&query).expect("cloned candidates");
-    assert_eq!(cands_b, cands_a);
-    assert_eq!(cloned.heap_bytes(), heap_after);
-
-    // Unpacking and corrupting a trigram posting byte inside the deflated section is still rejected at open.
-    let unpacked = unpack(bytes, SEC_TRIGRAMS);
-    let (tg_off, tg_len) = section(&unpacked, SEC_TRIGRAMS);
-    let mut raw_tg = unpacked[tg_off..tg_off + tg_len].to_vec();
-    let postings_off = usize_at(&raw_tg, 16).expect("postings offset");
-    raw_tg[postings_off] = 0xff;
-    let recompressed = miniz_oxide::deflate::compress_to_vec(&raw_tg, 1);
-    let entry = HEADER_FIXED_LEN + SECTIONS.iter().position(|&s| s == SEC_TRIGRAMS).unwrap() * DIR_ENTRY_LEN;
-    let mut bad = unpacked[..unpacked.len() - DIGEST_LEN].to_vec();
-    let start = bad.len().next_multiple_of(SECTION_ALIGN);
-    bad.resize(start, 0);
-    bad.extend_from_slice(&(raw_tg.len() as u64).to_le_bytes());
-    bad.extend_from_slice(&recompressed);
-    let bad_len = 8 + recompressed.len();
-    bad.resize(bad.len() + DIGEST_LEN, 0);
-    put_u32(&mut bad, entry, SEC_TRIGRAMS | SEC_FLAG_DEFLATED);
-    bad[entry + 4..entry + 12].copy_from_slice(&(start as u64).to_le_bytes());
-    bad[entry + 12..entry + 20].copy_from_slice(&(bad_len as u64).to_le_bytes());
-    reseal(&mut bad);
-    assert!(open(bad).is_none(), "corrupted deflated trigram postings must be rejected at open");
-}
+#[path = "mapped_tests.rs"]
+mod mapped;

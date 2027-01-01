@@ -307,6 +307,6 @@ impl WorkspaceCodeSearch {
             self.insert_walk_prepared(item, &mut stats);
         }
         self.last_walk_capped = true;
-        Ok(self.files.len())
+        Ok(self.index.len())
     }
 }

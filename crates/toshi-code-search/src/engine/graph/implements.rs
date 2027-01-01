@@ -143,7 +143,7 @@ impl CodeSearchIndex {
         decl_path: Option<&str>,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<Implementer> {
-        self.graph_view().implementers(Some(&self.compiler_edges()), name, decl_path, &allow_path)
+        self.graph_view(&Default::default()).implementers(Some(&self.compiler_edges()), name, decl_path, &allow_path)
     }
 
     /// The trait methods a call may reach `symbol`, defined in `path`, through, each with its implementers and
@@ -155,7 +155,7 @@ impl CodeSearchIndex {
         caps: GraphCaps,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<TraitDispatch> {
-        let seams = self.graph_view().seams(Some(&self.compiler_edges()), path, symbol, &allow_path);
+        let seams = self.graph_view(&Default::default()).seams(Some(&self.compiler_edges()), path, symbol, &allow_path);
         // The edge store's lock is released by now: the calls below take it again.
         seams
             .declared

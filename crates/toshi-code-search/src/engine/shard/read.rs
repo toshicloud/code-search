@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::sha256::sha256_bytes;
 
@@ -11,7 +11,9 @@ use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::inflate_bytes_bounded;
 use super::super::doc_class::DocClass;
 use super::super::ingest_guard::is_denied_secret_path;
-use super::super::intern::TermInterner;
+use super::front::StringTable;
+use super::postings::PostingCursor;
+use super::scratch::TextSlots;
 use super::super::symbols::SymbolDef;
 use super::content_cache::ExternalContent;
 use super::graph_read::{GraphView, ShardGraph};
@@ -53,63 +55,6 @@ impl Strings {
     }
 }
 
-/// A `count, table_len, buf_len` header, `offsets: [u32; count + 1]`, an FNV-1a linear-probe table of `id + 1`
-/// (`0` empty) and the UTF-8 strings: [`SEC_TERMS`], and the symbol pool of [`SEC_GRAPH`].
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct StringTable {
-    strings: Strings,
-    table: usize,
-    table_len: usize,
-}
-
-impl StringTable {
-    /// The table filling exactly `len` bytes at `start`, its offsets, strings and every slot checked, and every
-    /// string found where it lies.
-    pub(super) fn open(data: &[u8], start: usize, len: usize) -> Option<Self> {
-        if len < 12 {
-            return None;
-        }
-        let (count, table_len, buf_len) = (u32_at(data, start)? as usize, u32_at(data, start + 4)? as usize, u32_at(data, start + 8)? as usize);
-        let offsets = start + 12;
-        let table = offsets.checked_add(count.checked_add(1)?.checked_mul(4)?)?;
-        let buf = table.checked_add(table_len.checked_mul(4)?)?;
-        if !table_len.is_power_of_two() || count >= table_len || buf.checked_add(buf_len)? != start.checked_add(len)? {
-            return None;
-        }
-        let out = Self { strings: Strings::open(data, count, offsets, buf, buf_len)?, table, table_len };
-        let (mut filled, mut fits) = (0usize, true);
-        for slot in (0..table_len).filter_map(|at| u32_at(data, table + at * 4)) {
-            filled += usize::from(slot != 0);
-            fits &= slot as usize <= count;
-        }
-        let found = (0..count).all(|id| out.get(data, id as u32).and_then(|s| out.lookup(data, s)) == Some(id as u32));
-        (fits && filled == count && found).then_some(out)
-    }
-
-    /// How many strings it holds; their ids are `0..count`.
-    pub(super) fn count(&self) -> usize {
-        self.strings.count
-    }
-
-    /// The string with id `id`.
-    pub(super) fn get<'a>(&self, data: &'a [u8], id: u32) -> Option<&'a str> {
-        self.strings.get(data, id as usize)
-    }
-
-    /// The id of `text`, by one FNV-1a probe of the table.
-    pub(super) fn lookup(&self, data: &[u8], text: &str) -> Option<u32> {
-        let mut slot = home_slot(TermInterner::fnv1a_hash(text), self.table_len);
-        for _ in 0..self.table_len {
-            let id = u32_at(data, self.table + slot * 4)?.checked_sub(1)?;
-            if self.get(data, id)? == text {
-                return Some(id);
-            }
-            slot = (slot + 1) & (self.table_len - 1);
-        }
-        None
-    }
-}
-
 /// One field's header, its entries and postings absolute.
 #[derive(Clone, Copy, Debug, Default)]
 struct Field {
@@ -121,137 +66,7 @@ struct Field {
     postings_len: usize,
 }
 
-type HashTexts = OnceLock<Box<[OnceLock<Box<str>>]>>;
-type SectionRanges = [(usize, usize, bool); SECTIONS.len()];
-
-/// The searchable sections always use section-relative offsets, whether mapped or inflated.
-#[derive(Clone)]
-enum SectionBuf {
-    Mapped { off: usize, len: usize },
-    Owned(Arc<[u8]>),
-}
-
-impl SectionBuf {
-    fn open(data: &[u8], (off, len, deflated): (usize, usize, bool)) -> Option<Self> {
-        if !deflated {
-            return Some(Self::Mapped { off, len });
-        }
-        let section = slice_at(data, off, len)?;
-        let raw_len = usize_at(section, 0)?;
-        if !(1..=MAX_SECTION_RAW_BYTES).contains(&raw_len) {
-            return None;
-        }
-        let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&section[8..], raw_len).ok()?;
-        (out.len() == raw_len).then(|| Self::Owned(Arc::from(out)))
-    }
-
-    fn as_slice<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Mapped { off, len } => &data[*off..*off + *len],
-            Self::Owned(bytes) => bytes,
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Mapped { len, .. } => *len,
-            Self::Owned(bytes) => bytes.len(),
-        }
-    }
-
-    /// Retained inflated bytes; a mapped section borrows the shard's own bytes and adds none.
-    fn owned_bytes(&self) -> usize {
-        match self {
-            Self::Mapped { .. } => 0,
-            Self::Owned(bytes) => bytes.len(),
-        }
-    }
-
-    /// Stable allocation address when this section owns an `Arc` buffer, `None` when mapped.
-    fn identity_ptr(&self) -> Option<usize> {
-        match self {
-            Self::Mapped { .. } => None,
-            Self::Owned(bytes) => Some(Arc::as_ptr(bytes).cast::<u8>() as usize),
-        }
-    }
-}
-
-/// A deflated section verified at open time whose temporary inflated buffer is dropped immediately,
-/// retaining zero extra heap bytes until the first read materializes and shares it across clones.
-#[derive(Clone)]
-enum LazySectionBuf {
-    Mapped { off: usize, len: usize },
-    Deflated {
-        off: usize,
-        len: usize,
-        raw_len: usize,
-        inflated: Arc<OnceLock<Option<Arc<[u8]>>>>,
-    },
-}
-
-impl LazySectionBuf {
-    fn open_and_validate<T>(
-        data: &[u8],
-        (off, len, deflated): (usize, usize, bool),
-        validate: impl FnOnce(&[u8]) -> Option<T>,
-    ) -> Option<(Self, T)> {
-        if !deflated {
-            let parsed = validate(slice_at(data, off, len)?)?;
-            return Some((Self::Mapped { off, len }, parsed));
-        }
-        let section = slice_at(data, off, len)?;
-        let raw_len = usize_at(section, 0)?;
-        if !(1..=MAX_SECTION_RAW_BYTES).contains(&raw_len) {
-            return None;
-        }
-        let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&section[8..], raw_len).ok()?;
-        if out.len() != raw_len {
-            return None;
-        }
-        let parsed = validate(&out)?;
-        // Drop `out` right after open-time validation so the shard retains 0 inflated bytes until first read.
-        Some((
-            Self::Deflated { off, len, raw_len, inflated: Arc::new(OnceLock::new()) },
-            parsed,
-        ))
-    }
-
-    fn as_slice<'a>(&'a self, data: &'a [u8]) -> Option<&'a [u8]> {
-        match self {
-            Self::Mapped { off, len } => slice_at(data, *off, *len),
-            Self::Deflated { off, len, raw_len, inflated } => inflated
-                .get_or_init(|| {
-                    let section = slice_at(data, *off, *len)?;
-                    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                        section.get(8..)?,
-                        *raw_len,
-                    )
-                    .ok()?;
-                    (out.len() == *raw_len).then(|| Arc::from(out))
-                })
-                .as_deref(),
-        }
-    }
-
-    /// Retained inflated bytes; `0` until a deflated section is materialized by a read.
-    fn owned_bytes(&self) -> usize {
-        match self {
-            Self::Mapped { .. } => 0,
-            Self::Deflated { inflated, .. } => {
-                inflated.get().and_then(Option::as_deref).map_or(0, <[u8]>::len)
-            }
-        }
-    }
-
-    /// Stable shared `OnceLock` address when deflated (constant across clones and before/after
-    /// lazy materialization), `None` when mapped.
-    fn identity_ptr(&self) -> Option<usize> {
-        match self {
-            Self::Mapped { .. } => None,
-            Self::Deflated { inflated, .. } => Some(Arc::as_ptr(inflated) as usize),
-        }
-    }
-}
+type SectionRanges = [(usize, usize); SECTIONS.len()];
 
 /// A shard opened over its bytes, every section's place checked and kept.
 #[derive(Clone)]
@@ -261,7 +76,7 @@ pub struct ImmutableShard {
     paths: Strings,
     docs: usize,
     custom_hashes: std::ops::Range<usize>,
-    hash_texts: Arc<HashTexts>,
+    digests: Arc<TextSlots>,
     sym_count: usize,
     sym_records: usize,
     sym_names: usize,
@@ -270,10 +85,7 @@ pub struct ImmutableShard {
     content_len: usize,
     has_external_content: bool,
     external: Option<Arc<ExternalContent>>,
-    terms_buf: SectionBuf,
-    fields_buf: SectionBuf,
-    graph_buf: SectionBuf,
-    trigrams_buf: LazySectionBuf,
+
     terms: StringTable,
     fields: [Field; FIELD_COUNT],
     graph: ShardGraph,
@@ -344,8 +156,8 @@ impl ImmutableShard {
     pub const HEADER_LEN: usize = HEADER_LEN;
 
     /// Byte length of the leading prefix (`0..max(paths_end, docs_end)`) needed to score overlap for a shard of
-    /// total size `file_len` without reading or inflating search sections. Returns `None` if `header` fails magic,
-    /// version, section count, alignment, deflate, non-overlap, or `file_len` bounds checks.
+    /// total size `file_len` without reading search sections. Returns `None` if `header` fails magic,
+    /// version, section count, alignment, non-overlap, or `file_len` bounds checks.
     pub fn prefix_len(header: &[u8], file_len: u64) -> Option<usize> {
         let body_len = usize::try_from(file_len.checked_sub(DIGEST_LEN as u64)?).ok()?;
         if body_len < HEADER_LEN {
@@ -435,7 +247,7 @@ impl ImmutableShard {
         if tail_len != custom_hashes.len() || matched.saturating_mul(10) < denom.saturating_mul(7) {
             return None;
         }
-        let max_section_end = ranges.iter().map(|&(off, len, _)| off + len).max().unwrap_or(HEADER_LEN);
+        let max_section_end = ranges.iter().map(|&(off, len)| off + len).max().unwrap_or(HEADER_LEN);
         let is_full = max_section_end.checked_add(DIGEST_LEN).is_some_and(|min_len| bytes.len() >= min_len);
         Some((matched, doc_count.saturating_sub(matched), is_full))
     }
@@ -452,24 +264,19 @@ impl ImmutableShard {
         if doc_count > MAX_ADDRESS {
             return None;
         }
-        let mut ranges = [(0usize, 0usize, false); SECTIONS.len()];
+        let mut ranges = [(0usize, 0usize); SECTIONS.len()];
         let mut seen = [false; SECTIONS.len()];
         for at in 0..SECTIONS.len() {
             let entry = HEADER_FIXED_LEN + at * DIR_ENTRY_LEN;
-            let entry_id = u32_at(data, entry)?;
-            let raw_id = entry_id & !SEC_FLAG_DEFLATED;
-            let is_deflated = entry_id & SEC_FLAG_DEFLATED != 0;
-            if is_deflated && !can_deflate(raw_id) {
-                return None;
-            }
-            let slot = SECTIONS.iter().position(|&id| id == raw_id)?;
+            let id = u32_at(data, entry)?;
+            let slot = SECTIONS.iter().position(|&candidate| candidate == id)?;
             let (off, len) = (usize_at(data, entry + 4)?, usize_at(data, entry + 12)?);
             let end = off.checked_add(len)?;
             if seen[slot] || off < HEADER_LEN || off % SECTION_ALIGN != 0 || max_end.is_some_and(|limit| end > limit) {
                 return None;
             }
             seen[slot] = true;
-            ranges[slot] = (off, len, is_deflated);
+            ranges[slot] = (off, len);
         }
         let mut sorted = ranges;
         sorted.sort_unstable();
@@ -486,23 +293,6 @@ impl ImmutableShard {
         if body_len < HEADER_LEN || sha256_bytes(&data[..body_len])[..] != data[body_len..] {
             return None;
         }
-        Self::open_sections(bytes, ShardTrigrams::open)
-    }
-
-    /// Only for bytes just produced by our writer, never for a cache or disk lookup.
-    pub fn open_fresh(bytes: ShardBytes) -> Option<Self> {
-        Self::open_sections(bytes, ShardTrigrams::open_trusted)
-    }
-
-    fn open_sections(
-        bytes: ShardBytes,
-        open_trigrams: fn(&[u8], usize, usize, usize) -> Option<ShardTrigrams>,
-    ) -> Option<Self> {
-        let data: &[u8] = AsRef::<[u8]>::as_ref(&*bytes);
-        let body_len = data.len().checked_sub(DIGEST_LEN)?;
-        if body_len < HEADER_LEN {
-            return None;
-        }
         let data = &data[..body_len];
         let (doc_count, ranges) = Self::parse_header_directory(data, Some(body_len))?;
         let [paths, docs, syms, content, terms, fields, graph, trigrams, edges] = ranges;
@@ -516,13 +306,8 @@ impl ImmutableShard {
         if syms.1 < 8 || sym_names.checked_add(sym_names_len)? != syms.0 + syms.1 {
             return None;
         }
-        let terms_buf = SectionBuf::open(data, terms)?;
-        let terms = StringTable::open(terms_buf.as_slice(data), 0, terms_buf.len())?;
-        let fields_buf = SectionBuf::open(data, fields)?;
-        let graph_buf = SectionBuf::open(data, graph)?;
-        let (trigrams_buf, trigrams) = LazySectionBuf::open_and_validate(data, trigrams, |slice| {
-            open_trigrams(slice, 0, slice.len(), doc_count)
-        })?;
+        let terms = StringTable::open(data, terms.0, terms.1)?;
+        let trigrams = ShardTrigrams::open(data, trigrams.0, trigrams.1, doc_count)?;
         let records_len = doc_count.checked_mul(DOC_RECORD_LEN)?;
         if records_len > docs.1 {
             return None;
@@ -532,7 +317,7 @@ impl ImmutableShard {
             paths,
             docs: docs.0,
             custom_hashes: docs.0 + records_len..docs.0 + docs.1,
-            hash_texts: Arc::default(),
+            digests: Arc::default(),
             sym_count,
             sym_records,
             sym_names,
@@ -542,30 +327,32 @@ impl ImmutableShard {
             has_external_content: false,
             external: None,
             terms,
-            fields: Self::open_fields(fields_buf.as_slice(data), (0, fields_buf.len()), doc_count, terms.count())?,
-            graph: ShardGraph::open(graph_buf.as_slice(data), 0, graph_buf.len(), doc_count)?,
+            fields: Self::open_fields(data, fields, doc_count, terms.count())?,
+            graph: ShardGraph::open(data, graph.0, graph.1, doc_count)?,
             trigrams,
-            terms_buf,
-            fields_buf,
-            graph_buf,
-            trigrams_buf,
             compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
             bytes: bytes.clone(),
         };
         let mut tail_len = 0;
         (shard.check_symbols()
+            && (1..doc_count as u32).all(|id| shard.path(id - 1) < shard.path(id))
             && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len))
             && tail_len == shard.custom_hashes.len())
         .then_some(shard)
     }
 
-    /// Each field's header, its entries ascending by a term the shard holds, and each `meta` in range.
+    /// Open newly written bytes with the same checks as a persisted shard.
+    pub fn open_fresh(bytes: ShardBytes) -> Option<Self> {
+        Self::open(bytes)
+    }
+
     fn open_fields(data: &[u8], (start, len): (usize, usize), docs: usize, terms: usize) -> Option<[Field; FIELD_COUNT]> {
         let end = start + len;
         let mut fields = [Field::default(); FIELD_COUNT];
         if len < FIELD_HEADER_LEN * FIELD_COUNT {
             return None;
         }
+        let mut next = start + FIELD_HEADER_LEN * FIELD_COUNT;
         for (at, field) in fields.iter_mut().enumerate() {
             let head = start + at * FIELD_HEADER_LEN;
             let entry_count = u32_at(data, head + 12)? as usize;
@@ -573,25 +360,35 @@ impl ImmutableShard {
             let postings = start.checked_add(usize_at(data, head + 24)?)?;
             let postings_len = usize_at(data, head + 32)?;
             let entries_end = entries.checked_add(entry_count.checked_mul(ENTRY_LEN)?)?;
-            let floor = start + FIELD_HEADER_LEN * FIELD_COUNT;
-            if entries < floor || postings < floor || entries_end > end || postings.checked_add(postings_len)? > end {
+            if entries != next.next_multiple_of(SECTION_ALIGN) || entries_end != postings {
                 return None;
             }
+            next = postings.checked_add(postings_len)?;
+            if next > end {
+                return None;
+            }
+            let bytes = &data[postings..next];
+            let mut offset = 0;
             let mut prev: Option<u32> = None;
             for entry in 0..entry_count {
                 let term = u32_at(data, entries + entry * ENTRY_LEN)?;
                 let meta = u64_at(data, entries + entry * ENTRY_LEN + 4)?;
-                let high = ((meta >> 32) & META_HIGH_MASK) as usize;
-                let low = (meta & 0xFFFF_FFFF) as usize;
-                let in_range = if meta & META_INLINE != 0 { high < docs } else { high < postings_len && (2..=docs).contains(&low) };
-                if term as usize >= terms || prev.is_some_and(|prev| prev >= term) || !in_range {
+                offset = PostingCursor::new(bytes, meta).validate(docs, offset)?;
+                if term as usize >= terms || prev.is_some_and(|prev| prev >= term) {
                     return None;
                 }
                 prev = Some(term);
             }
-            *field = Field { total_tokens: u64_at(data, head)?, doc_count: u32_at(data, head + 8)?, entry_count, entries, postings, postings_len };
+            if offset != bytes.len() {
+                return None;
+            }
+            let doc_count = u32_at(data, head + 8)?;
+            if doc_count as usize > docs {
+                return None;
+            }
+            *field = Field { total_tokens: u64_at(data, head)?, doc_count, entry_count, entries, postings, postings_len };
         }
-        Some(fields)
+        (next == end).then_some(fields)
     }
 
     fn data(&self) -> &[u8] {
@@ -603,16 +400,12 @@ impl ImmutableShard {
     }
 
     pub(crate) fn trigram_df(&self, trigram: u32) -> u32 {
-        let Some(bytes) = self.trigrams_buf.as_slice(self.data()) else {
-            return 0;
-        };
-        self.trigrams.df(bytes, trigram)
+        self.trigrams.df(self.data(), trigram)
     }
 
     /// Sorted base ids to search, including docs without a complete trigram index.
     pub(crate) fn trigram_candidates(&self, query: &TrigramQuery) -> Option<Vec<u32>> {
-        let bytes = self.trigrams_buf.as_slice(self.data())?;
-        self.trigrams.candidates(bytes, self.doc_count, query)
+        self.trigrams.candidates(self.data(), self.doc_count, query)
     }
 
     pub(crate) fn trigram_entry_count(&self) -> usize {
@@ -627,43 +420,9 @@ impl ImmutableShard {
         self.trigrams.unindexed_count
     }
 
-    /// Identity key and total byte count (raw shard bytes plus owned inflated sections).
-    ///
-    /// Clones of the same opened shard share every `Arc`-backed section buffer and produce the
-    /// same identity so budget trackers count them once; independent opens of compressed bytes
-    /// allocate distinct section buffers and produce distinct identities so duplicated inflation
-    /// is never hidden behind the raw `ShardBytes` pointer.
+    /// All search sections are ranges into the same shared mapping.
     pub(crate) fn mapping_identity(&self) -> (usize, usize) {
-        let data = self.data();
-        let owned = self
-            .terms_buf
-            .owned_bytes()
-            .saturating_add(self.fields_buf.owned_bytes())
-            .saturating_add(self.graph_buf.owned_bytes())
-            .saturating_add(self.trigrams_buf.owned_bytes());
-        let ptrs = [
-            self.terms_buf.identity_ptr(),
-            self.fields_buf.identity_ptr(),
-            self.graph_buf.identity_ptr(),
-            self.trigrams_buf.identity_ptr(),
-        ];
-        let id = if ptrs.iter().all(Option::is_none) {
-            data.as_ptr() as usize
-        } else {
-            let mut h = 0xcbf2_9ce4_8422_2325_u64;
-            let mut mix = |v: usize| {
-                for b in (v as u64).to_le_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
-            };
-            mix(data.as_ptr() as usize);
-            for p in ptrs {
-                mix(p.unwrap_or(0));
-            }
-            h as usize
-        };
-        (id, data.len().saturating_add(owned))
+        (self.data().as_ptr() as usize, self.data().len())
     }
 
     /// Whether this opened shard is backed by the exact same `ShardBytes` allocation.
@@ -673,25 +432,14 @@ impl ImmutableShard {
 
     #[cfg(test)]
     pub(crate) fn shares_buffers_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.hash_texts, &other.hash_texts)
+        Arc::ptr_eq(&self.bytes, &other.bytes)
             && Arc::ptr_eq(&self.compiler_edges, &other.compiler_edges)
-            && self.terms_buf.identity_ptr() == other.terms_buf.identity_ptr()
-            && self.fields_buf.identity_ptr() == other.fields_buf.identity_ptr()
-            && self.graph_buf.identity_ptr() == other.graph_buf.identity_ptr()
-            && self.trigrams_buf.identity_ptr() == other.trigrams_buf.identity_ptr()
+            && Arc::ptr_eq(&self.digests, &other.digests)
     }
 
-    /// Retained heap bytes owned by this shard: inflated section buffers (lazy trigrams count
-    /// only once materialized), formatted hash strings, and cached external file content.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.terms_buf
-            .owned_bytes()
-            .saturating_add(self.fields_buf.owned_bytes())
-            .saturating_add(self.graph_buf.owned_bytes())
-            .saturating_add(self.trigrams_buf.owned_bytes())
-            .saturating_add(self.hash_cache_bytes())
-            .saturating_add(self.external_cache_bytes())
+        self.hash_cache_bytes() + self.external_cache_bytes()
     }
 
     /// Every symbol record's name in range and on character boundaries, its kind known, its flag a bool.
@@ -856,22 +604,12 @@ impl ImmutableShard {
     /// Only callers that require a stable reference pay for a cache. Digest comparisons never do.
     pub fn sha256_text_borrowed(&self, id: u32) -> Option<&str> {
         let record = self.doc(id)?;
-        if record.sha256.is_none() {
-            return record.sha256_ascii;
-        }
-        let cache = self.hash_texts.get_or_init(|| (0..self.doc_count).map(|_| OnceLock::new()).collect());
-        let cell = &cache[id as usize];
-        if let Some(text) = cell.get() {
-            return Some(text);
-        }
-        let text = record.sha256_text()?;
-        Some(cell.get_or_init(|| text.into_owned().into_boxed_str()))
+        let Some(raw) = record.sha256 else { return record.sha256_ascii };
+        Some(self.digests.get_or_init(id, || ShardDoc::format_sha256(raw)))
     }
 
     pub(crate) fn hash_cache_bytes(&self) -> usize {
-        self.hash_texts.get().map_or(0, |cache| {
-            std::mem::size_of_val(&**cache) + cache.iter().filter_map(OnceLock::get).map(|s| s.len()).sum::<usize>()
-        })
+        self.digests.heap_bytes()
     }
 
     /// Base doc `doc`'s text: borrowed from the shard where it is raw, inflated where it is deflated.
@@ -922,18 +660,18 @@ impl ImmutableShard {
     }
 
     /// The term with id `id`.
-    pub(crate) fn term(&self, id: u32) -> Option<&str> {
-        self.terms.get(self.terms_buf.as_slice(self.data()), id)
+    pub(crate) fn term(&self, id: u32) -> Option<Cow<'_, str>> {
+        self.terms.get(self.data(), id)
     }
 
-    /// The id of `term`, by one FNV-1a probe of the term table.
+    /// The id of `term`, by restart search and one block scan.
     pub(crate) fn lookup_term(&self, term: &str) -> Option<u32> {
-        self.terms.lookup(self.terms_buf.as_slice(self.data()), term)
+        self.terms.lookup(self.data(), term)
     }
 
     /// The call graph the shard holds, read in place.
-    pub(crate) fn graph(&self) -> GraphView<'_> {
-        self.graph.view(self.graph_buf.as_slice(self.data()))
+    pub(crate) fn graph<'a>(&'a self, names: &'a TextSlots) -> GraphView<'a> {
+        self.graph.view(self.data(), names)
     }
 
     /// Field `field`'s total tokens and the docs with any token in it.
@@ -944,7 +682,7 @@ impl ImmutableShard {
     /// The `meta` of `term` in `field`, by binary search over its entries.
     fn meta(&self, field: usize, term: u32) -> Option<u64> {
         let f = self.fields.get(field)?;
-        let data = self.fields_buf.as_slice(self.data());
+        let data = self.data();
         let (mut lo, mut hi) = (0usize, f.entry_count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -964,30 +702,10 @@ impl ImmutableShard {
         Some(if meta & META_INLINE != 0 { 1 } else { (meta & 0xFFFF_FFFF) as u32 })
     }
 
-    /// The `(base doc, tf)` postings of `term` in `field`, ascending by doc; `None` where it has none or they are
-    /// malformed.
-    pub(crate) fn postings(&self, field: usize, term: u32) -> Option<Vec<(u32, u32)>> {
+    /// Stream a validated posting without copying or materializing its pairs.
+    pub(crate) fn postings(&self, field: usize, term: u32) -> Option<PostingCursor<'_>> {
         let meta = self.meta(field, term)?;
-        let high = ((meta >> 32) & META_HIGH_MASK) as u32;
-        let low = (meta & 0xFFFF_FFFF) as u32;
-        if meta & META_INLINE != 0 {
-            return Some(vec![(high, low)]);
-        }
         let f = self.fields[field];
-        let bytes = slice_at(self.fields_buf.as_slice(self.data()), f.postings, f.postings_len)?;
-        let mut pos = high as usize;
-        let mut out = Vec::with_capacity(low as usize);
-        let mut prev = 0u32;
-        for i in 0..low {
-            let delta = read_varint(bytes, &mut pos)?;
-            let tf = read_varint(bytes, &mut pos)?;
-            let doc = if i == 0 { delta } else { prev.checked_add(delta).filter(|_| delta > 0)? };
-            if doc as usize >= self.doc_count {
-                return None;
-            }
-            out.push((doc, tf));
-            prev = doc;
-        }
-        Some(out)
+        Some(PostingCursor::new(slice_at(self.data(), f.postings, f.postings_len)?, meta))
     }
 }

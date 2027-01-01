@@ -7,7 +7,7 @@ use crate::sha256::sha256_bytes;
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::compress_content_bytes;
 use super::super::doc_class::DocClass;
-use super::super::intern::TermInterner;
+use super::front::terms_section;
 use super::super::symbols::SymbolDef;
 use super::graph_write::{ShardGraphInput, graph_section};
 use super::trigram::{TRIGRAM_HEADER_LEN, extract_doc_trigrams};
@@ -75,18 +75,6 @@ pub(crate) fn write_shard_file_sliced(
     write_shard_inner(input, compiler_edges, true)
 }
 
-fn maybe_deflate_section(id: u32, body: Vec<u8>) -> (u32, Vec<u8>) {
-    if can_deflate(id) && (256..=MAX_SECTION_RAW_BYTES).contains(&body.len()) {
-        let compressed = miniz_oxide::deflate::compress_to_vec(&body, 1);
-        if compressed.len() + 8 < body.len() {
-            let mut stored = Vec::with_capacity(compressed.len() + 8);
-            stored.extend_from_slice(&(body.len() as u64).to_le_bytes());
-            stored.extend_from_slice(&compressed);
-            return (id | SEC_FLAG_DEFLATED, stored);
-        }
-    }
-    (id, body)
-}
 
 fn write_shard_inner(
     input: &ShardInput<'_>,
@@ -124,14 +112,14 @@ fn write_shard_inner(
         canon_terms.push(term);
     }
     let sections = std::thread::scope(|scope| {
-        let t_terms = scope.spawn(|| terms_section(&canon_terms).map(|b| maybe_deflate_section(SEC_TERMS, b)));
+        let t_terms = scope.spawn(|| terms_section(&canon_terms));
         let t_fields = scope.spawn(|| {
-            fields_section(input, &base_of, &old_to_new).map(|b| maybe_deflate_section(SEC_FIELDS, b))
+            fields_section(input, &base_of, &old_to_new)
         });
         let t_graph = scope.spawn(|| {
-            graph_section(&input.graph, &base_of, order.len()).map(|b| maybe_deflate_section(SEC_GRAPH, b))
+            graph_section(&input.graph, &base_of, order.len())
         });
-        let t_trigrams = scope.spawn(|| trigrams_section(&order).map(|b| maybe_deflate_section(SEC_TRIGRAMS, b)));
+        let t_trigrams = scope.spawn(|| trigrams_section(&order));
         let paths = paths_section(&order);
         let records = doc_sections(&order, external_content);
         // Join every handle before propagating errors, including errors on the main thread.
@@ -143,10 +131,10 @@ fn write_shard_inner(
             (SEC_DOCS, docs),
             (SEC_FALLBACK_SYMS, symbols),
             (SEC_CONTENT, content),
-            terms??,
-            fields??,
-            graph??,
-            trigrams??,
+            (SEC_TERMS, terms??),
+            (SEC_FIELDS, fields??),
+            (SEC_GRAPH, graph??),
+            (SEC_TRIGRAMS, trigrams??),
             (SEC_COMPILER_EDGES, compiler_edges.to_vec()),
         ])
     })?;
@@ -222,7 +210,18 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
     out[8..16].copy_from_slice(&(TRIGRAM_HEADER_LEN as u64).to_le_bytes());
     out[16..24].copy_from_slice(&(postings as u64).to_le_bytes());
     for (i, (key, docs)) in entries.into_iter().enumerate() {
-        let meta = if let [doc] = docs.as_slice() {
+        let meta = if !order.is_empty() && docs.len() > order.len() / 8 {
+            let offset = out.len() - postings;
+            if offset > MAX_ADDRESS {
+                return Err("trigram postings past 31 bits");
+            }
+            let start = out.len();
+            out.resize(start + order.len().div_ceil(8), 0);
+            for &doc in &docs {
+                out[start + doc as usize / 8] |= 1 << (doc % 8);
+            }
+            FLAG_BITSET | ((offset as u64) << 32) | docs.len() as u64
+        } else if let [doc] = docs.as_slice() {
             META_INLINE | (u64::from(*doc) << 32) | 1
         } else {
             let offset = out.len() - postings;
@@ -354,36 +353,6 @@ fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool) -> Result<
     Ok((docs, symbols, content))
 }
 
-/// [`SEC_TERMS`]: the header, the offsets, the probe table, the terms.
-pub(super) fn terms_section(terms: &[&str]) -> Result<Vec<u8>, &'static str> {
-    let count = to_u32(terms.len(), "too many terms")?;
-    let table_len = term_table_len(terms.len());
-    let mut table = vec![0u32; table_len];
-    for (id, term) in terms.iter().enumerate() {
-        let mut slot = home_slot(TermInterner::fnv1a_hash(term), table_len);
-        while table[slot] != 0 {
-            if terms[table[slot] as usize - 1] == *term {
-                return Err("duplicate term");
-            }
-            slot = (slot + 1) & (table_len - 1);
-        }
-        table[slot] = id as u32 + 1;
-    }
-    let buf_len: usize = terms.iter().map(|term| term.len()).sum();
-    let mut header = Vec::with_capacity(12);
-    header.extend_from_slice(&count.to_le_bytes());
-    header.extend_from_slice(&to_u32(table_len, "term table past u32")?.to_le_bytes());
-    header.extend_from_slice(&to_u32(buf_len, "term bytes past u32")?.to_le_bytes());
-    let strings = strings_section(terms.iter().copied(), &header)?;
-    let split = 12 + 4 * (terms.len() + 1);
-    let mut out = Vec::with_capacity(strings.len() + 4 * table_len);
-    out.extend_from_slice(&strings[..split]);
-    for slot in table {
-        out.extend_from_slice(&slot.to_le_bytes());
-    }
-    out.extend_from_slice(&strings[split..]);
-    Ok(out)
-}
 
 /// [`SEC_FIELDS`]: the five headers, then each field's entries and postings, its docs named by base id.
 fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_new: &[u32]) -> Result<Vec<u8>, &'static str> {

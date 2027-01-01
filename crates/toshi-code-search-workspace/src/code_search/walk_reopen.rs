@@ -115,7 +115,6 @@ impl WorkspaceCodeSearch {
             Some(&self.workspace_root),
         )?;
         queued.retain(|(rel, _)| !matched_paths.contains(rel));
-        self.files = matched_paths.into_iter().collect();
         self.bump();
         if queued.is_empty()
             && self.index.is_sealed()
@@ -135,9 +134,9 @@ impl WorkspaceCodeSearch {
         let index = &self.index;
         let key = shard_key(
             self.partition.as_deref(),
-            self.files.iter().map(|rel| {
+            index.sorted_paths().into_iter().map(|rel| {
                 (
-                    rel.as_str(),
+                    rel,
                     index.file_sha256_bytes(rel).unwrap_or([0u8; 32]),
                 )
             }),
@@ -152,14 +151,14 @@ impl WorkspaceCodeSearch {
     }
 }
 
-/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v4\0` (so an earlier version's key never
+/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v12\0` (so an earlier version's key never
 /// names it), the policy partition it was walked under and a NUL, then, per path in order, its length (`u32` LE),
 /// its bytes and its text's raw SHA-256.
 pub(super) fn shard_key<'a>(
     partition: Option<&str>,
     files: impl Iterator<Item = (&'a str, [u8; 32])>,
 ) -> String {
-    let mut named = b"TSHCS001\0v4\0".to_vec();
+    let mut named = b"TSHCS001\0v12\0".to_vec();
     named.extend_from_slice(partition.unwrap_or_default().as_bytes());
     named.push(0);
     for (rel, sha) in files {

@@ -9,7 +9,8 @@ use super::super::ast::last_segment;
 use super::super::graph::{
     CompactImport, CompactRef, CompactSymbol, GlobalRefSite, REF_LINE_BITS, REF_LINE_MASK, SymId,
 };
-use super::read::StringTable;
+use super::front::StringTable;
+use super::scratch::TextSlots;
 use super::*;
 
 /// [`SEC_GRAPH`]'s parts, each `(offset, len)` absolute, and the symbol pool.
@@ -24,6 +25,7 @@ pub(crate) struct ShardGraph {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GraphView<'a> {
     graph: &'a ShardGraph,
+    names: &'a TextSlots,
     data: &'a [u8],
 }
 
@@ -191,12 +193,12 @@ impl ShardGraph {
         }
         let pool = StringTable::open(data, parts[GP_POOL].0, parts[GP_POOL].1)?;
         let graph = Self { pool, doc_count, parts };
-        graph.view(data).check().then_some(graph)
+        graph.view(data, &TextSlots::default()).check().then_some(graph)
     }
 
     /// The graph read over `data`, the bytes it was opened on.
-    pub(crate) fn view<'a>(&'a self, data: &'a [u8]) -> GraphView<'a> {
-        GraphView { graph: self, data }
+    pub(crate) fn view<'a>(&'a self, data: &'a [u8], names: &'a TextSlots) -> GraphView<'a> {
+        GraphView { graph: self, data, names }
     }
 }
 
@@ -387,10 +389,16 @@ impl<'a> GraphView<'a> {
 
     /// The string `id` names; `None` for `0` or an id past the pool.
     pub(crate) fn sym_str(&self, id: u32) -> Option<&'a str> {
-        self.graph.pool.get(self.data, id.checked_sub(1)?)
+        let key = id.checked_sub(1)?;
+        if !self.is_sym(id) {
+            return None;
+        }
+        Some(self.names.get_or_init(key, || {
+            self.graph.pool.get(self.data, key).expect("validated graph name").into_owned()
+        }))
     }
 
-    /// The id of `text`, by one FNV-1a probe of the pool's table.
+    /// The id of `text`, by restart search in the pool.
     pub(crate) fn lookup_sym(&self, text: &str) -> Option<u32> {
         self.graph.pool.lookup(self.data, text).map(|id| id + 1)
     }

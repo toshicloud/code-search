@@ -360,7 +360,7 @@ fn live_edges_of_any_kind<'a>(
 ) -> Vec<&'a CompilerEdge> {
     let mut edges = lookup(delta, path, name);
     if let Some(base) = view.base {
-        let overlay = GraphView::new(None, view.delta);
+        let overlay = GraphView::delta_only(view.delta);
         let live = |p: &str| base.lookup_live(p).is_some() && !overlay.has_file_symbols(p);
         edges.extend(
             lookup(base.shard.compiler_edges(), path, name)
