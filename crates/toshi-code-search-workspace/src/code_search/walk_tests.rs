@@ -577,7 +577,7 @@ fn the_pool_answers_in_place_and_joins_every_thread_on_drop() {
             )
         })
         .collect();
-    let mut pool = ParsePool::new(None, 1 << 20, false);
+    let mut pool = ParsePool::new(None, 1 << 20, WalkMode::Full);
     let mut answers = pool.run(items);
     answers.sort_by_key(|(at, _)| *at);
     assert_eq!(answers.len(), 20);
@@ -601,7 +601,7 @@ fn the_pool_answers_in_place_and_joins_every_thread_on_drop() {
     drop(pool);
     assert!(queue.upgrade().is_none());
     // A pool never asked to run starts no thread.
-    assert!(ParsePool::new(None, 1 << 20, false).threads.is_empty());
+    assert!(ParsePool::new(None, 1 << 20, WalkMode::Full).threads.is_empty());
 }
 
 /// A store whose lookup waits, within a second, for another lookup to be running at the same time.
@@ -644,7 +644,7 @@ fn the_pool_parses_distinct_files_on_two_threads_at_once() {
             )
         })
         .collect();
-    let answers = ParsePool::new(Some(dynamic), 1 << 20, false).run(items);
+    let answers = ParsePool::new(Some(dynamic), 1 << 20, WalkMode::Full).run(items);
     assert_eq!(answers.len(), 2);
     assert_eq!(
         store.met.load(Ordering::SeqCst),

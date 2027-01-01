@@ -1,14 +1,21 @@
-//! Parse blobs use local byte offsets. Shards remap them to one-based
-//! dictionary ids, retaining a delta-coded membership list before the facts.
+//! Sites use local name ordinals. Parse blobs carry UTF-8 names; shards
+//! sort the local pool and store deltas of one-based dictionary IDs.
 mod shared;
-pub(in crate::engine) use shared::{Dictionary, Source};
+mod tags;
+pub(in crate::engine) use shared::Dictionary;
 use crate::engine::shard::ImmutableShard;
-use super::super::ast::IndexedSymbol;
 use super::super::shard::{push_varint, read_varint};
 use super::*;
 use set_aside::CallFacts;
 
+pub(in crate::engine) fn bloom_mask(id: u32) -> u64 {
+    let hash = id.wrapping_mul(0x9e37_79b9);
+    (1 << (hash >> 26)) | (1 << ((hash >> 13) & 63))
+}
+
 const CLEAN: u8 = 1;
+/// No matching pool member; retain a forced file for its import metadata only.
+pub(super) const EMPTY: &[u8] = &[CLEAN, 0, 0];
 const ERROR: u8 = 2;
 pub(in crate::engine) const SFC: u8 = 8;
 
@@ -16,17 +23,13 @@ const MEMBER: u32 = 1;
 const PATH: u32 = 2;
 const CALL: u32 = 4;
 const TYPE: u32 = 8;
-const IMPORT: u32 = 16;
-const DEF: u32 = 32;
-const LOCAL: u32 = 64;
+const LOCAL: u32 = 16;
+const QUALIFIED: u32 = 32;
+const ARGS: u32 = 64;
 const SHADOW: u32 = 128;
 const REWRITE: u32 = 256;
 const BARE_IMPOSSIBLE: u32 = 512;
-const TEST: u32 = 1024;
-const QUALIFIED: u32 = 2048;
-const ARGS: u32 = 4096;
-const ENCLOSING: u32 = 8192;
-const IN_MACRO: u32 = 16384;
+const IN_MACRO: u32 = 1024;
 
 #[derive(Default)]
 struct Pool {
@@ -39,7 +42,7 @@ impl Pool {
         if let Some(&id) = self.ids.get(text) {
             return id;
         }
-        let id = self.bytes.len() as u32 + 1;
+        let id = self.ids.len() as u32;
         self.ids.insert(text.to_owned(), id);
         push_varint(&mut self.bytes, text.len() as u32);
         self.bytes.extend_from_slice(text.as_bytes());
@@ -69,8 +72,6 @@ fn put_signature(out: &mut Vec<u8>, sig: TargetSig) {
 pub(in crate::engine) fn extract(
     ctx: &Ctx<'_>,
     tree: &Tree,
-    symbols: &[IndexedSymbol],
-    file_test: bool,
 ) -> Vec<u8> {
     if tree.root_node().has_error() {
         return vec![ERROR];
@@ -82,8 +83,6 @@ pub(in crate::engine) fn extract(
     struct Ancestor<'t> {
         node: Node<'t>,
         scope: set_aside::scope::Frame,
-        enclosing: usize,
-        test: bool,
         visible: bool,
         rewritten: bool,
         import: bool,
@@ -93,8 +92,7 @@ pub(in crate::engine) fn extract(
     }
     let mut stack: Vec<Ancestor<'_>> = Vec::new();
     let mut cursor = tree.walk();
-    let (mut prev_byte, mut prev_line, mut prev_enc) = (0, 0, 0);
-    let mut next_sym = 0;
+    let mut writer = tags::Sites::default();
     'walk: loop {
         let node = cursor.node();
         let kind = node.kind();
@@ -107,8 +105,6 @@ pub(in crate::engine) fn extract(
             parent,
             outer.map(|a| a.scope).unwrap_or_default(),
         );
-        let mut enclosing = outer.map_or(0, |a| a.enclosing);
-        let mut test = outer.map_or(file_test, |a| a.test);
         let visible = outer.is_none_or(|a| a.visible);
         let import = outer.is_some_and(|a| a.import);
         let rewritten =
@@ -118,15 +114,6 @@ pub(in crate::engine) fn extract(
         let mut name_id = None;
         let mut implicit_name = None;
         if let Some(def) = ast_langs::definition(ctx, node, parent) {
-            if let Some(sym) = symbols.get(next_sym)
-                && sym.def.start_line == line
-                && sym.def.name == def.name
-                && sym.def.kind == def.kind
-            {
-                next_sym += 1;
-                enclosing = next_sym;
-                test |= sym.is_test;
-            }
             if def.kind == SymbolKind::Function {
                 push_varint(&mut sigs, pool.id(&def.name));
                 put(&mut sigs, line);
@@ -151,7 +138,10 @@ pub(in crate::engine) fn extract(
         }
         let visible =
             (visible || INTERPOLATION_KINDS.contains(&kind)) && !ast_langs::is_opaque(kind);
-        if visible && NAME_KINDS.contains(&kind) {
+        if visible && !import && NAME_KINDS.contains(&kind)
+            && !stack.iter().rev().take(3).any(|a| a.name_id == Some(node.id()))
+            && outer.and_then(|a| a.implicit_name.as_deref()) != Some(ctx.text(node))
+        {
             let (access, expr) = access(node);
             let (mut flags, q) = match access {
                 Access::Member(q) => (MEMBER, q),
@@ -166,18 +156,6 @@ pub(in crate::engine) fn extract(
             if kind == "type_identifier" {
                 flags |= TYPE;
             }
-            if import {
-                flags |= IMPORT;
-            }
-            if stack
-                .iter()
-                .rev()
-                .take(3)
-                .any(|a| a.name_id == Some(node.id()))
-                || outer.and_then(|a| a.implicit_name.as_deref()) == Some(ctx.text(node))
-            {
-                flags |= DEF;
-            }
             if scopes.local(ctx, node) {
                 flags |= LOCAL;
             }
@@ -188,14 +166,10 @@ pub(in crate::engine) fn extract(
                 flags |= IN_MACRO | set_aside::macro_rule(ctx, node) as u32;
                 if is_token_call(node) { flags |= CALL; }
                 CallFacts::default()
-            } else if flags & (IMPORT | DEF) == 0 {
-                if rewritten {
-                    CallFacts::rewritten()
-                } else {
-                    scopes.facts(ctx, node, expr, &access, call, scope)
-                }
+            } else if rewritten {
+                CallFacts::rewritten()
             } else {
-                CallFacts::default()
+                scopes.facts(ctx, node, expr, &access, call, scope)
             };
             if facts.shadow {
                 flags |= SHADOW;
@@ -206,38 +180,21 @@ pub(in crate::engine) fn extract(
             if facts.bare_impossible {
                 flags |= BARE_IMPOSSIBLE;
             }
-            if test {
-                flags |= TEST;
-            }
             if qualifier.is_some() {
                 flags |= QUALIFIED;
             }
             if facts.argc.is_some() {
                 flags |= ARGS;
             }
-            if enclosing != prev_enc {
-                flags |= ENCLOSING;
-            }
-            push_varint(&mut sites, pool.id(ctx.text(node)));
-            put(&mut sites, node.start_byte() - prev_byte);
-            put(&mut sites, line - prev_line);
-            push_varint(&mut sites, flags);
-            if let Some(q) = qualifier {
-                push_varint(&mut sites, pool.id(&q));
-            }
-            if let Some(n) = facts.argc {
-                put(&mut sites, n);
-            }
-            if enclosing != prev_enc {
-                put(&mut sites, enclosing);
-            }
-            (prev_byte, prev_line, prev_enc) = (node.start_byte(), line, enclosing);
+            writer.write(&mut sites, Site {
+                name: pool.id(ctx.text(node)), line, flags,
+                qualifier: qualifier.map(|q| pool.id(&q)),
+                argc: facts.argc,
+            });
         }
         stack.push(Ancestor {
             node,
             scope,
-            enclosing,
-            test,
             visible,
             rewritten,
             in_macro: in_macro || MACRO_KINDS.contains(&kind),
@@ -270,7 +227,6 @@ pub(in crate::engine) fn extract(
     out.extend(pool.bytes);
     put(&mut out, sigs.len());
     out.extend(sigs);
-    put(&mut out, symbols.len());
     out.extend(sites);
     out
 }
@@ -295,8 +251,9 @@ impl<'a> Reader<'a> {
 
     #[cfg(test)]
     fn resolve(pool: &'a [u8], id: u32) -> Option<&'a str> {
-        let at = (id as usize).checked_sub(1)?;
-        std::str::from_utf8(Reader(pool.get(at..)?).slice()?).ok()
+        let mut r = Reader(pool);
+        for _ in 0..id { r.slice()?; }
+        std::str::from_utf8(r.slice()?).ok()
     }
 
     fn sig(&mut self, lang: AstLang) -> Option<TargetSig> {
@@ -330,7 +287,6 @@ pub(super) struct File<'a> {
     pool: &'a [u8],
     signatures: Reader<'a>,
     sites: Reader<'a>,
-    symbols: usize,
 }
 
 impl<'a> File<'a> {
@@ -338,23 +294,24 @@ impl<'a> File<'a> {
         let mut r = Reader(bytes.strip_prefix(&[CLEAN])?);
         let pool = r.slice()?;
         let signatures = Reader(r.slice()?);
-        let symbols = r.word()?;
         Some(Self {
             pool,
             signatures,
-            symbols,
             sites: r,
         })
     }
 
     pub(super) fn contains_any(self, ids: &[u32]) -> bool {
-        let mut r = Reader(self.pool);
-        let mut id = 0;
-        while let Some(delta) = r.word() {
-            id += delta as u32;
-            if ids.contains(&id) { return true; }
-        }
-        false
+        self.members().any(|id| ids.contains(&id))
+    }
+
+    fn members(self) -> impl Iterator<Item = u32> + 'a {
+        let mut reader = Reader(self.pool);
+        let mut id = 0u32;
+        std::iter::from_fn(move || {
+            id = id.checked_add(reader.word()? as u32)?;
+            Some(id)
+        })
     }
 
     fn signatures(
@@ -382,9 +339,12 @@ impl<'a> File<'a> {
         target: u32,
         container: Option<&str>,
     ) -> TargetSig {
+        let Some(target) = self.members().position(|id| id == target) else {
+            return TargetSig::default();
+        };
         let mut found = None;
         self.signatures(lang, |name, line, end, sigs| {
-            if name == target && line == symbol.start_line && end == symbol.end_line {
+            if name as usize == target && line == symbol.start_line && end == symbol.end_line {
                 found = Some(if found.is_none() {
                     sigs[usize::from(container.is_some())]
                 } else {
@@ -413,44 +373,10 @@ impl<'a> File<'a> {
         mut visit: impl FnMut(Site),
     ) -> Option<()> {
         let mut r = self.sites;
-        let (mut byte, mut line) = (0usize, 0usize);
+        let mut sites = tags::Sites::default();
         while !r.0.is_empty() {
-            let name_id = r.word()? as u32;
-            byte = byte.checked_add(r.word()?)?;
-            line = line.checked_add(r.word()?)?;
-            let flags = r.word()? as u32;
-            if flags >= 2 * IN_MACRO || (flags & IN_MACRO == 0 && flags & 3 == 3) || line == 0 {
-                return None;
-            }
-            if !matches(name_id) {
-                // Both coordinates are deltas; the optional fields are absolute.
-                for _ in 0..(flags & (QUALIFIED | ARGS | ENCLOSING)).count_ones() {
-                    r.word()?;
-                }
-                continue;
-            }
-            let name = name_id;
-            let qualifier = if flags & QUALIFIED != 0 {
-                Some(r.word()? as u32)
-            } else {
-                None
-            };
-            let argc = if flags & ARGS != 0 {
-                Some(r.word()?)
-            } else {
-                None
-            };
-            if flags & ENCLOSING != 0 && r.word()? > self.symbols {
-                return None;
-            }
-            visit(Site {
-                name,
-                line,
-                byte,
-                flags,
-                qualifier,
-                argc,
-            });
+            let site = sites.read(&mut r)?;
+            if matches(site.name) { visit(site); }
         }
         Some(())
     }
@@ -465,7 +391,14 @@ impl<'a> File<'a> {
         reports: &mut [FileScan],
     ) {
         let mut open = None;
-        self.visit_targets(targets, |site| {
+        let mut locals = Vec::new();
+        let mut members = Vec::new();
+        for id in self.members() {
+            if targets.contains(&id) { locals.push(members.len() as u32); }
+            members.push(id);
+        }
+        self.visit_targets(&locals, |mut site| {
+            site.qualifier = site.qualifier.map(|q| members[q as usize]);
             let open = open.get_or_insert_with(|| vec![BTreeMap::new(); group.len()]);
             for ((c, sites), report) in group.iter().zip(open).zip(&mut *reports) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = sites.entry(site.line) {
@@ -488,26 +421,25 @@ impl<'a> File<'a> {
     }
 }
 
-pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize, lengths: &[usize]) -> bool {
+pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize, names: usize) -> bool {
     if matches!(bytes, [] | [ERROR] | [SFC]) { return true; }
     let Some(file) = File::open(bytes) else { return false; };
     let mut ids = Reader(file.pool);
     let mut last = 0usize;
-    let mut members = Vec::new();
+    let mut count = 0u32;
     while !ids.0.is_empty() {
         let Some(delta) = ids.word() else { return false };
-        if delta == 0 || delta > lengths.len() - last { return false; }
+        if delta == 0 || delta > names - last { return false; }
         last += delta;
-        members.push(last as u32);
+        count += 1;
     }
-    let has = |id| members.binary_search(&id).is_ok();
-    let mut valid = file.symbols <= MAX_PARSE_BYTES;
+    let has = |id| id < count;
+    let mut valid = count as usize <= len;
     let sigs = file.signatures(AstLang::Rust, |id, _, end, _| {
         valid &= has(id) && end <= lines.saturating_add(1)
     });
     let sites = file.visit(|site| {
         valid &= has(site.name) && site.qualifier.is_none_or(has)
-            && site.byte.checked_add(lengths[site.name as usize - 1]).is_some_and(|end| end <= len)
             && site.line <= lines && site.argc.is_none_or(|n| n <= len);
     });
     valid && sigs.is_some() && sites.is_some()
@@ -520,7 +452,6 @@ mod tests;
 struct Site {
     name: u32,
     line: usize,
-    byte: usize,
     flags: u32,
     qualifier: Option<u32>,
     argc: Option<usize>,
@@ -529,8 +460,7 @@ struct Site {
 impl Site {
     fn classify(&self, c: &Census<'_>, lang: AstLang, path: &str, shard: &ImmutableShard) -> MentionStatus {
         let flags = self.flags;
-        if flags & (IMPORT | DEF) != 0
-            || (flags & LOCAL != 0 && c.symbol.kind == SymbolKind::Function)
+        if (flags & LOCAL != 0 && c.symbol.kind == SymbolKind::Function)
             || (path == c.path && (c.symbol.start_line..=c.symbol.end_line).contains(&self.line))
         {
             return MentionStatus::Accounted;

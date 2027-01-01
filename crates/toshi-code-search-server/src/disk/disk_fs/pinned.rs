@@ -324,8 +324,9 @@ impl DiskFs {
         path: &str,
         expected: &str,
         now_ns: Option<i128>,
+        dir_cache: &mut Option<(String, OwnedFd)>,
     ) -> DigestStatus {
-        let (rel, st) = match self.lstat_pinned(path) {
+        let (rel, st) = match self.lstat_pinned_cached(path, dir_cache) {
             Ok(PinnedStat::Entry(rel, st)) => (rel, st),
             Ok(PinnedStat::Link(_)) => return DigestStatus::Denied,
             Err(error) if is_not_found(&error) => return DigestStatus::Missing,
@@ -363,7 +364,7 @@ impl DiskFs {
         }
         #[cfg(test)]
         self.verify_fallback_reads.fetch_add(1, Ordering::Relaxed);
-        match self.read_with_now(path, now_ns) {
+        match self.read_with_now_cached(path, now_ns, dir_cache) {
             Ok(contents) => {
                 if expected.is_empty() {
                     return DigestStatus::Drifted;
@@ -611,9 +612,12 @@ impl Fs for DiskFs {
             return Vec::new();
         }
         let now_ns = now_unix_nanos();
-        par_map_slice_with(self.pool_priority, checks, |&(path, expected)| {
-            self.verify_one_digest_at(path, expected, now_ns)
-        })
+        par_map_indexed_with_state(
+            self.pool_priority,
+            checks,
+            || None,
+            |_, &(path, expected), cache| self.verify_one_digest_at(path, expected, now_ns, cache),
+        )
     }
 
     fn write(&self, path: &str, _bytes: &[u8], _if_digest: &str) -> Result<String, FsError> {

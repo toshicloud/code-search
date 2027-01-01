@@ -296,11 +296,11 @@ pub(super) fn write_refs(
 
 /// [`SEC_GRAPH`] over `doc_count` docs, each live doc id ranked by `base_of`, or why `graph` can't be one (a doc
 /// the shard lacks or given twice, an index past its file, an entry naming a doc with no graph).
-pub(super) fn graph_section(
-    graph: &ShardGraphInput<'_>,
+pub(super) fn graph_section<'a>(
+    graph: &ShardGraphInput<'a>,
     base_of: &HashMap<u32, u32>,
     doc_count: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<(Vec<u8>, Vec<&'a str>), &'static str> {
     let mut by_base: Vec<Option<&ShardGraphFileInput<'_>>> = vec![None; doc_count];
     for file in &graph.files {
         let base = *base_of.get(&file.doc_id).ok_or("graph names no doc")? as usize;
@@ -389,7 +389,7 @@ pub(super) fn graph_section(
         out[at * 16 + 8..at * 16 + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
         out.extend_from_slice(part);
     }
-    Ok(out)
+    Ok((out, pool.strings))
 }
 
 pub(super) fn symbol_flags(kind: SymbolKind, is_test: bool) -> u32 {

@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
-use super::super::shard::ImmutableShard;
+use super::super::shard::{ImmutableShard, mentions::Cache};
+use super::super::ast::AstLang;
 use std::collections::{HashMap, HashSet};
 
 use super::super::ast::{ImportEntry, last_segment};
-use super::super::compress::is_hex_hash_token;
+use super::super::compress::{text_only, is_hex_hash_token};
 use super::super::graph::{GraphView, SymbolGraph};
 use super::super::intern::{DocId, ResolvedTerm, TermId};
 use super::super::overlay::{BaseLayer, DocKey, DocRef, base_key, delta_key};
@@ -79,7 +80,7 @@ pub(in super::super) struct CensusDoc<'a> {
     doc: DocRef<'a>,
     ids: Arc<HashMap<String, u32>>,
     raw_len: usize,
-    bytes: Option<&'a [u8]>,
+    bytes: Option<Cow<'static, [u8]>>,
     text: Option<Cow<'a, str>>,
 }
 
@@ -115,23 +116,38 @@ impl<'a> CensusPath<'a> {
 }
 
 impl<'a> CensusDoc<'a> {
-    fn of(index: &'a CodeSearchIndex, doc: DocRef<'a>, ids: Arc<HashMap<String, u32>>) -> Self {
+    pub(super) fn of(
+        index: &'a CodeSearchIndex, doc: DocRef<'a>, ids: Arc<HashMap<String, u32>>,
+        filter: &[u32], cache: &mut Cache,
+    ) -> Self {
         let path = doc.path();
         let raw_len = doc.raw_len();
-        let bytes = match doc {
-            DocRef::Base(base, id) => base.shard.mentions(id),
-            DocRef::Delta(_) => index.base.as_ref().map(|_| &[][..]),
+        let bytes: Option<Cow<'static, [u8]>> = match doc {
+            DocRef::Base(base, id) if raw_len <= super::MAX_PARSE_BYTES && AstLang::from_path(path).is_some() => {
+                match base.shard.mention_bloom_may_contain(id, filter) {
+                    // A forced import path still participates in alias discovery.
+                    Some(false) => Some(Cow::Borrowed(super::facts::EMPTY)),
+                    Some(true) => Some(Cow::Owned(base.shard.mentions_cached(id, cache).unwrap_or_default().to_vec())),
+                    None => Some(Cow::default()),
+                }
+            }
+            _ => index.base.as_ref().map(|_| Cow::default()),
         };
-        let clean = raw_len <= super::MAX_PARSE_BYTES && super::AstLang::from_path(path).is_some()
-            && bytes.and_then(super::facts::File::open).is_some();
-        let text = if clean { None } else { index.doc_content(doc) };
+        let clean = bytes.as_deref().and_then(super::facts::File::open).is_some();
+        let text = if clean {
+            None
+        } else if raw_len > 32 * 1024 && text_only(path) && let DocRef::Base(base, id) = doc {
+            base.shard.uncached_content(id)
+        } else {
+            index.doc_content(doc)
+        };
         Self { path: CensusPath(path), doc, ids, raw_len, bytes, unreadable: !clean && text.is_none(), text }
     }
 
     fn matches(&self, names: &HashSet<String>, ids: &[u32]) -> bool {
         match &self.text {
             Some(text) => names.iter().any(|n| super::contains_ident_word(text, n)),
-            None => self.bytes.and_then(super::facts::File::open).is_none_or(|f| f.contains_any(ids)),
+            None => self.bytes.as_deref().and_then(super::facts::File::open).is_none_or(|f| f.contains_any(ids)),
         }
     }
 
@@ -141,7 +157,7 @@ impl<'a> CensusDoc<'a> {
                 DocRef::Base(base, _) => Some((&base.shard, &self.ids)),
                 DocRef::Delta(_) => None,
             },
-            sha256: self.doc.sha256(), bytes: self.bytes }
+            sha256: self.doc.sha256(), bytes: self.bytes.as_deref() }
     }
 }
 
@@ -160,11 +176,13 @@ fn inflate_docs<'a>(
     index: &'a CodeSearchIndex,
     refs: &[(DocKey, DocRef<'a>)],
     ids: Arc<HashMap<String, u32>>,
+    filter: &[u32],
     keep: impl Fn(DocKey, &CensusDoc<'a>) -> bool + Sync,
 ) -> Vec<CensusDoc<'a>> {
     let inflate = |chunk: &[(DocKey, DocRef<'a>)]| {
+        let mut cache = Cache::default();
         chunk.iter().filter_map(|&(key, doc)| {
-            let doc = CensusDoc::of(index, doc, ids.clone());
+            let doc = CensusDoc::of(index, doc, ids.clone(), filter, &mut cache);
             (doc.unreadable || keep(key, &doc)).then_some(doc)
         }).collect::<Vec<_>>()
     };
@@ -289,7 +307,7 @@ impl CodeSearchIndex {
     pub(in super::super) fn census_inputs(
         &self, path: &str, symbol: &SymbolDef, reported: &SymbolGraph, allowed: &HashSet<&str>,
     ) -> (Vec<CensusDoc<'_>>, bool, bool) {
-        let CandidateRefs { refs, names, must_keep, all_allowed, forced, read_failed } =
+        let CandidateRefs { mut refs, names, must_keep, all_allowed, forced, read_failed } =
             self.census_candidate_refs(path, symbol, reported, allowed);
         // Share only when the definition and reported edges added no extra files.
         // Otherwise even a non-mention could change the alias closure for a sibling.
@@ -302,7 +320,24 @@ impl CodeSearchIndex {
             }
         }
         let filter = ids.values().copied().filter(|&id| id != 0).collect::<Vec<_>>();
-        let docs = inflate_docs(self, &refs, Arc::new(ids), |key, doc| {
+        // Trigrams prove only substring membership. Unparsed files check the
+        // original spelling alone; a complete body posting can disprove it.
+        if let Some(base) = &self.base && let Some(tokens) = name_tokens(&symbol.name) {
+            let posted = std::cell::OnceCell::new();
+            refs.retain(|&(_, doc)| {
+                let DocRef::Base(_, id) = doc else { return true };
+                !text_only(doc.path()) || doc.body_truncated() || posted.get_or_init(|| {
+                    intersect_tokens(&tokens, |token| {
+                        base.shard.lookup_term(token).map_or_else(HashSet::new, |term| {
+                            base.live_postings(FIELD_BODY, term).map(|(id, _)| id).collect()
+                        })
+                    })
+                }).contains(&id)
+            });
+        }
+        // Adjacent base IDs share a block and are often directory siblings.
+        refs.sort_unstable_by_key(|&(key, _)| key);
+        let docs = inflate_docs(self, &refs, Arc::new(ids), &filter, |key, doc| {
             if !can_prefilter || doc.matches(&names, &filter) {
                 return true;
             }
@@ -324,11 +359,12 @@ impl CodeSearchIndex {
         allowed: &HashSet<&str>,
     ) -> CandidateRefs<'_> {
         let mut matched_keys = HashSet::new();
+        let mut target_indexed = false;
         let mut read_failed = false;
         let mut forced = false;
         let mut all_allowed = false;
         let scratch = Default::default();
-        let Aliases { names, paths: alias_paths, .. } = alias_names(
+        let Aliases { mut names, paths: mut alias_paths, imports } = alias_names(
             self.graph_view(&scratch),
             &symbol.name,
             |frontier| {
@@ -341,6 +377,7 @@ impl CodeSearchIndex {
                         all_allowed = true;
                         return allowed.clone();
                     };
+                    target_indexed |= name == &symbol.name;
                     if name == "default" {
                         // JS/TS default imports name only the local binding. Check all allowed
                         // import metadata without adding every file body to the census.
@@ -348,14 +385,27 @@ impl CodeSearchIndex {
                     } else {
                         paths.extend(keys.iter().filter_map(|&key| self.census_doc(key).map(DocRef::path)));
                     }
-                    matched_keys.extend(keys);
+                    matched_keys.extend(keys.into_iter().filter(|&key| {
+                        name == &symbol.name || self.census_doc(key).is_some_and(|doc| !text_only(doc.path()))
+                    }));
                 }
                 paths
             },
         );
+        // Non-plain local imports do not expand the global alias closure,
+        // but their own file may use them. Include them in the Bloom probe.
+        for (path, entries) in imports {
+            for imp in entries {
+                if !is_plain_name(&imp.local_name) && names.contains(last_segment(&imp.imported_name)) {
+                    names.insert(imp.local_name);
+                    alias_paths.insert(path);
+                }
+            }
+        }
         let mut must_keep = HashSet::new();
         if all_allowed {
-            let refs = self.live_docs().filter(|(_, d)| allowed.contains(d.path())).collect();
+            let refs = self.live_docs().filter(|(key, d)| allowed.contains(d.path())
+                && (!target_indexed || !text_only(d.path()) || matched_keys.contains(key))).collect();
             return CandidateRefs { refs, names, must_keep, all_allowed, forced, read_failed };
         }
         let reported_paths = reported.callers.iter().chain(&reported.tests).map(|e| e.path.as_str());

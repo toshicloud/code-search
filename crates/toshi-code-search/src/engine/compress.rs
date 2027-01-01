@@ -119,6 +119,12 @@ pub(super) fn is_body_noise_path(path: &str) -> bool {
     NAMES.contains(&base) || SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
 }
 
+/// Body postings can be incomplete for unparsed text. Raw trigrams still
+/// safely rule out a literal, even for bulk files such as NDJSON and SVG.
+pub(super) fn text_only(path: &str) -> bool {
+    super::AstLang::from_path(path).is_none() && !super::sfc::is_sfc_path(path)
+}
+
 /// Whether `tok` looks like a hash or digest (32 or more hex digits): no query names one, and each is a term of its own.
 pub(super) fn is_hex_hash_token(tok: &str) -> bool {
     tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit())

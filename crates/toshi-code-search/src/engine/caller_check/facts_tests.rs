@@ -62,7 +62,7 @@ fn sealed_reports_match_tree_sitter_for_every_grammar() {
         assert!(index.seal_to_shard(&InMemoryShardStore::new(), "sealed"));
         let shard = &index.base.as_ref().unwrap().shard;
         let bytes = shard.mentions(0).unwrap();
-        assert!(File::open(bytes).is_some(), "{ext}: expected clean facts");
+        assert!(File::open(&bytes).is_some(), "{ext}: expected clean facts");
         assert_eq!(
             index.symbol_graph(&path, &sym, GraphCaps::TRACE, |_| true),
             graph,
@@ -99,10 +99,10 @@ fn corrupt_records_and_ambiguous_sources() {
     assert!(index.upsert_file("a.rs", src));
     assert!(index.seal_to_shard(&InMemoryShardStore::new(), "corrupt"));
     let bytes = index.base.as_ref().unwrap().shard.mentions(0).unwrap();
-    let lengths = [3, 6, 3];
-    assert!(valid(bytes, src.len(), 1, &lengths));
-    assert!(!valid(&bytes[..bytes.len() - 1], src.len(), 1, &lengths));
-    assert!(!valid(bytes, 1, 1, &lengths));
+    let names = 3;
+    assert!(valid(&bytes, src.len(), 1, names));
+    assert!(!valid(&bytes[..bytes.len() - 1], src.len(), 1, names));
+    assert!(!valid(&bytes, 1, 1, names));
     assert_eq!(analyze_file("a.rs", "fn bad(").mentions, [ERROR]);
     assert!(File::open(&analyze_file("a.rs", "fn run(){ invoke!(one()); }").mentions).is_some());
 }
@@ -131,30 +131,37 @@ fn parsed<'a>(lang: AstLang, src: &'a str) -> (Ctx<'a>, Tree) {
 fn compare_sites(ctx: &Ctx<'_>, tree: &Tree, bytes: &[u8]) {
     let mut count = 0;
     let file = File::open(bytes).unwrap();
+    // Pair records in source order with the live walker, independently
+    // excluding the always-accounted import and definition nodes.
+    let mut nodes = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.walk();
+    while let Some(node) = stack.pop() {
+        let mut children = Vec::new();
+        if ast_langs::is_opaque(node.kind()) {
+            interpolations(node, &mut children);
+        } else {
+            if NAME_KINDS.contains(&node.kind()) && !has_ancestor(node, IMPORT_KINDS)
+                && !defines_other(ctx, node)
+            {
+                nodes.push(node);
+            }
+            children.extend(node.children(&mut cursor));
+        }
+        stack.extend(children.into_iter().rev());
+    }
     file.visit(|site| {
             let name = Reader::resolve(file.pool, site.name).unwrap();
-            let n = tree
-                .root_node()
-                .named_descendant_for_byte_range(site.byte, site.byte + name.len())
-                .unwrap();
+            let n = nodes[count];
+            assert_eq!(site.line, start_line(n));
             assert_eq!(ctx.text(n), name);
             let (access, expr) = access(n);
             let call = is_call(n, expr);
             let mut flags = 0;
-            if has_ancestor(n, IMPORT_KINDS) {
-                flags |= IMPORT;
-            }
-            if defines_other(ctx, n) {
-                flags |= DEF;
-            }
             if set_aside::is_local_binding_decl(ctx, n) {
                 flags |= LOCAL;
             }
-            let facts = if flags & (IMPORT | DEF) == 0 {
-                CallFacts::of(ctx, n, expr, &access, call)
-            } else {
-                CallFacts::default()
-            };
+            let facts = CallFacts::of(ctx, n, expr, &access, call);
             if facts.shadow {
                 flags |= SHADOW;
             }
@@ -164,7 +171,7 @@ fn compare_sites(ctx: &Ctx<'_>, tree: &Tree, bytes: &[u8]) {
             if facts.bare_impossible {
                 flags |= BARE_IMPOSSIBLE;
             }
-            let mask = IMPORT | DEF | LOCAL | SHADOW | REWRITE | BARE_IMPOSSIBLE;
+            let mask = LOCAL | SHADOW | REWRITE | BARE_IMPOSSIBLE;
             assert_eq!(
                 site.flags & mask,
                 flags,
@@ -177,6 +184,7 @@ fn compare_sites(ctx: &Ctx<'_>, tree: &Tree, bytes: &[u8]) {
             count += 1;
         })
         .unwrap();
+    assert_eq!(count, nodes.len());
     assert!(count > 0);
 }
 
@@ -231,14 +239,14 @@ fn scoped_bindings_match_single_mention_rules() {
         ),
     ] {
         let (ctx, tree) = parsed(lang, src);
-        compare_sites(&ctx, &tree, &extract(&ctx, &tree, &[], false));
+        compare_sites(&ctx, &tree, &extract(&ctx, &tree));
     }
 }
 
 #[test]
 fn pool_miss_never_reads_the_site_stream() {
     let (ctx, tree) = parsed(AstLang::Rust, "fn run() { present(); }");
-    let bytes = extract(&ctx, &tree, &[], false);
+    let bytes = extract(&ctx, &tree);
     let mut file = File::open(&bytes).unwrap();
     // Reading even the first varint must fail. A miss still succeeds.
     file.sites = Reader(&[0x80]);
@@ -263,7 +271,8 @@ fn filtered_scan_matches_full_scan_with_aliases_and_optional_fields() {
     assert!(sealed.upsert_file("run.rs", &src));
     assert!(sealed.seal_to_shard(&InMemoryShardStore::new(), "ids"));
     let shard = &sealed.base.as_ref().unwrap().shard;
-    let file = File::open(shard.mentions(0).unwrap()).unwrap();
+    let bytes = shard.mentions(0).unwrap();
+    let file = File::open(&bytes).unwrap();
     let mut index = CodeSearchIndex::new();
     assert!(index.upsert_file("lib.rs", "fn focus() {}"));
     let sig_slot = TargetSigSlot::default();
@@ -296,8 +305,10 @@ fn filtered_scan_matches_full_scan_with_aliases_and_optional_fields() {
             std::slice::from_mut(&mut actual),
         );
         let mut expected = FileScan::default();
-        file.visit(|site| {
-            if targets.contains(&site.name)
+        let members = file.members().collect::<Vec<_>>();
+        file.visit(|mut site| {
+            site.qualifier = site.qualifier.map(|id| members[id as usize]);
+            if targets.contains(&members[site.name as usize])
                 && expected
                     .sites
                     .last()
@@ -332,7 +343,7 @@ fn wide_blocks_do_not_rescan_preceding_declarations() {
         src.push_str("\n}");
         let (ctx, tree) = parsed(lang, &src);
         let start = std::time::Instant::now();
-        let bytes = extract(&ctx, &tree, &[], false);
+        let bytes = extract(&ctx, &tree);
         let elapsed = start.elapsed();
         eprintln!("{lang:?}: 500 statements in {elapsed:?}");
         assert!(
@@ -367,7 +378,7 @@ fn rust_macro_facts_match_live_census_including_transcriber_exceptions() {
         let graph = index.symbol_graph(path, &target, GraphCaps::TRACE, |_| true);
         assert!(index.seal_to_shard(&InMemoryShardStore::new(), "macro"));
         let shard = &index.base.as_ref().unwrap().shard;
-        assert!(File::open(shard.mentions(0).unwrap()).is_some(), "{body}");
+        assert!(File::open(&shard.mentions(0).unwrap()).is_some(), "{body}");
         for reported in [&SymbolGraph::default(), &graph] {
             let expected = census(index.graph_view(&Default::default()), None, path, &target,
                 reported, &HashSet::from([path]), [(path, src.as_str())]);
@@ -389,7 +400,7 @@ fn resealing_remaps_existing_and_new_names_into_one_sorted_pool() {
     assert_eq!(shard.mention_id("target"), Some(2));
     assert_eq!(shard.mention_name(4), None);
     for id in 0..3 {
-        assert!(File::open(shard.mentions(id).unwrap()).unwrap().contains_any(&[2]));
+        assert!(File::open(&shard.mentions(id).unwrap()).unwrap().contains_any(&[2]));
     }
     let report = index.caller_check_all("a.rs", &index.symbols_in("a.rs")[0], &SymbolGraph::default());
     assert_eq!(report.total_open_sites, 2);

@@ -14,7 +14,7 @@ use super::super::symbols::SymbolDef;
 use super::graph_write::{ShardGraphInput, graph_section};
 use super::trigram::{TRIGRAM_HEADER_LEN, extract_doc_trigrams};
 use super::*;
-use super::super::caller_check::facts::{Dictionary, Source};
+use super::super::caller_check::facts::Dictionary;
 
 /// One document as the index holds it, named by its live doc id, which the postings name it by too.
 pub(crate) struct ShardDocInput<'a> {
@@ -85,7 +85,7 @@ pub(crate) fn encode_shard<'a>(
     input: &ShardInput<'_>,
     compiler_edges: Vec<u8>,
     external_content: bool,
-    facts: impl Fn(u32) -> Source<'a>,
+    facts: impl Fn(u32) -> (&'a [u8], Option<(&'a ImmutableShard, u32)>),
 ) -> Result<EncodedShard, &'static str> {
     if !compiler_edges.is_empty() {
         CompilerEdgeStore::decode(&compiler_edges)?;
@@ -120,7 +120,7 @@ pub(crate) fn encode_shard<'a>(
     // Build the largest temporary index first. Its reverse postings are gone
     // before allocating graph sort rows or the field encoder's scratch space.
     let trigrams = trigrams_section(&order)?;
-    let graph = graph_section(&input.graph, &base_of, order.len())?;
+    let (graph, graph_names) = graph_section(&input.graph, &base_of, order.len())?;
     let fields = fields_section(input, &base_of, &old_to_new)?;
     drop(old_to_new);
     let terms = terms_section(&canon_terms)?;
@@ -134,36 +134,60 @@ pub(crate) fn encode_shard<'a>(
         records.append(doc)?;
     }
     let (docs, symbols, content) = records.finish()?;
-    let mentions = mentions_section(&order, facts)?;
-    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges, mentions];
-    Ok(EncodedShard::new(order.len() as u32, sections.map(Section::from)))
+    let mentions = mentions_section(&order, facts, graph_names)?;
+    let sections = [paths.into(), docs.into(), symbols.into(), content.into(), terms.into(),
+        fields.into(), graph.into(), trigrams.into(), compiler_edges.into(), mentions];
+    Ok(EncodedShard::new(order.len() as u32, sections))
 }
 
 pub(super) fn mention_blob<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
-    if bytes.is_empty() && super::super::sfc::is_sfc_path(path) {
+    if bytes == [super::super::ast::OMITTED_MENTIONS] {
+        &[]
+    } else if bytes.is_empty() && super::super::sfc::is_sfc_path(path) {
         &[super::super::caller_check::facts::SFC]
     } else {
         bytes
     }
 }
 
-fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> Source<'a>) -> Result<Vec<u8>, &'static str> {
-    let source = |doc: &ShardDocInput<'_>| {
-        let (bytes, shard) = facts(doc.doc_id);
-        (mention_blob(doc.path, bytes), shard)
-    };
-    let mut dictionary = Dictionary::default();
-    for doc in order { dictionary.collect(source(doc))?; }
-    let table = dictionary.assign()?;
-    let mut mentions = vec![0; (order.len() + 1) * 4];
-    let start = mentions.len();
-    for (i, doc) in order.iter().enumerate() {
-        dictionary.append(source(doc), &mut mentions)?;
-        let end = to_u32(mentions.len() - start, "mentions past u32")?;
-        mentions[i*4+4..i*4+8].copy_from_slice(&end.to_le_bytes());
+fn mention_source<'a>(
+    bytes: &'a [u8],
+    prior: Option<(&'a ImmutableShard, u32)>,
+    cache: &'a mut mentions::Cache,
+) -> (&'a [u8], Option<&'a ImmutableShard>) {
+    match prior {
+        Some((shard, id)) => (shard.mentions_cached(id, cache).unwrap_or_default(), Some(shard)),
+        None => (bytes, None),
     }
-    mentions.extend(table);
-    Ok(mentions)
+}
+
+fn mentions_section<'a>(
+    order: &[&ShardDocInput<'_>],
+    facts: impl Fn(u32) -> (&'a [u8], Option<(&'a ImmutableShard, u32)>),
+    graph_names: Vec<&str>,
+) -> Result<Section, &'static str> {
+    let mut dictionary = Dictionary::default();
+    let mut cache = mentions::Cache::default();
+    let mut encoder = mentions::Encoder::new(order.len());
+    let mut body = Vec::new();
+    let mut encoded = Vec::new();
+    let inputs = || order.iter().map(|doc| {
+        let (bytes, prior) = facts(doc.doc_id);
+        (mention_blob(doc.path, bytes), prior)
+    });
+    for (bytes, prior) in inputs() {
+        dictionary.collect(mention_source(bytes, prior, &mut cache))?;
+    }
+    let table = dictionary.assign(graph_names.into_iter())?;
+    for (bytes, prior) in inputs() {
+        let source = mention_source(bytes, prior, &mut cache);
+        encoded.clear();
+        let bloom = dictionary.append(source, &mut encoded)?;
+        if let Some(frame) = encoder.push(&encoded, bloom)? {
+            body.extend_from_slice(&frame);
+        }
+    }
+    Ok(encoder.finish(Part::Bytes(body), table))
 }
 
 /// A body may interleave small directories and scratch-backed posting streams.
@@ -199,16 +223,16 @@ impl Section {
         self.parts.push(part);
     }
 
-    fn emit(self, mut send: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-        for part in self.parts {
+    fn emit(self, mut send: impl FnMut(usize, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        for (i, part) in self.parts.into_iter().enumerate() {
             match part {
-                Part::Bytes(data) => send(&data)?,
+                Part::Bytes(data) => send(i, &data)?,
                 Part::Scratch(mut file, mut left) => {
                     let mut buf = vec![0; 64 * 1024];
                     while left != 0 {
                         let chunk = left.min(buf.len());
                         file.read_exact(&mut buf[..chunk])?;
-                        send(&buf[..chunk])?;
+                        send(i, &buf[..chunk])?;
                         left -= chunk;
                     }
                 }
@@ -218,8 +242,8 @@ impl Section {
     }
 }
 
-/// v14 places the directory first. Stage only the encoded bodies, then emit
-/// each once in directory order, hashing the exact padding and bytes written.
+/// Stage only encoded bodies, then emit once in directory order. The seal
+/// covers padding and all sections, via block commitments for caller data.
 pub(crate) struct EncodedShard {
     header: [u8; HEADER_LEN],
     sections: [Section; SECTIONS.len()],
@@ -250,14 +274,15 @@ impl EncodedShard {
         hash.update(self.header);
         out.write_all(&self.header)?;
         let mut end = HEADER_LEN;
-        for body in self.sections {
+        for (id, body) in SECTIONS.into_iter().zip(self.sections) {
             let padding = end.next_multiple_of(SECTION_ALIGN) - end;
             let zeros = &[0; SECTION_ALIGN][..padding];
             out.write_all(zeros)?;
             hash.update(zeros);
             end += padding + body.len();
-            body.emit(|chunk| {
-                hash.update(chunk);
+            body.emit(|part, chunk| {
+                // The middle part holds the blocks committed by the directory.
+                if id != SEC_MENTIONS || part != 1 { hash.update(chunk); }
                 out.write_all(chunk)
             })?;
         }
@@ -286,7 +311,7 @@ pub(super) fn to_u32(value: usize, what: &'static str) -> Result<u32, &'static s
 
 /// Fallback for documents not prepared by the walk.
 pub(super) fn doc_trigrams(doc: &ShardDocInput<'_>) -> Option<Box<[u32]>> {
-    if doc.body_truncated {
+    if doc.body_truncated && !super::super::compress::text_only(doc.path) {
         return None;
     }
     let text;
@@ -296,7 +321,7 @@ pub(super) fn doc_trigrams(doc: &ShardDocInput<'_>) -> Option<Box<[u32]>> {
     } else {
         doc.content
     };
-    extract_doc_trigrams(raw, doc.body_truncated)
+    extract_doc_trigrams(raw, false)
 }
 
 /// [`SEC_TRIGRAMS`]: each posting is already strictly ascending in path order.

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::sha256::sha256_bytes;
 
 use super::trigram::TrigramQuery::{All, And, Any};
 use super::trigram::{
@@ -58,9 +57,7 @@ fn section(raw: &[u8]) -> (usize, usize) {
 fn edited(raw: &[u8], at: usize, value: &[u8]) -> Option<ImmutableShard> {
     let mut data = raw.to_vec();
     data[at..at + value.len()].copy_from_slice(value);
-    let len = data.len() - DIGEST_LEN;
-    let digest = sha256_bytes(&data[..len]);
-    data[len..].copy_from_slice(&digest);
+    super::tests::reseal(&mut data);
     ImmutableShard::open(Arc::new(data))
 }
 

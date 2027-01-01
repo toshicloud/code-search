@@ -3,7 +3,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `14` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `15` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -30,8 +30,9 @@
 //!   Bit 31 marks bitmaps; bit 30 marks BP128 blocks with skip headers.
 //!   other entries use inline singletons or LEB128 deltas. Large directories split every 512 keys.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
-//! - [`SEC_MENTIONS`]: per-doc offsets, compact caller facts and a shared front-coded name table.
-//! - Trailer: the SHA-256 of every byte before it.
+//! - [`SEC_MENTIONS`]: per-doc Blooms, block offsets and SHA-256 digests, independently deflated
+//!   caller blocks and a front-coded table of names not already in the graph pool.
+//! - Trailer: the SHA-256 of the preceding bytes except the separately sealed caller blocks.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
@@ -42,6 +43,7 @@ mod bp128;
 pub(super) mod content_cache;
 mod field_dir;
 mod front;
+pub(super) mod mentions;
 pub(super) use front::terms_section as mention_table;
 pub(crate) mod graph_read;
 pub(crate) mod graph_write;
@@ -78,8 +80,8 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v14 maps every search section directly and front-codes both dictionaries.
-pub(crate) const VERSION: u32 = 14;
+/// v15 stores caller facts in independently compressed blocks with a per-document Bloom.
+pub(crate) const VERSION: u32 = 15;
 // Both codec bits together are reserved for directory-only trigrams.
 const FLAG_OMITTED_ALL: u64 = FLAG_BITSET | FLAG_BP128;
 const FLAG_BITSET: u64 = 1 << 31;

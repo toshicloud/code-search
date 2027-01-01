@@ -1,70 +1,140 @@
-//! Translate local parse offsets or a prior shard's ids to the new sorted dictionary.
+//! Translate local parse ordinals or a previous base's pool into the sorted shard dictionary.
 use super::*;
+use std::hash::{BuildHasher, RandomState};
 
 pub(in crate::engine) type Source<'a> = (&'a [u8], Option<&'a ImmutableShard>);
 
-#[derive(Default)]
-pub(in crate::engine) struct Dictionary {
-    names: BTreeMap<String, u32>,
+struct Span {
+    start: u32,
+    end: u32,
+    rank: u32,
 }
 
-fn each_name(source: Source<'_>, mut visit: impl FnMut(u32, &str)) -> Option<()> {
+/// Open addressing keeps even collision chains allocation-free. Slot zero is
+/// empty; every other slot is a one-based span index, never a hash identity.
+#[derive(Default)]
+pub(in crate::engine) struct Dictionary {
+    arena: String,
+    spans: Vec<Span>,
+    slots: Vec<u32>,
+    hash: RandomState,
+}
+
+fn each_name(source: Source<'_>, mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
     let (bytes, shard) = source;
     if matches!(bytes, [] | [ERROR] | [SFC]) {
         return Some(());
     }
     let file = File::open(bytes)?;
-    let mut r = Reader(file.pool);
-    let mut id = 0u32;
-    while !r.0.is_empty() {
-        if let Some(shard) = shard {
-            id = id.checked_add(r.word()? as u32)?;
-            visit(id, &shard.mention_name(id)?);
-        } else {
-            let at = (file.pool.len() - r.0.len() + 1) as u32;
-            visit(at, std::str::from_utf8(r.slice()?).ok()?);
+    if let Some(shard) = shard {
+        for id in file.members() {
+            visit(&shard.mention_name(id)?)?;
+        }
+    } else {
+        let mut r = Reader(file.pool);
+        while !r.0.is_empty() {
+            visit(std::str::from_utf8(r.slice()?).ok()?)?;
         }
     }
     Some(())
 }
 
 impl Dictionary {
-    pub(in crate::engine) fn collect(&mut self, source: Source<'_>) -> Result<(), &'static str> {
-        each_name(source, |_, name| {
-            if !self.names.contains_key(name) {
-                self.names.insert(name.to_owned(), 0);
-            }
-        }).ok_or("bad mention dictionary")
+    fn name(&self, index: u32) -> &str {
+        let span = &self.spans[index as usize - 1];
+        &self.arena[span.start as usize..span.end as usize]
     }
 
-    pub(in crate::engine) fn assign(&mut self) -> Result<Vec<u8>, &'static str> {
-        for (i, id) in self.names.values_mut().enumerate() {
-            *id = u32::try_from(i + 1).map_err(|_| "too many mention names")?;
+    fn slot(&self, name: &str) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut at = self.hash.hash_one(name) as usize & mask;
+        while self.slots[at] != 0 && self.name(self.slots[at]) != name {
+            at = (at + 1) & mask;
         }
-        let names = self.names.keys().map(String::as_str).collect::<Vec<_>>();
+        at
+    }
+
+    fn insert(&mut self, name: &str) -> Option<()> {
+        if self.spans.len() >= self.slots.len() * 3 / 4 {
+            self.slots = vec![0; (self.slots.len() * 2).max(64)];
+            for id in 1..=self.spans.len() as u32 {
+                let slot = self.slot(self.name(id));
+                self.slots[slot] = id;
+            }
+        }
+        let slot = self.slot(name);
+        if self.slots[slot] == 0 {
+            let start = self.arena.len() as u32;
+            self.arena.push_str(name);
+            let end = u32::try_from(self.arena.len()).ok()?;
+            self.spans.push(Span { start, end, rank: 0 });
+            self.slots[slot] = u32::try_from(self.spans.len()).ok()?;
+        }
+        Some(())
+    }
+
+    pub(in crate::engine) fn collect(&mut self, source: Source<'_>) -> Result<(), &'static str> {
+        each_name(source, |name| self.insert(name)).ok_or("bad mention dictionary")
+    }
+
+    // Graph IDs are already stable and front-coded. Reserve them as the
+    // prefix, so only names not in that table need to be written again.
+    pub(in crate::engine) fn assign<'a>(
+        &mut self,
+        graph: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut prefix = 0u32;
+        for name in graph {
+            prefix = prefix.checked_add(1).ok_or("too many graph names")?;
+            if !self.slots.is_empty()
+                && let Some(i) = self.slots[self.slot(name)].checked_sub(1)
+            {
+                self.spans[i as usize].rank = prefix;
+            }
+        }
+        let mut order: Vec<_> = (1..=self.spans.len() as u32).collect();
+        order.retain(|&id| self.spans[id as usize - 1].rank == 0);
+        order.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
+        for (i, &id) in order.iter().enumerate() {
+            self.spans[id as usize - 1].rank =
+                prefix.checked_add(i as u32 + 1).ok_or("too many mention names")?;
+        }
+        let names = order.into_iter().map(|id| self.name(id)).collect::<Vec<_>>();
         crate::engine::shard::mention_table(&names)
     }
 
-    pub(in crate::engine) fn append(&self, source: Source<'_>, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    pub(in crate::engine) fn append(
+        &self,
+        source: Source<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<u64, &'static str> {
         self.translate(source, out).ok_or("invalid mention facts")
     }
 
-    fn translate(&self, source: Source<'_>, out: &mut Vec<u8>) -> Option<()> {
+    fn translate(&self, source: Source<'_>, out: &mut Vec<u8>) -> Option<u64> {
         let bytes = source.0;
         if matches!(bytes, [] | [ERROR] | [SFC]) {
             out.extend_from_slice(bytes);
-            return Some(());
+            return Some(if bytes.is_empty() { 0 } else { u64::MAX });
         }
         let file = File::open(bytes)?;
-        let mut map = HashMap::new();
-        each_name(source, |id, name| {
-            map.insert(id, self.names[name]);
+        let mut ids = Vec::new();
+        each_name(source, |name| {
+            let index = self.slots[self.slot(name)].checked_sub(1)?;
+            ids.push((self.spans[index as usize].rank, ids.len()));
+            Some(())
         })?;
-        let mut ids = map.values().copied().collect::<Vec<_>>();
         ids.sort_unstable();
+        let mut map = vec![0; ids.len()];
         let mut buf = Vec::new();
         let mut prev = 0;
-        for id in ids {
+        let mut bloom = 0;
+        for (local, (id, old)) in ids.into_iter().enumerate() {
+            if id <= prev {
+                return None;
+            }
+            map[old] = local as u32;
+            bloom |= bloom_mask(id);
             push_varint(&mut buf, id - prev);
             prev = id;
         }
@@ -73,7 +143,7 @@ impl Dictionary {
         out.extend_from_slice(&buf);
         buf.clear();
         let remap = |r: &mut Reader<'_>, dest: &mut Vec<u8>| {
-            push_varint(dest, *map.get(&(r.word()? as u32))?);
+            push_varint(dest, *map.get(r.word()?)?);
             Some(())
         };
         let mut r = file.signatures;
@@ -88,21 +158,18 @@ impl Dictionary {
         }
         put(out, buf.len());
         out.extend_from_slice(&buf);
-        put(out, file.symbols);
         let mut r = file.sites;
+        let mut reader = tags::Sites::default();
+        let mut writer = tags::Sites::default();
         while !r.0.is_empty() {
-            remap(&mut r, out)?;
-            put(out, r.word()?);
-            put(out, r.word()?);
-            let flags = r.word()? as u32;
-            push_varint(out, flags);
-            if flags & QUALIFIED != 0 {
-                remap(&mut r, out)?;
+            let mut site = reader.read(&mut r)?;
+            site.name = *map.get(site.name as usize)?;
+            if let Some(q) = &mut site.qualifier {
+                *q = *map.get(*q as usize)?;
             }
-            for _ in 0..(flags & (ARGS | ENCLOSING)).count_ones() {
-                put(out, r.word()?);
-            }
+            writer.write(out, site);
         }
-        Some(())
+        // Zero is reserved for absent facts, including non-AST documents.
+        Some(bloom.max(1))
     }
 }

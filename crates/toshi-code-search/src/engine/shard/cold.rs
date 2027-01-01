@@ -133,29 +133,30 @@ impl ColdShardBuilder {
         self.trigrams.flush(store)?;
 
         // Replay one blob at a time after the sorted dictionary ids are final.
-        let table = self.dictionary.assign().map_err(io::Error::other)?;
+        let order = self.graph.name_order();
+        let table = self.dictionary.assign(order.iter().map(|&id| self.graph.name(id)))
+            .map_err(io::Error::other)?;
         let mut input = BufReader::new(self.mentions.finish(store)?);
         let mut body = Spill::new(store)?;
-        let mut offsets = vec![0; 4];
+        let mut encoder = super::mentions::Encoder::new(count);
         let (mut raw, mut encoded) = (Vec::new(), Vec::new());
         for len in self.mention_lengths {
             raw.resize(len as usize, 0);
             input.read_exact(&mut raw)?;
             encoded.clear();
-            self.dictionary.append((&raw, None), &mut encoded).map_err(io::Error::other)?;
-            body.append(&encoded)?;
-            offsets.extend_from_slice(&u32::try_from(body.len).map_err(io::Error::other)?.to_le_bytes());
+            let bloom = self.dictionary.append((&raw, None), &mut encoded).map_err(io::Error::other)?;
+            if let Some(frame) = encoder.push(&encoded, bloom).map_err(io::Error::other)? {
+                body.append(&frame)?;
+            }
         }
         drop(self.dictionary);
-        let mut mentions = write::Section::from(offsets);
-        mentions.push(body.part(store)?);
-        mentions.push(write::Part::Bytes(table));
+        let mentions = encoder.finish(body.part(store)?, table);
 
         // Release the path list and graph dictionary before merging postings.
         let paths = write::strings_section(self.files.iter().map(|(path, _)| path.as_str()))
             .map_err(io::Error::other)?;
         drop(self.files);
-        let graph = self.graph.encode(store, count)?;
+        let graph = self.graph.encode(store, count, order)?;
         let (docs, symbols, content) = self.records.finish().map_err(io::Error::other)?;
         let (terms, fields) = merge::fields(store, self.fields.merge(store)?, count, self.stats)?;
         let trigrams = merge::trigrams(store, self.trigrams.merge(store)?, count, self.unindexed)?;

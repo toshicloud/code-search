@@ -118,7 +118,7 @@ impl WorkspaceCodeSearch {
             &mut walk.parse_pool,
             self.parse_cache.as_ref(),
             self.max_file_bytes,
-            self.index.has_external_content(),
+            walk.mode,
             &to_parse,
             &mut walk.parse_timed_out,
         )?;

@@ -111,8 +111,18 @@ impl GraphSpill {
         varint(out, 0)
     }
 
-    pub fn encode(self, store: &dyn IndexShardStore, docs: usize) -> io::Result<Section> {
-        let (offsets, dictionary, ids) = dictionary(store, self.pool)?;
+    pub(super) fn name_order(&self) -> Vec<u32> {
+        let mut ids = (1..=self.pool.count() as u32).collect::<Vec<_>>();
+        ids.sort_unstable_by_key(|&id| self.name(id));
+        ids
+    }
+
+    pub(super) fn name(&self, id: u32) -> &str {
+        self.pool.resolve_u32(id).expect("graph string")
+    }
+
+    pub fn encode(self, store: &dyn IndexShardStore, docs: usize, order: Vec<u32>) -> io::Result<Section> {
+        let (offsets, dictionary, ids) = dictionary(store, self.pool, order)?;
         let mut input = BufReader::new(self.records.finish(store)?);
         let mut present = vec![0u8; docs.div_ceil(8)];
         let mut files = [
@@ -255,11 +265,9 @@ fn read<const N: usize>(input: &mut impl Read) -> io::Result<[u32; N]> {
     Ok(values)
 }
 
-fn dictionary(store: &dyn IndexShardStore, pool: SymPool) -> io::Result<(Vec<u8>, Part, Vec<u32>)> {
+fn dictionary(store: &dyn IndexShardStore, pool: SymPool, order: Vec<u32>) -> io::Result<(Vec<u8>, Part, Vec<u32>)> {
     let count = narrow(pool.count())?;
     let text = |id| pool.resolve_u32(id).expect("graph string");
-    let mut order: Vec<_> = (1..=count).collect();
-    order.sort_unstable_by_key(|&id| text(id));
     let mut ids = vec![0; pool.count() + 1];
     let mut data = Spill::new(store)?;
     let mut buf = Vec::new();

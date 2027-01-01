@@ -246,6 +246,42 @@ fn the_walk_stats_and_the_manifest_follow_the_store() {
 }
 
 #[test]
+fn subtree_ast_hits_are_upgraded_before_full_indexing() {
+    use toshi_code_search::engine::ast::{OMITTED_MENTIONS, analyze_file};
+    let store = Arc::new(InMemoryParseBlobStore::new());
+    use crate::shard_store::{IndexShardStore, InMemoryShardStore};
+    let shards = Arc::new(InMemoryShardStore::new());
+    let lineage = "c".repeat(64);
+    shards.set_repo_lineage("/wt", &lineage);
+    let mut search = WorkspaceCodeSearch::new("/wt").unwrap().with_parse_cache(store.clone())
+        .with_shard_store(shards.clone());
+    let filler: Vec<_> = (0..64).map(|i| format!("notes/{i}.txt")).collect();
+    let mut files = FILES.to_vec();
+    files.extend(filler.iter().map(|path| (path.as_str(), "plain text")));
+    let fs = MemFs::at_root("/wt", &files);
+    let blob = |path, text: &str| {
+        store.get_blob(&BlobKey::for_path(path, AstLang::Rust, hex_of(text.as_bytes()))).unwrap()
+    };
+    search.index_subtree(&fs, None, "/wt/src").unwrap();
+    for (path, text) in &FILES[..3] {
+        assert_eq!(blob(path, text).mentions, [OMITTED_MENTIONS]);
+    }
+    assert_eq!(search.index_subtree(&fs, None, "/wt/src").unwrap().cache_hits, 3);
+    assert_eq!(search.index_workspace(&fs, None).unwrap().cache_misses, 3);
+    assert!(search.base_shard_identity().is_some());
+    let key = shards.repo_shards(&lineage).pop().unwrap();
+    let fresh = Arc::new(InMemoryShardStore::new());
+    let mut full = WorkspaceCodeSearch::new("/wt").unwrap().with_shard_store(fresh.clone());
+    full.index_workspace(&fs, None).unwrap();
+    assert_eq!(shards.load_shard(&key).unwrap().as_ref().as_ref(),
+        fresh.load_shard(&key).unwrap().as_ref().as_ref());
+    for (path, text) in &FILES[..3] {
+        assert_eq!(blob(path, text), analyze_file(path, text));
+    }
+    assert_eq!(search.index_subtree(&fs, None, "/wt/src").unwrap().cache_hits, 3);
+}
+
+#[test]
 fn a_blob_of_another_schema_is_ignored_and_parsed_again() {
     let store = Arc::new(InMemoryParseBlobStore::new());
     let text = FILES[1].1;

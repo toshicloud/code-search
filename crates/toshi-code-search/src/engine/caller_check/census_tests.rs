@@ -424,6 +424,47 @@ fn clean_mentions_skip_backing_and_share_reports_across_mounts() {
 }
 
 #[test]
+fn bloom_and_body_misses_skip_backing_and_keep_exact_unparsed_lines() {
+    let mut files = BTreeMap::from([
+        ("a.rs".into(), "pub fn focuspoint() {}\n".into()),
+        ("alias.rs".into(), "use crate::a::focuspoint as relay_name;".into()),
+        ("alias.txt".into(), "relay_name".into()),
+        ("trigrams.md".into(), "foc ocu cus usp spo poi oin int".into()),
+        ("bulk.ndjson".into(), "{\"name\":\"relay_name\"}\n".into()),
+        ("b.txt".into(), "xfocuspoint\nfocuspoint()\nfocuspoint2\n-focuspoint-".into()),
+    ]);
+    // Keep an entire block of comment-only trigram hits away from the definition.
+    for i in 0..32 {
+        files.insert(format!("miss{i:02}.rs"), "// focuspoint\nfn unrelated() {}".into());
+    }
+    let backing = Arc::new(FlakyBacking { files, fail_caller: AtomicBool::new(false), reads: AtomicUsize::new(0) });
+    let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
+    let mut index = CodeSearchIndex::new();
+    for (path, text) in &backing.files {
+        assert!(index.upsert_file(path, text));
+    }
+    assert!(index.seal_to_shard_in(&store, "misses", Some("repo")));
+    let shard = &index.base.as_ref().unwrap().shard;
+    let id = shard.doc_id_by_path("miss17.rs").unwrap();
+    let target = shard.mention_id("focuspoint").unwrap();
+    assert_eq!(shard.mention_bloom_may_contain(id, &[target]), Some(false));
+    let mut cache = super::super::shard::mentions::Cache::default();
+    let miss = super::candidates::CensusDoc::of(
+        &index, index.find("miss17.rs").unwrap(), Default::default(), &[target], &mut cache,
+    );
+    assert!(!cache.probed() && !miss.unreadable);
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 0);
+    let def = index.symbols_in("a.rs")[0].clone();
+    let report = index.caller_check_all("a.rs", &def, &super::SymbolGraph::default());
+    assert_eq!(report.unverified_files, 1, "{report:?}");
+    assert_eq!(report.frontier.iter().map(|site| (site.path.as_str(), site.line, site.reason)).collect::<Vec<_>>(), [
+        ("b.txt", 2, super::FrontierReason::MacroOrUnparsed),
+        ("b.txt", 4, super::FrontierReason::MacroOrUnparsed),
+    ]);
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn caller_check_never_caches_transient_external_content_read_failure() {
     let files = BTreeMap::from([
         ("src/def.rs".to_owned(), "pub fn flaky_target() {}\n".to_owned()),
