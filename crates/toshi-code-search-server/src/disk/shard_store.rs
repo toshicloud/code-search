@@ -86,7 +86,6 @@ pub struct DiskShardStore {
 
 impl DiskShardStore {
     // The engine supplies the opener; never cache a workspace-bound content reader.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_opened_shard_cached(
         &self,
         key: &str,
@@ -95,7 +94,6 @@ impl DiskShardStore {
         self.open_cached(key, self.load_shard(key)?, open)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn store_opened_shard_cached(
         &self,
         key: &str,
@@ -107,7 +105,6 @@ impl DiskShardStore {
 
     /// Pin a freshly opened shard only on the exact snapshot it was opened from.
     #[cfg(unix)]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cache_opened_shard_if(
         &self,
         key: &str,
@@ -537,6 +534,18 @@ impl IndexShardStore for DiskShardStore {
         }
         // The load, through the same folder handle the write landed in.
         Some(self.share_stored(key, map_shard(&dir, &name)?))
+    }
+
+    fn load_opened_shard(&self, key: &str) -> Option<Arc<ImmutableShard>> {
+        self.load_opened_shard_cached(key, ImmutableShard::open)
+    }
+
+    fn store_opened_shard(&self, key: &str, bytes: &[u8]) -> Option<Arc<ImmutableShard>> {
+        self.store_opened_shard_cached(key, bytes, ImmutableShard::open_fresh)
+    }
+
+    fn cache_opened_shard(&self, key: &str, shard: &Arc<ImmutableShard>) {
+        self.cache_opened_shard_if(key, shard, |live| shard.backs_bytes(live));
     }
 
     fn repo_lineage_id(&self, workspace_root: &str) -> Option<String> {

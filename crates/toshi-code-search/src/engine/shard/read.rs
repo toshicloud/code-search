@@ -666,6 +666,11 @@ impl ImmutableShard {
         (id, data.len().saturating_add(owned))
     }
 
+    /// Whether this opened shard is backed by the exact same `ShardBytes` allocation.
+    pub fn backs_bytes(&self, bytes: &ShardBytes) -> bool {
+        Arc::ptr_eq(&self.bytes, bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_buffers_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.hash_texts, &other.hash_texts)

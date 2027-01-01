@@ -137,6 +137,8 @@ pub(super) fn reap_once_with(
         0
     };
     if first_idle || evicted.0 > 0 || evicted.1 > 0 || session_reaped {
+        toshi_code_search::clear_caller_parse_cache();
+        toshi_code_search::clear_shared_content_cache();
         crate::disk::disk_fs::clear_idle_caches();
         crate::workspace::pack::code_search::clear_skeleton_file_cache();
         release_allocator_memory();
