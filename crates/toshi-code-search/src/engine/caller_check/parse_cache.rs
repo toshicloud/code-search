@@ -13,10 +13,10 @@ use super::super::ast::AstLang;
 use crate::sha256::sha256_bytes;
 
 /// Maximum parsed syntax trees retained in the process-wide caller-check parse cache.
-pub(super) const MAX_CACHED_TREES: usize = 64;
+pub(super) const MAX_CACHED_TREES: usize = 16;
 /// Bound dense syntax independently of the size of the source text.
-pub(super) const MAX_CACHED_CST_NODES: usize = 128_000;
-pub(super) const MAX_CACHED_SRC_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CACHED_CST_NODES: usize = 32_000;
+pub(super) const MAX_CACHED_SRC_BYTES: usize = 1024 * 1024;
 /// Files larger than this (`512 KiB`) bypass the cache so a single huge file never flushes smaller entries.
 pub(super) const MAX_SINGLE_FILE_BYTES: usize = 512 * 1024;
 
@@ -402,10 +402,11 @@ mod tests {
     #[test]
     fn default_limits_cap_c_cst_budget() {
         let lru = TreeLru::new();
-        assert_eq!(MAX_CACHED_TREES, 64);
-        assert_eq!(MAX_CACHED_SRC_BYTES, 2 * 1024 * 1024);
-        assert_eq!(lru.max_trees, 64);
-        assert_eq!(lru.max_src_bytes, 2 * 1024 * 1024);
+        assert_eq!(MAX_CACHED_TREES, 16);
+        assert_eq!(MAX_CACHED_CST_NODES, 32_000);
+        assert_eq!(MAX_CACHED_SRC_BYTES, 1024 * 1024);
+        assert_eq!(lru.max_trees, 16);
+        assert_eq!(lru.max_src_bytes, 1024 * 1024);
     }
 
     #[test]

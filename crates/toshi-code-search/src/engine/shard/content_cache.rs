@@ -1,7 +1,7 @@
 //! Verified external file text caching for file-sliced shards.
 //!
 //! [`ExternalContent::for_store`] shares one process-wide `(sha256 -> Arc<str>)` LRU capped at
-//! 8 MiB / 256 entries across all mounted worktrees while still verifying per-workspace policy
+//! 4 MiB / 128 entries across all mounted worktrees while still verifying per-workspace policy
 //! and digest via each workspace's [`ContentBacking`] before authorizing access.
 //! [`ExternalContent::new`] keeps an isolated per-instance cache for direct unit tests.
 
@@ -15,8 +15,8 @@ use crate::shard_store::{ContentBacking, IndexShardStore};
 
 const DEFAULT_MAX_CACHED_FILES: usize = 128;
 const DEFAULT_MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CACHED_FILES: usize = 256;
-const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_FILES: usize = 128;
+const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
 
 // Keys link the recency list directly, so a hit or victim removal touches
 // only its neighbors. No stale touch records accumulate between evictions.
@@ -482,12 +482,12 @@ mod tests {
     }
 
     #[test]
-    fn for_store_uses_shared_256_file_and_8_mib_cache_limits() {
+    fn for_store_uses_shared_128_file_and_4_mib_cache_limits() {
         let store = StoreWithBacking(Arc::new(DummyBacking));
         let external = ExternalContent::for_store(&store, Some("/workspace")).unwrap();
         assert_eq!(external.max_bytes, MAX_CACHED_BYTES);
-        assert_eq!(MAX_CACHED_FILES, 256);
-        assert_eq!(MAX_CACHED_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_CACHED_FILES, 128);
+        assert_eq!(MAX_CACHED_BYTES, 4 * 1024 * 1024);
 
         let mut cache = LruCache::<[u8; 32]>::with_limits(MAX_CACHED_FILES, MAX_CACHED_BYTES);
         let key = |id: u32| {
@@ -495,24 +495,24 @@ mod tests {
             k[..4].copy_from_slice(&id.to_le_bytes());
             k
         };
-        for id in 0..256_u32 {
+        for id in 0..128_u32 {
             cache.insert(key(id), Arc::from("x"));
         }
-        assert_eq!(cache.entries.len(), 256);
-        assert_eq!(cache.total_bytes, 256);
-        // Promote key 0, then insert the 257th entry -> key 1 evicted, key 0 preserved.
+        assert_eq!(cache.entries.len(), 128);
+        assert_eq!(cache.total_bytes, 128);
+        // Promote key 0, then insert the 129th entry -> key 1 evicted, key 0 preserved.
         assert!(cache.get(&key(0)).is_some());
-        cache.insert(key(256), Arc::from("y"));
-        assert_eq!(cache.entries.len(), 256);
+        cache.insert(key(128), Arc::from("y"));
+        assert_eq!(cache.entries.len(), 128);
         assert!(cache.get(&key(0)).is_some());
         assert!(cache.get(&key(1)).is_none());
-        assert!(cache.get(&key(256)).is_some());
+        assert!(cache.get(&key(128)).is_some());
         assert!(cache.heap_bytes() > cache.total_bytes);
         let full: Arc<str> = Arc::from("x".repeat(MAX_CACHED_BYTES));
-        cache.insert(key(257), full);
+        cache.insert(key(129), full);
         assert_eq!(cache.total_bytes, MAX_CACHED_BYTES);
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.oldest, Some(key(257)));
+        assert_eq!(cache.oldest, Some(key(129)));
         assert_eq!(cache.newest, cache.oldest);
     }
 

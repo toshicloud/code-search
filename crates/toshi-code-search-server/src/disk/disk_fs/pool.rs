@@ -79,12 +79,16 @@ impl PoolInner {
             .spawn(move || {
                 IN_BATCH.set(true);
                 let mut did_work = false;
+                let mut pending_done: Option<mpsc::Sender<Infallible>> = None;
                 loop {
                     let task = {
                         let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
                         if did_work {
                             state.busy_workers = state.busy_workers.saturating_sub(1);
                         }
+                        // Signal batch completion only after busy_workers reflects idle so an
+                        // immediate subsequent burst never over-counts a just-finished worker.
+                        drop(pending_done.take());
                         loop {
                             if !state.tasks.is_empty() || state.stopping {
                                 break;
@@ -134,7 +138,7 @@ impl PoolInner {
                         break;
                     };
                     (task.run)();
-                    drop(task.done);
+                    pending_done = Some(task.done);
                     did_work = true;
                 }
                 if did_work {

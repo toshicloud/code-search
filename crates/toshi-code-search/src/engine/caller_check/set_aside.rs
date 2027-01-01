@@ -4,6 +4,9 @@
 //! target symbol. Any ambiguity, parse error, rewriting attribute/decorator, spread/splat argument,
 //! conditional binding, or inner `use`/`import` bails out and leaves the mention open.
 
+#[path = "set_aside/scope.rs"]
+pub(super) mod scope;
+
 use std::sync::{Condvar, Mutex};
 
 use tree_sitter::{Node, Tree};
@@ -288,30 +291,30 @@ pub(super) struct CallFacts {
 impl CallFacts {
     pub(super) fn of(ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, call: bool) -> Self {
         if has_rewriting_attr_ancestor(ctx, node) { return Self::rewritten(); }
-        Self::clean(ctx, node, expr, access, call)
+        let shadow = matches!(access, Access::Bare) && is_locally_shadowed(ctx, node);
+        let mut in_class = false;
+        if ctx.lang == AstLang::Python && call && matches!(access, Access::Bare) {
+            // Defaults and annotations run in the enclosing class, unlike a method body.
+            let mut ch = node;
+            while let Some(p) = ch.parent() {
+                match p.kind() {
+                    "function_definition" | "lambda" if fld(p, "body") == Some(ch) => break,
+                    "class_definition" => { in_class = true; break; }
+                    _ => ch = p,
+                }
+            }
+        }
+        Self::clean(ctx, node, expr, access, call, shadow, in_class)
     }
 
     pub(super) fn rewritten() -> Self {
         Self { rewrites: true, ..Default::default() }
     }
 
-    pub(super) fn clean(ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, call: bool) -> Self {
-        let shadow = matches!(access, Access::Bare) && is_locally_shadowed(ctx, node);
+    fn clean(ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, call: bool, shadow: bool, in_class: bool) -> Self {
         let bare_impossible = call && matches!(access, Access::Bare) && match ctx.lang {
             AstLang::Rust | AstLang::Go | AstLang::TypeScript | AstLang::Tsx | AstLang::JavaScript => true,
-            AstLang::Python => {
-                // Default args, decorators, and annotations on class methods execute in class-body scope,
-                // not the method's body: only stop at a function/lambda when coming up from its `body`.
-                let (mut ch, mut in_cls) = (node, false);
-                while let Some(p) = ch.parent() {
-                    match p.kind() {
-                        "function_definition" | "lambda" if fld(p, "body") == Some(ch) => break,
-                        "class_definition" => { in_cls = true; break; }
-                        _ => ch = p,
-                    }
-                }
-                !in_cls
-            }
+            AstLang::Python => !in_class,
             AstLang::Java | AstLang::C | AstLang::Cpp | AstLang::CSharp | AstLang::Php | AstLang::Ruby | AstLang::Kotlin | AstLang::Swift => false,
         };
         let argc = if call { find_call_node(node, expr).and_then(|c| call_arg_count(ctx, c)) } else { None };
@@ -405,6 +408,9 @@ pub(super) fn rust_macro_rules_set_aside(ctx: &Ctx<'_>, node: Node<'_>, sig: &Ta
 }
 /// Returns true when `node` is the identifier being bound by a local declaration/parameter pattern.
 pub(super) fn is_local_binding_decl(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
+    binding_decl(ctx, node, |p| py_in_fn_without_global(ctx, p, ctx.text(node)))
+}
+fn binding_decl(ctx: &Ctx<'_>, node: Node<'_>, py_local: impl Fn(Node<'_>) -> bool) -> bool {
     if !matches!(node.kind(), "identifier" | "shorthand_field_identifier" | "shorthand_property_identifier_pattern") { return false; }
     let mut ch = node;
     match ctx.lang {
@@ -441,7 +447,7 @@ pub(super) fn is_local_binding_decl(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
                 "parameters" | "lambda_parameters" | "as_pattern_target" => return true,
                 "default_parameter" | "typed_default_parameter" if !f("name") => return false,
                 "typed_parameter" if f("type") => return false,
-                "assignment" | "for_statement" => return f("left") && py_in_fn_without_global(ctx, p, ctx.text(node)),
+                "assignment" | "for_statement" => return f("left") && py_local(p),
                 "default_parameter" | "typed_default_parameter" | "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" | "pattern_list" | "tuple_pattern" | "list_pattern" => ch = p,
                 _ => return false,
             }
@@ -522,13 +528,19 @@ fn rust_shadowed(ctx: &Ctx<'_>, at: Node<'_>) -> bool {
     false
 }
 fn rust_binds(ctx: &Ctx<'_>, pat: Node<'_>, name: &str) -> bool {
+    rust_bindings(ctx, pat, &mut |binding| binding == name)
+}
+fn rust_bindings<'s>(ctx: &'s Ctx<'_>, pat: Node<'_>, accept: &mut impl FnMut(&'s str) -> bool) -> bool {
     match pat.kind() {
-        "identifier" | "shorthand_field_identifier" => unraw(ctx.text(pat)) == name,
-        "parameter" => fld(pat, "pattern").is_some_and(|p| rust_binds(ctx, p, name)),
-        "field_pattern" => fld(pat, "pattern").map_or_else(|| fld(pat, "name").is_some_and(|n| unraw(ctx.text(n)) == name), |i| rust_binds(ctx, i, name)),
-        "tuple_struct_pattern" | "struct_pattern" => { let skip = fld(pat, "type").map(|t| t.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != skip).any(|c| rust_binds(ctx, c, name)) }
+        "identifier" | "shorthand_field_identifier" => accept(unraw(ctx.text(pat))),
+        "parameter" => fld(pat, "pattern").is_some_and(|p| rust_bindings(ctx, p, accept)),
+        "field_pattern" => match fld(pat, "pattern") {
+            Some(i) => rust_bindings(ctx, i, accept),
+            None => fld(pat, "name").is_some_and(|n| accept(unraw(ctx.text(n)))),
+        },
+        "tuple_struct_pattern" | "struct_pattern" => { let skip = fld(pat, "type").map(|t| t.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != skip).any(|c| rust_bindings(ctx, c, accept)) }
         "parameters" | "closure_parameters" | "tuple_pattern" | "slice_pattern" | "mut_pattern" | "ref_pattern" | "reference_pattern" | "or_pattern" | "captured_pattern" | "match_pattern" => {
-            let skip = fld(pat, "condition").map(|c| c.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != skip).any(|c| rust_binds(ctx, c, name))
+            let skip = fld(pat, "condition").map(|c| c.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != skip).any(|c| rust_bindings(ctx, c, accept))
         }
         _ => false,
     }
@@ -545,18 +557,24 @@ fn rust_may_import(ctx: &Ctx<'_>, stmt: Node<'_>, name: &str) -> bool {
     }
 }
 fn rust_use_binds(ctx: &Ctx<'_>, node: Node<'_>, name: &str, self_seg: Option<&str>) -> bool {
+    rust_use_names(ctx, node, self_seg, &mut |n| n.is_none_or(|n| n == name))
+}
+fn rust_use_names<'s>(ctx: &'s Ctx<'_>, node: Node<'_>, self_seg: Option<&'s str>, accept: &mut impl FnMut(Option<&'s str>) -> bool) -> bool {
     match node.kind() {
-        "use_wildcard" => true,
-        "use_as_clause" => fld(node, "alias").is_none_or(|a| unraw(ctx.text(a)) == name),
-        "identifier" => unraw(ctx.text(node)) == name,
-        "self" => self_seg.is_none_or(|s| unraw(s) == name),
+        "use_wildcard" => accept(None),
+        "use_as_clause" => accept(fld(node, "alias").map(|a| unraw(ctx.text(a)))),
+        "identifier" => accept(Some(unraw(ctx.text(node)))),
+        "self" => accept(self_seg.map(unraw)),
         "scoped_identifier" => match fld(node, "name").map(|n| ctx.text(n)) {
-            Some("self") => fld(node, "path").and_then(|p| ctx.text(p).rsplit("::").next()).is_none_or(|s| unraw(s) == name),
-            seg => seg.is_none_or(|s| unraw(s) == name),
+            Some("self") => accept(fld(node, "path").and_then(|p| ctx.text(p).rsplit("::").next()).map(unraw)),
+            seg => accept(seg.map(unraw)),
         },
-        "scoped_use_list" => fld(node, "list").is_none_or(|l| rust_use_binds(ctx, l, name, fld(node, "path").and_then(|p| ctx.text(p).rsplit("::").next()))),
-        "use_list" => { let items: Vec<_> = named_kids(node).into_iter().filter(|c| !c.kind().contains("comment")).collect(); items.is_empty() || items.into_iter().any(|i| rust_use_binds(ctx, i, name, self_seg)) }
-        _ => true,
+        "scoped_use_list" => match fld(node, "list") {
+            Some(l) => rust_use_names(ctx, l, fld(node, "path").and_then(|p| ctx.text(p).rsplit("::").next()), accept),
+            None => accept(None),
+        },
+        "use_list" => { let items: Vec<_> = named_kids(node).into_iter().filter(|c| !c.kind().contains("comment")).collect(); if items.is_empty() { accept(None) } else { items.into_iter().any(|i| rust_use_names(ctx, i, self_seg, accept)) } }
+        _ => accept(None),
     }
 }
 fn js_shadowed(ctx: &Ctx<'_>, at: Node<'_>) -> bool {
@@ -586,12 +604,15 @@ fn js_shadowed(ctx: &Ctx<'_>, at: Node<'_>) -> bool {
     false
 }
 fn js_binds(ctx: &Ctx<'_>, pat: Node<'_>, name: &str) -> bool {
+    js_bindings(ctx, pat, &mut |binding| binding == name)
+}
+fn js_bindings<'s>(ctx: &'s Ctx<'_>, pat: Node<'_>, accept: &mut impl FnMut(&'s str) -> bool) -> bool {
     match pat.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => ctx.text(pat) == name,
-        "required_parameter" | "optional_parameter" => fld(pat, "pattern").is_some_and(|p| js_binds(ctx, p, name)),
-        "assignment_pattern" => fld(pat, "left").is_some_and(|p| js_binds(ctx, p, name)),
-        "pair_pattern" => fld(pat, "value").is_some_and(|p| js_binds(ctx, p, name)),
-        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => named_kids(pat).into_iter().any(|c| js_binds(ctx, c, name)),
+        "identifier" | "shorthand_property_identifier_pattern" => accept(ctx.text(pat)),
+        "required_parameter" | "optional_parameter" => fld(pat, "pattern").is_some_and(|p| js_bindings(ctx, p, accept)),
+        "assignment_pattern" => fld(pat, "left").is_some_and(|p| js_bindings(ctx, p, accept)),
+        "pair_pattern" => fld(pat, "value").is_some_and(|p| js_bindings(ctx, p, accept)),
+        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => named_kids(pat).into_iter().any(|c| js_bindings(ctx, c, accept)),
         _ => false,
     }
 }
@@ -644,12 +665,15 @@ fn py_fn_has_global_or_import(ctx: &Ctx<'_>, fn_node: Node<'_>, name: &str) -> b
     }))
 }
 fn py_binds(ctx: &Ctx<'_>, pat: Node<'_>, name: &str) -> bool {
+    py_bindings(ctx, pat, &mut |binding| binding == name)
+}
+fn py_bindings<'s>(ctx: &'s Ctx<'_>, pat: Node<'_>, accept: &mut impl FnMut(&'s str) -> bool) -> bool {
     match pat.kind() {
-        "identifier" => ctx.text(pat) == name,
-        "default_parameter" | "typed_default_parameter" => fld(pat, "name").is_some_and(|n| ctx.text(n) == name),
-        "typed_parameter" => { let ty = fld(pat, "type").map(|t| t.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != ty).any(|c| py_binds(ctx, c, name)) }
-        "as_pattern" => fld(pat, "alias").is_some_and(|a| py_binds(ctx, a, name)),
-        "as_pattern_target" | "parameters" | "lambda_parameters" | "list_splat_pattern" | "dictionary_splat_pattern" | "pattern_list" | "tuple_pattern" | "list_pattern" => named_kids(pat).into_iter().any(|c| py_binds(ctx, c, name)),
+        "identifier" => accept(ctx.text(pat)),
+        "default_parameter" | "typed_default_parameter" => fld(pat, "name").is_some_and(|n| accept(ctx.text(n))),
+        "typed_parameter" => { let ty = fld(pat, "type").map(|t| t.id()); named_kids(pat).into_iter().filter(|c| Some(c.id()) != ty).any(|c| py_bindings(ctx, c, accept)) }
+        "as_pattern" => fld(pat, "alias").is_some_and(|a| py_bindings(ctx, a, accept)),
+        "as_pattern_target" | "parameters" | "lambda_parameters" | "list_splat_pattern" | "dictionary_splat_pattern" | "pattern_list" | "tuple_pattern" | "list_pattern" => named_kids(pat).into_iter().any(|c| py_bindings(ctx, c, accept)),
         _ => false,
     }
 }
@@ -692,13 +716,15 @@ fn has_rewriting_attr_ancestor(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
     false
 }
 
-pub(super) fn rewrites_node(ctx: &Ctx<'_>, n: Node<'_>) -> bool {
+fn rust_rewrites(attr: &str) -> bool {
+    let inner = attr.trim_start_matches('#').trim_start_matches('!').trim_start().trim_start_matches('[');
+    let path: String = inner.trim_start().chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':')).collect();
+    !(RUST_TOOL_PREFIXES.iter().any(|p| path.starts_with(p)) || RUST_INERT_ATTRS.contains(&path.as_str()))
+}
+
+fn rewrites_node(ctx: &Ctx<'_>, n: Node<'_>) -> bool {
     match ctx.lang {
-            AstLang::Rust => rust_attached_attrs(ctx, n).into_iter().any(|attr| {
-                let inner = attr.trim_start_matches('#').trim_start_matches('!').trim_start().trim_start_matches('[');
-                let path: String = inner.trim_start().chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':')).collect();
-                !(RUST_TOOL_PREFIXES.iter().any(|p| path.starts_with(p)) || RUST_INERT_ATTRS.contains(&path.as_str()))
-            }),
+            AstLang::Rust => rust_attached_attrs(ctx, n).into_iter().any(rust_rewrites),
             AstLang::TypeScript | AstLang::Tsx | AstLang::JavaScript => named_kids(n).into_iter().any(|c| c.kind() == "decorator") || n.prev_named_sibling().is_some_and(|s| s.kind() == "decorator"),
             AstLang::Python => n.kind() == "decorated_definition" && named_kids(n).into_iter().filter(|c| c.kind() == "decorator").any(|d| !PY_INERT_DECORATORS.contains(&py_decorator_name(ctx, d))),
             AstLang::Java => named_kids(n).into_iter().find(|c| c.kind() == "modifiers").is_some_and(|m| all_kids(m).into_iter().any(|a| java_anno_rewrites(ctx, a))),
@@ -728,7 +754,7 @@ fn all_kids(node: Node<'_>) -> Vec<Node<'_>> { let mut c = node.walk(); node.chi
 fn named_kids(node: Node<'_>) -> Vec<Node<'_>> { let mut c = node.walk(); node.named_children(&mut c).collect() }
 fn prev_code(mut cur: Node<'_>) -> Option<Node<'_>> { while let Some(s) = cur.prev_sibling() { if !(s.is_extra() || matches!(s.kind(), "line_comment" | "block_comment")) { return Some(s); } cur = s; } None }
 fn next_code(mut cur: Node<'_>) -> Option<Node<'_>> { while let Some(s) = cur.next_sibling() { if !(s.is_extra() || matches!(s.kind(), "line_comment" | "block_comment")) { return Some(s); } cur = s; } None }
-fn has_desc(root: Node<'_>, stop_kinds: &[&str], pred: impl Fn(Node<'_>) -> bool) -> bool {
+fn has_desc(root: Node<'_>, stop_kinds: &[&str], mut pred: impl FnMut(Node<'_>) -> bool) -> bool {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if pred(n) { return true; }
