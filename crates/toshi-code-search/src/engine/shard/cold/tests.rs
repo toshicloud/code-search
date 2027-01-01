@@ -59,6 +59,10 @@ fn corpus() -> Arc<Store> {
         ("tests/orders.rs", "#[test]\nfn handles_orders() { dispatch_order(); }\n"),
         ("src/shop.py", "def place_order():\n    return dispatch_order()\n"),
         ("ui/shop.ts", "export function submitOrder() { return dispatch_order(); }\n"),
+        ("ui/models.ts", "export class Basket { submit() { return this; } }\n"),
+        ("ui/export.ts", "export { Basket as Cart } from './models';\n"),
+        ("ui/use.ts", "import { Cart as Boxed } from './export';\nexport function checkout(b: Boxed) { return b.submit(); }\n"),
+        ("src/trait.rs", "pub trait Queue { fn drain(&self); }\nstruct Batch;\nimpl Queue for Batch { fn drain(&self) { dispatch_order(); } }\n"),
         ("ui/shop.vue", "<script>function buy() { submitOrder(); }</script>\n"),
         ("src/shop.go", "package shop\nfunc Buy() { PlaceOrder() }\n"),
         ("api.proto", "message OrderRequest { string order_id = 1; }\n"),
@@ -66,6 +70,14 @@ fn corpus() -> Arc<Store> {
         ("tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\"}}"),
         ("empty.txt", ""),
     ].into_iter().map(|(p,t)| (p.to_owned(),t.to_owned())).collect();
+    // Cross both the local-reference and by-name skip strides.
+    files.insert(
+        "tests/bulk.rs".into(),
+        format!(
+            "use crate::core::dispatch_order as send;\n#[test] fn bulk() {{\n{}}}\n",
+            "    send();\n".repeat(300)
+        ),
+    );
     for i in 0..196 {
         let mut text = format!("// SharedHeader {i}\npub fn worker_{i}() {{}}\n");
         for j in 0..48 {
@@ -76,7 +88,12 @@ fn corpus() -> Arc<Store> {
         }
         files.insert(format!("workers/job_{i:03}.rs"), text);
     }
-    let root = std::env::temp_dir().join(format!("cold-shard-parity-{}", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "cold-shard-parity-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir(&root).unwrap();
     Arc::new(Store {
         corpus: Arc::new(Corpus(files)),
@@ -84,6 +101,33 @@ fn corpus() -> Arc<Store> {
         runs: AtomicUsize::new(0),
         root,
     })
+}
+
+#[test]
+fn grouped_runs_cut_scratch_bytes_and_preserve_rows_across_tiers() {
+    let store = corpus();
+    let mut fields = Runs::<Field>::new(8192);
+    let mut trigrams = Runs::<Trigram>::new(4096);
+    let term = "répeated_identifier";
+    const COUNT: u32 = 12_000;
+    for id in 0..COUNT {
+        fields.field(&*store, term, 2, id, 1).unwrap();
+        trigrams.push(&*store, (0x123456, id)).unwrap();
+    }
+    fields.flush(&*store).unwrap();
+    trigrams.flush(&*store).unwrap();
+    assert!(fields.encoded_bytes() * 3 < (11 + term.len() as u64) * u64::from(COUNT));
+    assert!(trigrams.encoded_bytes() * 3 < 8 * u64::from(COUNT));
+    let mut fields = fields.merge(&*store).unwrap();
+    let mut trigrams = trigrams.merge(&*store).unwrap();
+    for id in 0..COUNT {
+        let f = fields.peek().unwrap();
+        assert_eq!((f.0.as_slice(), f.1, f.2, f.3), (term.as_bytes(), 2, id, 1));
+        assert_eq!(trigrams.peek(), Some(&(0x123456, id)));
+        fields.advance().unwrap();
+        trigrams.advance().unwrap();
+    }
+    assert!(fields.peek().is_none() && trigrams.peek().is_none());
 }
 
 fn grep(index: &CodeSearchIndex, pattern: &str, literal: bool) -> (Vec<u32>, Vec<(String, usize)>) {
@@ -157,7 +201,15 @@ fn tiny_runs_match_live_seal_byte_for_byte_and_query_for_query() {
     ] {
         assert_eq!(grep(&live, pattern, literal), grep(&cold, pattern, literal));
     }
-    for name in ["dispatch_order", "submitOrder", "place_order"] {
+    for name in [
+        "dispatch_order",
+        "submitOrder",
+        "place_order",
+        "Basket",
+        "submit",
+        "drain",
+        "checkout",
+    ] {
         let defs = live.find_defs(name, |_| true);
         assert!(!defs.is_empty());
         assert_eq!(defs, cold.find_defs(name, |_| true));

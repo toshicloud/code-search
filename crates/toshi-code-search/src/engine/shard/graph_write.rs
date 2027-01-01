@@ -191,7 +191,7 @@ fn put(out: &mut Vec<u8>, value: u32) {
 }
 
 /// One by-name row before sorting: the name's id, the base doc, the index, and up to two more ids.
-type Row = (u32, u32, u32, [u32; 2]);
+pub(super) type Row = (u32, u32, u32, [u32; 2]);
 
 /// Reserve space after the count and backfill the checkpoints as records are written.
 struct Skips {
@@ -220,16 +220,17 @@ impl Skips {
     }
 }
 
-fn write_symbols<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, symbols: &[GraphSymbolInput<'a>]) -> Result<(), &'static str> {
-    let mut skips = Skips::begin(out, symbols.len())?;
-    for (idx, s) in symbols.iter().enumerate() {
+pub(super) fn write_symbols(
+    out: &mut Vec<u8>, count: usize, symbols: impl Iterator<Item = Result<[u32; 5], &'static str>>,
+) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, count)?;
+    for (idx, symbol) in symbols.enumerate() {
         skips.record(out, idx)?;
-        let name = pool.id(s.name)?;
-        let container = pool.opt(s.container)?;
+        let [name, container, flags, start, end] = symbol?;
         push_varint_u64(out, (u64::from(name) << 1) | u64::from(container != 0));
-        out.push((kind_code(s.kind) & 0x7f) | (u8::from(s.is_test) << 7));
-        push_varint(out, s.start_line);
-        push_varint_u64(out, zigzag_encode(i64::from(s.end_line) - i64::from(s.start_line)));
+        out.push(flags as u8);
+        push_varint(out, start);
+        push_varint_u64(out, zigzag_encode(i64::from(end) - i64::from(start)));
         if container != 0 {
             push_varint(out, container);
         }
@@ -237,41 +238,43 @@ fn write_symbols<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, symbols: &[GraphSymbolI
     Ok(())
 }
 
-fn write_imports<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, imports: &[GraphImportInput<'a>]) -> Result<(), &'static str> {
-    let mut skips = Skips::begin(out, imports.len())?;
-    for (idx, i) in imports.iter().enumerate() {
+pub(super) fn write_imports(
+    out: &mut Vec<u8>, count: usize, imports: impl Iterator<Item = Result<[u32; 5], &'static str>>,
+) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, count)?;
+    for (idx, import) in imports.enumerate() {
         skips.record(out, idx)?;
-        let local = pool.id(i.local_name)?;
-        let imported = pool.id(i.imported_name)?;
+        let [local, imported, module, line, reexport] = import?;
         let same = local == imported;
-        push_varint_u64(out, (u64::from(local) << 2) | (u64::from(same) << 1) | u64::from(i.is_reexport));
+        push_varint_u64(out, (u64::from(local) << 2) | (u64::from(same) << 1) | u64::from(reexport));
         if !same {
             push_varint(out, imported);
         }
-        push_varint(out, pool.id(i.module_path)?);
-        push_varint(out, i.line);
+        push_varint(out, module);
+        push_varint(out, line);
     }
     Ok(())
 }
 
-fn write_refs<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, file: &ShardGraphFileInput<'a>) -> Result<(), &'static str> {
-    let mut skips = Skips::begin(out, file.ref_count())?;
+pub(super) fn write_refs(
+    out: &mut Vec<u8>, symbols: usize, count: usize,
+    refs: impl Iterator<Item = Result<[u32; 4], &'static str>>,
+) -> Result<(), &'static str> {
+    let mut skips = Skips::begin(out, count)?;
     let mut names = [0; GRAPH_SKIP_STRIDE];
     let (mut prev_line, mut prev_enc) = (0, NO_ENCLOSING);
-    for (idx, r) in file.references().enumerate() {
+    for (idx, r) in refs.enumerate() {
+        let [target, receiver, enclosing, line_and_flags] = r?;
         skips.record(out, idx)?;
         let slot = idx % GRAPH_SKIP_STRIDE;
         if slot == 0 {
             (prev_line, prev_enc) = (0, NO_ENCLOSING);
         }
-        if r.enclosing_idx.is_some_and(|idx| idx as usize >= file.symbols.len()) {
+        if enclosing != NO_ENCLOSING && enclosing as usize >= symbols {
             return Err("enclosing symbol past its file");
         }
-        let target = pool.id(r.target_name)?;
-        let receiver = pool.opt(r.receiver)?;
-        let enclosing = r.enclosing_idx.unwrap_or(NO_ENCLOSING);
         // Reserve the first stride codes for a block-local dictionary on long files.
-        let code = if file.ref_count() >= GRAPH_SKIP_STRIDE {
+        let code = if count >= GRAPH_SKIP_STRIDE {
             names[slot] = target;
             names[..slot].iter().position(|&id| id == target)
                 .map_or(u64::from(target) + GRAPH_SKIP_STRIDE as u64, |at| at as u64 + 1)
@@ -284,11 +287,11 @@ fn write_refs<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, file: &ShardGraphFileInput
             push_varint(out, receiver);
         }
         if enclosing != prev_enc {
-            push_varint(out, r.enclosing_idx.map_or(0, |idx| idx + 1));
+            push_varint(out, enclosing.wrapping_add(1));
         }
-        let line = r.line_and_flags & REF_LINE_MASK;
+        let line = line_and_flags & REF_LINE_MASK;
         let delta = zigzag_encode(i64::from(line) - i64::from(prev_line));
-        push_varint_u64(out, (delta << 3) | u64::from(r.line_and_flags >> REF_LINE_BITS));
+        push_varint_u64(out, (delta << 3) | u64::from(line_and_flags >> REF_LINE_BITS));
         (prev_line, prev_enc) = (line, enclosing);
     }
     Ok(())
@@ -315,9 +318,15 @@ pub(super) fn graph_section(
     for (base, file) in by_base.iter().enumerate() {
         if let Some(file) = file {
             has_graph[base / 8] |= 1 << (base % 8);
-            write_symbols(&mut syms, &pool, &file.symbols)?;
-            write_imports(&mut imps, &pool, &file.imports)?;
-            write_refs(&mut refs, &pool, file)?;
+            write_symbols(&mut syms, file.symbols.len(), file.symbols.iter().map(|s| Ok([
+                pool.id(s.name)?, pool.opt(s.container)?, symbol_flags(s.kind, s.is_test), s.start_line, s.end_line,
+            ])))?;
+            write_imports(&mut imps, file.imports.len(), file.imports.iter().map(|i| Ok([
+                pool.id(i.local_name)?, pool.id(i.imported_name)?, pool.id(i.module_path)?, i.line, i.is_reexport.into(),
+            ])))?;
+            write_refs(&mut refs, file.symbols.len(), file.ref_count(), file.references().map(|r| Ok([
+                pool.id(r.target_name)?, pool.opt(r.receiver)?, r.enclosing_idx.unwrap_or(NO_ENCLOSING), r.line_and_flags,
+            ])))?;
         }
         put(&mut sym_offsets, to_u32(syms.len(), "too many graph symbols")?);
         put(&mut imp_offsets, to_u32(imps.len(), "too many graph imports")?);
@@ -386,7 +395,11 @@ pub(super) fn graph_section(
     Ok(out)
 }
 
-fn write_site(out: &mut Vec<u8>, idx: u32, [receiver, module]: [u32; 2]) {
+pub(super) fn symbol_flags(kind: SymbolKind, is_test: bool) -> u32 {
+    u32::from((kind_code(kind) & 0x7f) | (u8::from(is_test) << 7))
+}
+
+pub(super) fn write_site(out: &mut Vec<u8>, idx: u32, [receiver, module]: [u32; 2]) {
     let tag = (u64::from(idx) << 2) | (u64::from(receiver != 0) << 1) | u64::from(module != 0);
     push_varint_u64(out, tag);
     for id in [receiver, module] {
@@ -411,27 +424,31 @@ fn packed_sites(out: &mut Vec<u8>, group: &[Row]) -> Result<bool, &'static str> 
             out[skip..skip + 4].copy_from_slice(&at.to_le_bytes());
             skip += 4;
         }
-        let mut prev = None;
-        for &(_, doc, idx, ids) in block {
-            let (delta, gap, same) = match prev {
-                Some((d, i, old)) if d == doc => (0, idx - i - 1, old == ids),
-                Some((d, _, old)) => (doc - d, idx, old == ids),
-                None => (doc, idx, false),
-            };
-            let flags = if same { 4 } else { (u64::from(ids[0] != 0) << 1) | u64::from(ids[1] != 0) };
-            push_varint_u64(out, (u64::from(gap) << 4) | (u64::from(delta != 0) << 3) | flags);
-            if delta != 0 {
-                push_varint(out, delta);
-            }
-            if !same {
-                for id in ids.into_iter().filter(|&id| id != 0) {
-                    push_varint(out, id);
-                }
-            }
-            prev = Some((doc, idx, ids));
-        }
+        packed_block(out, block);
     }
     Ok(true)
+}
+
+pub(super) fn packed_block(out: &mut Vec<u8>, block: &[Row]) {
+    let mut prev = None;
+    for &(_, doc, idx, ids) in block {
+        let (delta, gap, same) = match prev {
+            Some((d, i, old)) if d == doc => (0, idx - i - 1, old == ids),
+            Some((d, _, old)) => (doc - d, idx, old == ids),
+            None => (doc, idx, false),
+        };
+        let flags = if same { 4 } else { (u64::from(ids[0] != 0) << 1) | u64::from(ids[1] != 0) };
+        push_varint_u64(out, (u64::from(gap) << 4) | (u64::from(delta != 0) << 3) | flags);
+        if delta != 0 {
+            push_varint(out, delta);
+        }
+        if !same {
+            for id in ids.into_iter().filter(|&id| id != 0) {
+                push_varint(out, id);
+            }
+        }
+        prev = Some((doc, idx, ids));
+    }
 }
 
 /// Each name starts a fresh delta stream. In a single doc, encode the gap after the previous index.
@@ -450,17 +467,22 @@ fn by_name(
         if pack(&mut data, group)? {
             continue;
         }
-        let mut prev = None;
-        for &(_, doc, idx, ids) in group {
-            let (delta, value) = match prev {
-                Some((d, i)) if d == doc => (0, idx - i - 1),
-                Some((d, _)) => (doc - d, idx),
-                None => (doc, idx),
-            };
-            push_varint(&mut data, delta);
-            write_idx(&mut data, value, ids);
-            prev = Some((doc, idx));
-        }
+        short_rows(&mut data, group, write_idx, &mut None);
     }
     Ok((index, data))
+}
+
+pub(super) fn short_rows(
+    out: &mut Vec<u8>, rows: &[Row], write_idx: fn(&mut Vec<u8>, u32, [u32; 2]), prev: &mut Option<(u32, u32)>,
+) {
+    for &(_, doc, idx, ids) in rows {
+        let (delta, value) = match *prev {
+            Some((d, i)) if d == doc => (0, idx - i - 1),
+            Some((d, _)) => (doc - d, idx),
+            None => (doc, idx),
+        };
+        push_varint(out, delta);
+        write_idx(out, value, ids);
+        *prev = Some((doc, idx));
+    }
 }

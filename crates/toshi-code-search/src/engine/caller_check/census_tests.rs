@@ -327,52 +327,110 @@ fn sibling_definitions_share_one_scan_but_keep_their_own_signatures() {
     }
 }
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::shard_store::{ContentBacking, IndexShardStore, ShardBytes};
+
+struct FlakyBacking {
+    files: BTreeMap<String, String>,
+    fail_caller: AtomicBool,
+    reads: AtomicUsize,
+}
+
+impl ContentBacking for FlakyBacking {
+    fn read_verified(&self, _root: &str, path: &str, expected: &[u8; 32]) -> Option<String> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.fail_caller.load(Ordering::Relaxed) && path == "src/caller.rs" {
+            return None;
+        }
+        let text = self.files.get(path)?;
+        (crate::sha256::sha256_bytes(text.as_bytes()) == *expected).then(|| text.clone())
+    }
+}
+
+struct BackingStore {
+    shards: InMemoryShardStore,
+    backing: Arc<FlakyBacking>,
+}
+
+impl IndexShardStore for BackingStore {
+    fn load_shard(&self, key: &str) -> Option<ShardBytes> {
+        self.shards.load_shard(key)
+    }
+
+    fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
+        self.shards.store_shard(key, bytes)
+    }
+
+    fn content_backing(&self) -> Option<Arc<dyn ContentBacking>> {
+        Some(self.backing.clone())
+    }
+}
+
 #[test]
-fn caller_check_never_caches_transient_external_content_read_failure() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use crate::shard_store::{ContentBacking, InMemoryShardStore, IndexShardStore, ShardBytes};
-
-    struct FlakyBacking {
-        files: BTreeMap<String, String>,
-        fail_caller: AtomicBool,
-    }
-
-    impl ContentBacking for FlakyBacking {
-        fn read_verified(&self, _root: &str, path: &str, expected: &[u8; 32]) -> Option<String> {
-            if self.fail_caller.load(Ordering::Relaxed) && path == "src/caller.rs" {
-                return None;
-            }
-            let text = self.files.get(path)?;
-            (crate::sha256::sha256_bytes(text.as_bytes()) == *expected).then(|| text.clone())
-        }
-    }
-
-    struct BackingStore {
-        shards: InMemoryShardStore,
-        backing: Arc<FlakyBacking>,
-    }
-
-    impl IndexShardStore for BackingStore {
-        fn load_shard(&self, key: &str) -> Option<ShardBytes> {
-            self.shards.load_shard(key)
-        }
-
-        fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
-            self.shards.store_shard(key, bytes)
-        }
-
-        fn content_backing(&self) -> Option<Arc<dyn ContentBacking>> {
-            Some(self.backing.clone())
-        }
-    }
+fn clean_mentions_skip_backing_and_share_reports_across_mounts() {
+    use crate::engine::{overlay::BaseLayer, prepare_doc_with_sha256_compact};
 
     let files = BTreeMap::from([
-        ("src/def.rs".to_owned(), "pub fn flaky_target() {}\n".to_owned()),
-        ("src/caller.rs".to_owned(), "fn run() { flaky_target(); }\n".to_owned()),
+        ("def.rs".into(), "pub fn census_leaf() {}\npub fn solo_leaf() {}\n".to_owned()),
+        ("call.rs".into(), "fn run() { census_leaf(); solo_leaf(); }\n".to_owned()),
+        ("fallback.rs".into(), "fn test() { dbg!(census_leaf()); }\n".to_owned()),
+        ("dirty.rs".into(), "fn other() { let _f = census_leaf; }\n".to_owned()),
     ]);
-    let backing = Arc::new(FlakyBacking { files: files.clone(), fail_caller: AtomicBool::new(false) });
+    let backing = Arc::new(FlakyBacking { files, fail_caller: AtomicBool::new(false), reads: AtomicUsize::new(0) });
+    let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
+    let mut raw = CodeSearchIndex::new();
+    let mut index = CodeSearchIndex::new();
+    for path in ["def.rs", "call.rs", "fallback.rs"] {
+        assert!(raw.upsert_file(path, &backing.files[path]));
+        assert!(index.upsert_file(path, &backing.files[path]));
+    }
+    assert!(index.seal_to_shard_in(&store, "zero-read", Some("repo")));
+    let shard = index.base.as_ref().unwrap().shard.clone();
+    let def = |name| raw.symbols_in("def.rs").iter().find(|s| s.name == name).unwrap().clone();
+    let symbol = &def("census_leaf");
+    let solo = def("solo_leaf");
+    let reported = super::SymbolGraph::default();
+    let full = |idx: &CodeSearchIndex| idx.caller_check_all("def.rs", &solo, &reported);
+    assert_eq!(full(&index), full(&raw));
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 0);
+    let check = |idx: &CodeSearchIndex| idx.caller_check("def.rs", symbol, &reported, |p| p != "fallback.rs");
+    assert_eq!(check(&index), check(&raw));
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 0);
+    let mut sibling = CodeSearchIndex::new();
+    sibling.base = Some(BaseLayer::new_pinned(Arc::new(shard), None));
+    assert_eq!(check(&sibling), check(&raw));
+    assert_eq!(sibling.caller_check_cache_stats(), (1, 0));
+    crate::clear_shared_caller_check_cache();
+    assert_eq!(check(&sibling), check(&raw));
+    assert_eq!(sibling.caller_check_cache_stats(), (1, 1));
+    let all = |idx: &CodeSearchIndex| idx.caller_check_all("def.rs", symbol, &reported);
+    assert_eq!(all(&index), all(&raw));
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 1);
+    assert!(sibling.remove_file("fallback.rs"));
+    assert_eq!(all(&sibling), check(&raw));
+    assert_eq!(sibling.caller_check_cache_stats(), (1, 2));
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 1);
+    sibling.set_external_content_store(&store, "repo");
+    let text = &backing.files["dirty.rs"];
+    assert!(raw.upsert_file("dirty.rs", text));
+    assert!(sibling.upsert_prepared(prepare_doc_with_sha256_compact(
+        "dirty.rs", Arc::from(text.as_str()), None, None, usize::MAX, true,
+    ).unwrap()));
+    assert_eq!(all(&sibling), check(&raw));
+    assert_eq!(sibling.caller_check_cache_stats(), (1, 3));
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn caller_check_never_caches_transient_external_content_read_failure() {
+    let files = BTreeMap::from([
+        ("src/def.rs".to_owned(), "pub fn flaky_target() {}\n".to_owned()),
+        // A macro forces source verification; clean records never consult the backing.
+        ("src/caller.rs".to_owned(), "fn run() { flaky_target(); dbg!(); }\n".to_owned()),
+    ]);
+    let backing = Arc::new(FlakyBacking { files: files.clone(), fail_caller: AtomicBool::new(false), reads: AtomicUsize::new(0) });
     let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
 
     let mut index = CodeSearchIndex::new();

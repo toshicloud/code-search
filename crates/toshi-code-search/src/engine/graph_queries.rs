@@ -1,6 +1,14 @@
 //! Call graph queries over both live layers.
 use super::*;
 
+static SHARED_CALLER_CHECK_CACHE: std::sync::LazyLock<Mutex<CallerCheckCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Drop memoized caller reports for all shared clean shards.
+pub fn clear_shared_caller_check_cache() {
+    *SHARED_CALLER_CHECK_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Default::default();
+}
+
 impl CodeSearchIndex {
     /// The call graph across the live base docs, where there is a base, and the delta.
     pub(super) fn graph_view<'a>(&'a self, names: &'a shard::scratch::TextSlots) -> graph::GraphView<'a> {
@@ -132,12 +140,22 @@ impl CodeSearchIndex {
                 Some(digest)
             }
         };
-        let key = CallerCheckCacheKey::new(path, symbol, reported, scope);
-        {
-            let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = cache.get(version, &key) {
-                return hit;
+        // A compiler-edge overlay can change dispatch without changing any document.
+        let open_id = self.base.as_ref().filter(|base| self.docs.is_empty() && edges.is_empty()
+            && base.live_doc_count() == base.shard.doc_count() as usize).map(|base| base.shard.open_id);
+        let (reports_cache, version) = if open_id.is_some() {
+            (&*SHARED_CALLER_CHECK_CACHE, 0)
+        } else {
+            (&self.caller_check_cache, version)
+        };
+        let key = CallerCheckCacheKey::new(open_id, path, symbol, reported, scope);
+        let hit = reports_cache.lock().unwrap_or_else(PoisonError::into_inner).get(version, &key);
+        if let Some(hit) = hit {
+            #[cfg(test)]
+            if open_id.is_some() {
+                self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).hits += 1;
             }
+            return hit;
         }
         let present = self.symbols_in(path).iter()
             .any(|s| s == symbol || (s.name == symbol.name && s.start_line == symbol.start_line));
@@ -177,15 +195,7 @@ impl CodeSearchIndex {
         }
         let mut targets = vec![(path, symbol, reported)];
         targets.extend(siblings.iter().map(|(p, s, g)| (*p, s, g)));
-        let docs = texts.iter().filter(|d| !d.unreadable).map(|d| {
-            let doc = self.find(d.path.as_str());
-            let facts = match doc {
-                Some(DocRef::Base(base, id)) => base.shard.mentions(id),
-                _ if self.base.is_some() => Some(&[][..]),
-                _ => None,
-            };
-            (d.path.as_str(), &*d.text, doc.and_then(DocRef::sha256), facts)
-        });
+        let docs = texts.iter().filter(|d| !d.unreadable).map(|d| d.scan());
         let (mut reports, parse_failed) = caller_check::census_with_hashes(
             graph, Some(&edges), &targets, &admitted, docs,
         );
@@ -193,9 +203,9 @@ impl CodeSearchIndex {
             reports[0].mark_unverified(Some(d.path.as_str().to_owned()), 0);
         }
         if !read_failed && !parse_failed {
-            let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut cache = reports_cache.lock().unwrap_or_else(PoisonError::into_inner);
             for ((p, s, g), result) in targets.iter().zip(&reports).skip(1) {
-                cache.insert(version, CallerCheckCacheKey::new(p, s, g, scope), result.clone());
+                cache.insert(version, CallerCheckCacheKey::new(open_id, p, s, g, scope), result.clone());
             }
             cache.insert(version, key, reports[0].clone());
         }
@@ -204,8 +214,9 @@ impl CodeSearchIndex {
 }
 
 impl CallerCheckCacheKey {
-    fn new(path: &str, symbol: &SymbolDef, reported: &SymbolGraph, scope: Option<[u8; 32]>) -> Self {
+    fn new(open_id: Option<u64>, path: &str, symbol: &SymbolDef, reported: &SymbolGraph, scope: Option<[u8; 32]>) -> Self {
         Self {
+            open_id,
             path: path.to_owned(),
             symbol_name: symbol.name.clone(),
             symbol_kind: symbol.kind,

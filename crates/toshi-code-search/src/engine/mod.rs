@@ -47,6 +47,7 @@ pub use caller_check::multilevel::{
 };
 pub use caller_check::{CallerCheckReport, FrontierReason, FrontierSite, clear_caller_parse_cache};
 pub use shard::content_cache::clear_shared_content_cache;
+pub use graph_queries::clear_shared_caller_check_cache;
 pub use ingest_guard::is_denied_secret_path;
 use compiler_edges::CompilerEdgeStore;
 pub use compiler_edges::{CompilerEdge, CompilerEdgeKind, EdgeSource};
@@ -309,6 +310,7 @@ const CALLER_CHECK_CACHE_MAX_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CallerCheckCacheKey {
+    open_id: Option<u64>,
     path: String,
     symbol_name: String,
     symbol_kind: SymbolKind,
@@ -358,8 +360,9 @@ impl CallerCheckCache {
             self.entries.clear();
             self.version = version;
         }
+        let limit = if key.open_id.is_some() { 256 } else { CALLER_CHECK_CACHE_MAX_ENTRIES };
         if !self.entries.contains_key(&key)
-            && self.entries.len() >= CALLER_CHECK_CACHE_MAX_ENTRIES
+            && self.entries.len() >= limit
             && let Some(victim) = self.entries.iter().min_by_key(|(_, (used, _))| *used).map(|(k, _)| k.clone())
         {
             self.entries.remove(&victim);

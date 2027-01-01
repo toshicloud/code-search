@@ -4,6 +4,18 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_open_id() -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        match NEXT.compare_exchange_weak(id, id.checked_add(1)?, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(id),
+            Err(current) => id = current,
+        }
+    }
+}
 
 use crate::sha256::sha256_bytes;
 
@@ -71,6 +83,7 @@ type SectionRanges = [(usize, usize); SECTIONS.len()];
 /// A shard opened over its bytes, every section's place checked and kept.
 #[derive(Clone)]
 pub struct ImmutableShard {
+    pub(in crate::engine) open_id: u64,
     bytes: ShardBytes,
     doc_count: usize,
     paths: Strings,
@@ -316,6 +329,7 @@ impl ImmutableShard {
             return None;
         }
         let mut shard = Self {
+            open_id: next_open_id()?,
             doc_count,
             paths,
             docs: docs.0,

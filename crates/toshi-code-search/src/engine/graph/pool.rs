@@ -140,14 +140,48 @@ impl SymPool {
     }
 
     /// The id of `s`, storing it when it is new.
-    pub(super) fn intern(&mut self, s: &str) -> SymId {
+    pub(crate) fn intern(&mut self, s: &str) -> SymId {
         if let Some(id) = self.lookup(s) {
             return id;
         }
+        self.insert_new(s)
+    }
+
+    fn table_len_for_insert(&self) -> usize {
+        if (self.count() + 1) * 10 > self.table.len() * 7 {
+            (self.table.len() * 2).max(16)
+        } else {
+            self.table.len()
+        }
+    }
+
+    /// The run builder must flush *before* growing the arena, including the
+    /// temporary overlap of both slot tables during a rehash.
+    pub(crate) fn intern_within(&mut self, s: &str, budget: usize) -> Option<SymId> {
+        if self.estimated_heap_bytes() > budget {
+            return None;
+        }
+        if let Some(id) = self.lookup(s) {
+            return Some(id);
+        }
+        let slots = self.table_len_for_insert();
+        let old = if slots != self.table.len() { self.table.capacity() } else { 0 };
+        let grow = |cap: usize, need: usize| if need > cap { need.max(cap * 2) } else { cap };
+        let bytes = grow(self.buf.capacity(), self.buf.len() + s.len());
+        let offsets = grow(self.offsets.capacity(), self.count() + 2);
+        if bytes + (offsets + slots + old) * size_of::<u32>() > budget {
+            return None;
+        }
+        self.buf.reserve_exact(bytes - self.buf.len());
+        self.offsets.reserve_exact(offsets - self.offsets.len());
+        Some(self.insert_new(s))
+    }
+
+    fn insert_new(&mut self, s: &str) -> SymId {
         let count = self.count();
-        if self.table.is_empty() || (count + 1) * 10 > self.table.len() * 7 {
-            let new_len = if self.table.is_empty() { 16 } else { self.table.len() * 2 };
-            self.grow_table(new_len);
+        let slots = self.table_len_for_insert();
+        if slots != self.table.len() {
+            self.grow_table(slots);
         }
         let id = SymId::new(u32::try_from(count + 1).expect("symbol count fits in u32")).expect("a count plus one is non-zero");
         if self.offsets.is_empty() {
@@ -201,7 +235,7 @@ impl SymPool {
     }
 
     /// Heap bytes held: the single buffer and the offset and hash tables around it.
-    pub(super) fn estimated_heap_bytes(&self) -> usize {
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
         self.buf.capacity() + self.offsets.capacity() * size_of::<u32>() + self.table.capacity() * size_of::<u32>()
     }
 
