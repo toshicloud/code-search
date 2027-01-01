@@ -1,10 +1,4 @@
-//! [`GraphView`]: one read of the call graph across a sealed base shard's [`SEC_GRAPH`] and the live delta
-//! [`CallGraph`]. The two are disjoint by path: replacing or removing a base file tombstones its doc, so a live base
-//! doc's records and the delta's never describe the same file, and a by-name lookup chains the live base hits with
-//! the delta's. Records keep their layer's ids; a [`FileH`] resolves them in the layer that holds them, so the
-//! scoring in the parent module reads both alike.
-//!
-//! [`SEC_GRAPH`]: super::super::shard::SEC_GRAPH
+//! A shared query view across the live base graph and disjoint delta records.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -212,9 +206,12 @@ impl<'a> GraphView<'a> {
         super::routes::shortest_route(self, from, to, max_depth, allow_path)
     }
 
-    /// The view over `base`'s live docs, where there is a base, and `delta`.
-    pub(crate) fn new(base: Option<&'a BaseLayer>, delta: &'a CallGraph) -> Self {
-        Self { base, delta, shard: base.map(|b| b.shard.graph()) }
+    pub(crate) fn delta_only(delta: &'a CallGraph) -> Self {
+        Self { base: None, delta, shard: None }
+    }
+
+    pub(crate) fn with_names(base: Option<&'a BaseLayer>, delta: &'a CallGraph, names: &'a super::super::shard::scratch::TextSlots) -> Self {
+        Self { base, delta, shard: base.map(|b| b.shard.graph(names)) }
     }
 
     /// `path`'s live base doc id and the base, where `path` is a live base doc with a graph entry.
@@ -745,11 +742,10 @@ impl<'a> DefRef<'a> {
     }
 }
 
-/// Base doc `doc`'s symbols as its [`SEC_GRAPH`] holds them, empty where it has no graph entry.
-///
-/// [`SEC_GRAPH`]: super::super::shard::SEC_GRAPH
+/// Resolve only the requested base file’s symbols.
 pub(crate) fn base_symbol_defs(base: &BaseLayer, doc: u32) -> Vec<SymbolDef> {
-    let shard = base.shard.graph();
+    let names = Default::default();
+    let shard = base.shard.graph(&names);
     if !shard.has_file_graph(doc) {
         return Vec::new();
     }
@@ -760,7 +756,7 @@ pub(crate) fn base_symbol_defs(base: &BaseLayer, doc: u32) -> Vec<SymbolDef> {
 #[cfg(test)]
 impl CallGraph {
     fn view_only(&self) -> GraphView<'_> {
-        GraphView::new(None, self)
+        GraphView::delta_only(self)
     }
 
     pub fn find_defs(&self, query: &str, allow_path: impl Fn(&str) -> bool) -> Vec<super::SymbolLocation> {

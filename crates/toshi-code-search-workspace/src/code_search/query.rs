@@ -228,26 +228,20 @@ impl WorkspaceCodeSearch {
         self.index
             .transitive_callees(rel, symbol, max_depth, cap, allow)
     }
-    /// Build history outside the shared index lock, carrying only the root and provider.
+    /// Build history outside the shared index lock, with the same repository lineage.
     pub fn cochange_prewarm_shell(&self) -> Option<Self> {
         if self.gitignore_unreadable {
             return None;
         }
         let provider = self.git_history.as_ref()?;
-        Some(
-            Self::new(&self.workspace_root)
-                .ok()?
-                .with_git_history(Arc::clone(provider)),
-        )
+        let mut shell = Self::new(&self.workspace_root).ok()?.with_git_history(Arc::clone(provider));
+        shell.shard_store.clone_from(&self.shard_store);
+        Some(shell)
     }
-    pub fn adopt_cochange(&mut self, built: Self) {
-        if !self.gitignore_unreadable
-            && self.git_history.is_some()
-            && built.workspace_root == self.workspace_root
-        {
-            self.cochange = built.cochange;
-        }
-    }
+
+    /// Prewarm now publishes directly to the shared cache. Kept for hosts
+    /// that hand the shell back after warming it outside the index lock.
+    pub fn adopt_cochange(&mut self, _built: Self) {}
     /// Warm the git co-change cache for HEAD so the first trace doesn't pay cold `git log`.
     pub fn prewarm_cochange(&self) {
         self.prewarm_cochange_readable(None);

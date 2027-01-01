@@ -9,8 +9,11 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 /// SHA-256 digest of `data` formatted as 64 lowercase hex digits.
 pub fn sha256_hex(data: &[u8]) -> String {
+    digest_hex(sha256_bytes(data))
+}
+
+pub(crate) fn digest_hex(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
     for byte in digest {
         out.push(HEX[usize::from(byte >> 4)] as char);

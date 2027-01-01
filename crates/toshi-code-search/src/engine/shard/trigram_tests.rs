@@ -138,7 +138,7 @@ fn fresh_and_strict_open_return_identical_records_and_candidates() {
 }
 
 #[test]
-fn tight_layout_inline_deltas_and_v3_rejection() {
+fn tight_layout_dense_bitsets_and_v3_rejection() {
     let raw = bytes(&["ABC", "abc", "def", "a"], |_| {});
     assert_eq!(u32_at(&raw, 8), Some(VERSION));
     assert_eq!(u32_at(&raw, 16), Some(9));
@@ -146,26 +146,26 @@ fn tight_layout_inline_deltas_and_v3_rejection() {
     assert!(edited(&raw, 8, &4u32.to_le_bytes()).is_none());
     assert!(edited(&raw, 8, &5u32.to_le_bytes()).is_none());
     let (off, len) = section(&raw);
-    assert_eq!(len, 40 + 36 + 2 + 8);
+    assert_eq!(len, 40 + 36 + 3 + 8);
     let s = &raw[off..off + len];
     assert_eq!(u32_at(s, 0), Some(3));
     assert_eq!(u32_at(s, 4), Some(1));
     for (at, value) in [
         (8, 40),
         (16, 76),
-        (24, 2),
-        (32, 78),
-        (44, 2),
-        (56, META_INLINE | (2 << 32) | 1),
-        (68, META_INLINE | 1),
-        (78, 0),
+        (24, 3),
+        (32, 79),
+        (44, FLAG_BITSET | 2),
+        (56, FLAG_BITSET | (1 << 32) | 1),
+        (68, FLAG_BITSET | (2 << 32) | 1),
+        (79, 0),
     ] {
         assert_eq!(u64_at(s, at), Some(value));
     }
     assert_eq!(u32_at(s, 40), Some(0x616263));
     assert_eq!(u32_at(s, 52), Some(tg("def")));
     assert_eq!(u32_at(s, 64), Some(exact_tg("ABC")));
-    assert_eq!(&s[76..78], &[0, 1]);
+    assert_eq!(&s[76..79], &[3, 4, 1]);
     let index = ImmutableShard::open(Arc::new(raw)).unwrap().clone();
     assert_eq!(index.trigram_section_len(), len);
     assert_eq!(index.trigram_entry_count(), 3);
@@ -279,7 +279,7 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
         (44, (2 << 32) | 2),
         (56, META_INLINE | 2),
         (56, META_INLINE | (3 << 32) | 1),
-        (78, 1 << 3),
+        (79, 1 << 3),
     ] {
         assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n}");
     }
@@ -287,10 +287,12 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
 
 #[test]
 fn malformed_postings_are_rejected_at_open() {
-    let raw = bytes(&["abc", "ABC", "def"], |_| {});
+    let mut texts = vec![""; 16];
+    texts[..3].copy_from_slice(&["abc", "ABC", "def"]);
+    let raw = bytes(&texts, |_| {});
     let (off, _) = section(&raw);
     let postings_off = usize_at(&raw, off + 16).unwrap();
-    for bad in [[0, 0], [1, 2], [3, 1], [0, 0x80], [0x80, 0x80]] {
+    for bad in [[0, 0], [1, 15], [16, 1], [0, 0x80], [0x80, 0x80]] {
         assert!(edited(&raw, off + postings_off, &bad).is_none(), "{bad:?}");
     }
 }
@@ -302,6 +304,50 @@ fn rejects_redirecting_abc_to_the_valid_def_postings() {
     let abc_meta = off + trigram::TRIGRAM_HEADER_LEN + 4;
     let def_meta = u64_at(&raw, abc_meta + ENTRY_LEN).unwrap();
     assert!(edited(&raw, abc_meta, &def_meta.to_le_bytes()).is_none());
+}
+
+#[test]
+fn dense_sparse_and_mixed_lists_match_exact_document_sets() {
+    for n in [0, 1, 7, 8, 9, 16, 64, 65, 1000] {
+        let texts: Vec<_> = (0..n).map(|i| {
+            let mut text = String::new();
+            if i % 2 == 0 { text.push_str("abc "); }
+            if i % 3 != 1 { text.push_str("def "); }
+            if i < n / 8 { text.push_str("ghi "); }
+            if i <= n / 8 { text.push_str("jkl "); }
+            text
+        }).collect();
+        let raw = bytes(&texts.iter().map(String::as_str).collect::<Vec<_>>(), |_| {});
+        let (off, _) = section(&raw);
+        let shard = ImmutableShard::open(Arc::new(raw.clone())).unwrap();
+        for i in 0..shard.trigram_entry_count() {
+            let at = off + trigram::TRIGRAM_HEADER_LEN + i * ENTRY_LEN;
+            let meta = u64_at(&raw, at + 4).unwrap();
+            let df = shard.trigram_df(u32_at(&raw, at).unwrap()) as usize;
+            assert_eq!(meta & FLAG_BITSET != 0, df > n / 8);
+        }
+        for keys in [&["abc", "def"][..], &["ghi", "abc"], &["jkl", "abc", "def"], &["ghi"], &["def"]] {
+            let expected: Vec<_> = texts.iter().enumerate()
+                .filter(|(_, s)| keys.iter().all(|word| s.contains(word)))
+                .map(|(i, _)| i as u32).collect();
+            let query = All(keys.iter().map(|key| tg(key)).collect());
+            assert_eq!(shard.trigram_candidates(&query), Some(expected), "{n} {keys:?}");
+        }
+    }
+}
+
+#[test]
+fn bitsets_reject_padding_bad_counts_and_mixed_flags() {
+    let raw = bytes(&["abc"; 9], |_| {});
+    let off = section(&raw).0;
+    let at = off + usize_at(&raw, off + 16).unwrap();
+    assert_eq!(&raw[at..at + 2], &[0xff, 1]);
+    for bad in [[0xff, 2], [0xfe, 1], [0xff, 0xff]] {
+        assert!(edited(&raw, at, &bad).is_none());
+    }
+    for bad in [FLAG_BITSET | 8, FLAG_BITSET | META_INLINE | 9, 9, FLAG_BITSET | (1 << 32) | 9] {
+        assert!(edited(&raw, off + 44, &bad.to_le_bytes()).is_none());
+    }
 }
 
 #[test]

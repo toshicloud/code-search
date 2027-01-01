@@ -53,7 +53,7 @@ fn cached_scores_match_direct_lookups_and_scope_decisions() {
     });
     g.upsert_file("app.ts", &source);
     g.upsert_file("lib.ts", &file(vec![function("new", None, 1)], vec![]));
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     for admit in [true, false] {
         let allow = |p: &str| admit || p != "gated.rs";
         let mut cache = ScoreCache::new(allow);
@@ -110,7 +110,7 @@ fn admitted_containers_and_type_defs_match_direct_receiver_checks() {
             function("parse", Some(owner), 1), function("emit", Some("shared"), 10), declaration,
         ], vec![]));
     }
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     for a in [true, false] {
         for b in [true, false] {
             let allow = |p: &str| (a && p == "a.rs") || (b && p == "b.rs");
@@ -145,7 +145,7 @@ fn external_counts_and_repeated_callees_match_direct_barrel_scores_and_check_eac
         g.upsert_file(path, &app);
     }
     g.upsert_file("barrel.ts", &barrel);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let locs: Vec<_> = graph.defs_named("parseDoc").collect();
     let run = g.test_def("app.ts", "run").unwrap();
     for admit_barrel in [true, false] {
@@ -212,7 +212,7 @@ fn generic_second_hop_checks_each_path_once() {
     }
     let count = Cell::new(0);
     let def = g.test_def("leaf.rs", "leaf").unwrap();
-    let report = GraphView::new(None, &g).transitive_callers("leaf.rs", &def, 2, 10, |path| {
+    let report = GraphView::delta_only(&g).transitive_callers("leaf.rs", &def, 2, 10, |path| {
         count.set(count.get() + 1);
         path != "use02.rs"
     });
@@ -239,7 +239,7 @@ fn callees_match_only_the_selected_containers() {
     let refs = vec![call("new", Some("A"), 2), call("parse", Some("B"), 3), call("new", Some("A"), 4)];
     g.upsert_file("app.rs", &file(vec![function("run", None, 1)], refs));
     let def = g.test_def("app.rs", "run").unwrap();
-    let graph = GraphView::new(None, &g).symbol_graph("app.rs", &def, GraphCaps::TRACE, |_| true);
+    let graph = GraphView::delta_only(&g).symbol_graph("app.rs", &def, GraphCaps::TRACE, |_| true);
     let edge = |path: &str, ty: &str, name: &str, line| GraphEdge {
         path: path.into(), line, symbol: Some(name.into()), container: Some(ty.into()), confidence: 88,
     };
@@ -264,7 +264,7 @@ fn chain(names: &[&str]) -> CallGraph {
 #[test]
 fn chain_follows_both_directions_and_checks_each_path_once() {
     let g = chain(&["a", "b", "c", "d", "e"]);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let a = g.test_def("a.rs", "a").unwrap();
     let e = g.test_def("e.rs", "e").unwrap();
     let calls = Cell::new(0);
@@ -294,7 +294,7 @@ fn chain_follows_both_directions_and_checks_each_path_once() {
 #[test]
 fn twelve_hops_stop_at_ten_in_both_directions() {
     let g = chain(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"]);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let a = g.test_def("a.rs", "a").unwrap();
     let m = g.test_def("m.rs", "m").unwrap();
     let up = graph.transitive_callers("m.rs", &m, 20, 1, |_| true);
@@ -309,7 +309,7 @@ fn two_and_three_node_cycles_never_revisit_a_definition() {
     for names in [&["a", "b"][..], &["a", "b", "c"]] {
         let mut g = chain(names);
         node(&mut g, names.last().unwrap(), &["a"]);
-        let graph = GraphView::new(None, &g);
+        let graph = GraphView::delta_only(&g);
         let a = g.test_def("a.rs", "a").unwrap();
         let up = graph.transitive_callers("a.rs", &a, 10, 10, |_| true);
         let down = graph.transitive_callees("a.rs", &a, 10, 10, |_| true);
@@ -325,7 +325,7 @@ fn diamond_expands_the_first_ranked_branch_once() {
     node(&mut g, "right", &["leaf"]);
     node(&mut g, "left", &["leaf"]);
     node(&mut g, "leaf", &[]);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let top = g.test_def("top.rs", "top").unwrap();
     let leaf = g.test_def("leaf.rs", "leaf").unwrap();
     let up = graph.transitive_callers("leaf.rs", &leaf, 10, 10, |_| true);
@@ -340,7 +340,7 @@ fn diamond_expands_the_first_ranked_branch_once() {
 #[test]
 fn blocked_middle_hides_both_sides_of_the_chain() {
     let g = chain(&["a", "b", "c", "d", "e"]);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let a = g.test_def("a.rs", "a").unwrap();
     let e = g.test_def("e.rs", "e").unwrap();
     let allow = |path: &str| path != "c.rs";
@@ -356,7 +356,7 @@ fn test_symbols_are_leaves_in_both_directions() {
     let mut test = function("c", None, 1);
     test.is_test = true;
     g.upsert_file("c.rs", &file(vec![test], vec![call("d", None, 2)]));
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let a = g.test_def("a.rs", "a").unwrap();
     let e = g.test_def("e.rs", "e").unwrap();
     let up = graph.transitive_callers("e.rs", &e, 10, 10, |_| true);
@@ -393,7 +393,7 @@ fn two_hop_callers_expand_every_spoke_but_deeper_walks_bound_the_frontier() {
     // Cross both the frontier limit and, on the larger hub, the total visit limit.
     for width in [26, 260] {
         let g = hub(width, 1);
-        let graph = GraphView::new(None, &g);
+        let graph = GraphView::delta_only(&g);
         let root = g.test_def("hub.rs", "hub").unwrap();
         let shallow = graph.transitive_callers("hub.rs", &root, 2, 30, |_| true);
         assert_eq!(shallow.callers.iter().filter(|e| e.depth == 2).count(), width.min(30));
@@ -410,7 +410,7 @@ fn two_hop_callers_expand_every_spoke_but_deeper_walks_bound_the_frontier() {
 #[test]
 fn only_the_best_twenty_four_spokes_expand_and_caps_apply_per_depth() {
     let g = hub(25, 1);
-    let graph = GraphView::new(None, &g);
+    let graph = GraphView::delta_only(&g);
     let hub = g.test_def("hub.rs", "hub").unwrap();
     let up = graph.transitive_callers("hub.rs", &hub, 4, 25, |_| true);
     let down = graph.transitive_callees("hub.rs", &hub, 4, 25, |_| true);
@@ -427,7 +427,7 @@ fn only_the_best_twenty_four_spokes_expand_and_caps_apply_per_depth() {
 fn deep_visits_count_the_root_but_direct_hubs_are_never_cut_early() {
     for (width, leaves, total) in [(24, 12, 255), (270, 0, 270)] {
         let g = hub(width, leaves);
-        let graph = GraphView::new(None, &g);
+        let graph = GraphView::delta_only(&g);
         let hub = g.test_def("hub.rs", "hub").unwrap();
         let up = graph.transitive_callers("hub.rs", &hub, 10, 1, |_| true);
         let down = graph.transitive_callees("hub.rs", &hub, 10, 1, |_| true);

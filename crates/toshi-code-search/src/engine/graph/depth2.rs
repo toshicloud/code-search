@@ -19,7 +19,7 @@ impl crate::engine::CodeSearchIndex {
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut files: Vec<_> = self
-            .graph_view()
+            .graph_view(&Default::default())
             .defs_named(name)
             .filter(|d| d.sym.kind == SymbolKind::Impl && allow_path(d.path))
             .map(|d| d.path.to_owned())

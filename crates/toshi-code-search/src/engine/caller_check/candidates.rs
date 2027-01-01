@@ -251,8 +251,9 @@ impl CodeSearchIndex {
     ) -> CandidateRefs<'_> {
         let mut matched_keys = HashSet::new();
         let mut all_allowed = false;
+        let scratch = Default::default();
         let Aliases { names, paths: alias_paths, .. } = alias_names(
-            self.graph_view(),
+            self.graph_view(&scratch),
             &symbol.name,
             |frontier| {
                 let mut paths = HashSet::new();
@@ -309,7 +310,7 @@ fn base_docs_with_token(base: &BaseLayer, token: &str) -> HashSet<u32> {
     let mut found = HashSet::new();
     if let Some(term) = base.shard.lookup_term(token) {
         for field in [FIELD_BODY, FIELD_PROD_SYMBOL, FIELD_TEST_SYMBOL] {
-            found.extend(base.live_postings(field, term).into_iter().map(|(id, _)| id));
+            found.extend(base.live_postings(field, term).map(|(id, _)| id));
         }
     }
     found

@@ -138,7 +138,7 @@ fn a_hierarchy_too_deep_to_walk_whole_proves_nothing() {
     let text = chain(81);
     let index = indexed(&[("a.ts", &text)]);
     let above = |index: &CodeSearchIndex| {
-        let names = index.graph_view().supertype_names(None, "C0", &|_| true);
+        let names = index.graph_view(&Default::default()).supertype_names(None, "C0", &|_| true);
         (names.may_include("C1"), names.may_include("Unrelated"))
     };
     assert_eq!(above(&index), (true, true), "past the cap any type may be above it");
@@ -162,7 +162,7 @@ fn a_supertype_of_too_many_declarations_is_looked_into_only_so_far_and_proves_no
         text.extend((0..bases).map(|i| format!("function f{i}() {{ class Base {{ {body} }} }}\n")));
         let index = indexed(&[("a.ts", &text)]);
         let go = def(&index, "a.ts", "Foo::go");
-        let open = index.graph_view().seams(None, "a.ts", &go, &|_| true).is_open();
+        let open = index.graph_view(&Default::default()).seams(None, "a.ts", &go, &|_| true).is_open();
         (open, index.trait_dispatch("a.ts", &go, GraphCaps::TRACE, |_| true).len())
     };
     // With no `go` of their own, only the ones left unread leave it open.

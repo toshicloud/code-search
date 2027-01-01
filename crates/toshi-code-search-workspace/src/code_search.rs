@@ -40,6 +40,7 @@ use crate::parse_cache::{MerkleManifest, ParseBlobStore, content_hash_hex};
 
 mod cache;
 mod cochange;
+pub use cochange::clear_cochange_cache;
 mod denied_cache;
 mod query;
 pub mod trigram_grep;
@@ -168,8 +169,7 @@ pub struct WorkspaceCodeSearch {
     pub(super) max_indexed_bytes: usize,
     /// The last walk stopped at a limit ([`IndexStats::capped`]), so what it indexed is only part of what it walked.
     pub(super) last_walk_capped: bool,
-    /// The relative paths in `index`, which can't list them itself.
-    files: BTreeSet<String>,
+
     /// The relative paths the last walk found leading somewhere else; nothing at or below them is taken.
     escaped: BTreeSet<String>,
     /// Keep old rules and suspend indexing until the changed root `.gitignore` can be read or is deleted.
@@ -197,7 +197,6 @@ pub struct WorkspaceCodeSearch {
     /// Where this index keeps its immutable base shards, by key.
     pub(crate) shard_store: Option<Arc<dyn crate::shard_store::IndexShardStore>>,
     pub(crate) git_history: Option<Arc<dyn crate::git_history::GitHistoryProvider>>,
-    pub(crate) cochange: cochange::CochangeCache,
     /// The [`sandbox_fs::policy_partition`] of the policy the last full walk ran under: what it saves and reopens is
     /// kept apart from every other policy's.
     partition: Option<String>,
@@ -229,7 +228,6 @@ impl WorkspaceCodeSearch {
             max_indexed_files: DEFAULT_MAX_INDEXED_FILES,
             max_indexed_bytes: DEFAULT_MAX_INDEXED_BYTES,
             last_walk_capped: false,
-            files: BTreeSet::new(),
             escaped: BTreeSet::new(),
             gitignore_unreadable: false,
             workspace_indexed: false,
@@ -245,7 +243,6 @@ impl WorkspaceCodeSearch {
             denied_cache: denied_cache::DeniedSetCache::default(),
             shard_store: None,
             git_history: None,
-            cochange: cochange::CochangeCache::default(),
             partition: None,
         })
     }
@@ -260,17 +257,14 @@ impl WorkspaceCodeSearch {
 
     /// The bytes of text the index holds now, counted live, so no edit, removal or merge leaves it stale.
     pub fn indexed_bytes(&self) -> usize {
-        self.files
-            .iter()
-            .filter_map(|rel| self.index.file_raw_len(rel))
-            .sum()
+        self.index.indexed_bytes()
     }
 
     /// Approximate heap bytes: the index's own count plus the path strings this workspace keeps beside it.
     /// A fresh workspace computes `0`; an emptied one still counts the heap its index retains.
     pub fn estimated_heap_bytes(&self) -> usize {
         let mut total = self.index.estimated_heap_bytes();
-        for set in [&self.files, &self.escaped, &self.indexed_subtrees] {
+        for set in [&self.escaped, &self.indexed_subtrees] {
             total = total.saturating_add(
                 set.iter()
                     .map(|s| s.capacity())
@@ -335,7 +329,6 @@ impl WorkspaceCodeSearch {
     /// Clear all indexed state so the next search re-walks the workspace from scratch.
     pub fn reset(&mut self) {
         self.index = empty_index(self.max_file_bytes);
-        self.files.clear();
         self.escaped.clear();
         self.gitignore.clear();
         self.gitignore_from_file = false;
@@ -438,10 +431,10 @@ impl WorkspaceCodeSearch {
             self.gitignore.adopt_root(&mut built.gitignore);
             self.gitignore_from_file = built.gitignore_from_file;
             let ignored: Vec<String> = self
-                .files
-                .iter()
+                .index
+                .live_paths()
                 .filter(|rel| self.ignored(rel, false))
-                .cloned()
+                .map(str::to_owned)
                 .collect();
             // A concurrent walk with older rules must not restore a file we drop here.
             if !ignored.is_empty() {
@@ -458,10 +451,10 @@ impl WorkspaceCodeSearch {
         }
         self.gitignore.merge_nested_under(prefix, built.gitignore);
         let stale: Vec<String> = self
-            .files
-            .iter()
-            .filter(|rel| is_same_or_descendant(rel, prefix) && !built.files.contains(*rel))
-            .cloned()
+            .index
+            .live_paths()
+            .filter(|rel| is_same_or_descendant(rel, prefix) && !built.index.has_file(rel))
+            .map(str::to_owned)
             .collect();
         for rel in stale {
             self.drop_file(&rel);
@@ -470,13 +463,12 @@ impl WorkspaceCodeSearch {
             .retain(|rel| !is_same_or_descendant(rel, prefix) || built.escaped.contains(rel));
         self.escaped.extend(built.escaped);
         let mut merge_capped = false;
-        if self.files.is_empty() {
+        if self.index.is_empty() {
             // Nothing held: the walk's index is taken whole, with nothing parsed again.
             self.index = built.index;
-            self.files = built.files;
         } else {
             let mut current_bytes = self.indexed_bytes();
-            for rel in &built.files {
+            for rel in built.index.sorted_paths() {
                 if built
                     .index
                     .file_sha256_bytes(rel)
@@ -487,14 +479,14 @@ impl WorkspaceCodeSearch {
                 if let Some(content) = built.index.file_content_arc(rel) {
                     let old_bytes = self.index.file_raw_len(rel).unwrap_or(0);
                     let kept_bytes = current_bytes.saturating_sub(old_bytes);
-                    if (!self.files.contains(rel) && self.files.len() >= self.max_indexed_files)
+                    if (!self.index.has_file(rel) && self.index.len() >= self.max_indexed_files)
                         || kept_bytes.saturating_add(content.len()) > self.max_indexed_bytes
                     {
                         // Past a limit: what is left of `built` stays out, so `prefix` is not covered below.
                         merge_capped = true;
                         break;
                     }
-                    self.insert(rel.clone(), &content, None);
+                    self.insert(rel.to_owned(), &content, None);
                     current_bytes = kept_bytes.saturating_add(content.len());
                 }
             }
@@ -541,10 +533,10 @@ impl WorkspaceCodeSearch {
         // Files the old rules left out may be taken now: no subtree is whole until walked again.
         self.indexed_subtrees.clear();
         let ignored: Vec<String> = self
-            .files
-            .iter()
+            .index
+            .live_paths()
             .filter(|rel| self.ignored(rel, false))
-            .cloned()
+            .map(str::to_owned)
             .collect();
         for rel in ignored {
             self.drop_file(&rel);
@@ -591,10 +583,10 @@ impl WorkspaceCodeSearch {
         } else if let Some(dir_rel) = rel.strip_suffix("/.gitignore") {
             self.gitignore.set_nested(dir_rel, content)?;
             let ignored: Vec<String> = self
-                .files
-                .iter()
+                .index
+                .live_paths()
                 .filter(|f| is_same_or_descendant(f, dir_rel) && self.ignored(f, false))
-                .cloned()
+                .map(str::to_owned)
                 .collect();
             for f in ignored {
                 self.drop_file(&f);
@@ -754,18 +746,16 @@ impl WorkspaceCodeSearch {
         let Some(store) = self.parse_cache.clone() else {
             return;
         };
-        let entries = self.files.iter().filter_map(|rel| {
+        let entries = self.index.live_paths().filter_map(|rel| {
             let hash = self
                 .index
-                .file_sha256(rel)
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .map(str::to_owned)
+                .file_sha256_hex(rel)
                 .or_else(|| {
                     self.index
                         .file_content(rel)
                         .map(|c| content_hash_hex(c.as_bytes()))
                 })?;
-            Some((rel.clone(), hash))
+            Some((rel.to_owned(), hash))
         });
         let manifest = MerkleManifest::from_entries(entries);
         store.save_manifest(
@@ -780,7 +770,6 @@ impl WorkspaceCodeSearch {
 
     fn drop_file(&mut self, rel: &str) -> bool {
         self.touch();
-        self.files.remove(rel);
         self.index.remove_file(rel)
     }
 }

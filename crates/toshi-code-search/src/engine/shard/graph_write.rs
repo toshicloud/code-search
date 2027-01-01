@@ -4,8 +4,7 @@
 //! as [`SEC_TERMS`] is and named by a 1-based id (`0` is none), so the writer takes strings and can be fed a base
 //! shard's graph and a live [`super::super::graph::CallGraph`] alike. Each part, every integer little-endian:
 //!
-//! - The pool: `count: u32, table_len: u32, buf_len: u32`, `offsets: [u32; count + 1]`, the FNV-1a probe table of
-//!   ids, the UTF-8 strings.
+//! - The pool: front-coded UTF-8 names with one restart offset per 16 strings.
 //! - `has_graph: [u8; ceil(doc_count / 8)]`: bit `doc % 8` of byte `doc / 8` set where the doc has a graph entry,
 //!   an AST file with nothing in it too; a doc without one holds no records.
 //! - Per symbols, imports and refs: byte offsets by doc, then non-empty lists with a count, skip table and
@@ -17,7 +16,8 @@ use std::collections::HashMap;
 
 use super::super::graph::{REF_LINE_BITS, REF_LINE_MASK};
 use super::super::symbols::SymbolKind;
-use super::write::{terms_section, to_u32};
+use super::front::terms_section;
+use super::write::to_u32;
 use super::*;
 
 /// A definition with its strings, before interning.

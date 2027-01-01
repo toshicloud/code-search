@@ -253,7 +253,8 @@ fn fixture() -> (BaseLayer, CodeSearchIndex, CompilerEdgeStore) {
 #[test]
 fn symbol_graph_merges_live_base_and_delta_routes_tests_and_upgrades_ast_sites_within_caps() {
     let (base, index, delta) = fixture();
-    let view = GraphView::new(Some(&base), &index.graph);
+    let names = Default::default();
+    let view = GraphView::with_names(Some(&base), &index.graph, &names);
     let mut graph = SymbolGraph::default();
     graph.callers.push(GraphEdge { path: "base.rs".into(), line: 8, symbol: None, container: None, confidence: 40 });
     merge_symbol_graph(&view, &delta, "root.rs", &root(), GraphCaps::TRACE, &|p| p != "hidden.rs", &mut graph);
@@ -282,7 +283,8 @@ fn transitive_callers_joins_live_shard_delta_and_ast_in_both_directions() {
         CompilerEdge { callee_line: 2, ..call("ancestor.rs", "ancestor", 4, "ast.rs", "ast_caller") },
         call("leaf.rs", "parent", 3, "delta.rs", "warm"),
     ]);
-    let view = GraphView::new(Some(&base), &index.graph);
+    let names = Default::default();
+    let view = GraphView::with_names(Some(&base), &index.graph, &names);
     let allow = |p: &str| p != "hidden.rs";
     let mut report = TransitiveCallersReport::default();
     merge_transitive_callers(&view, &delta, "root.rs", &root(), 2, 20, &allow, &mut report);

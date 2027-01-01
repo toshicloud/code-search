@@ -137,12 +137,9 @@ impl BaseLayer {
     }
 
     /// The live `(base id, tf)` postings of shard term `term` in `field`, ascending.
-    pub(super) fn live_postings(&self, field: usize, term: u32) -> Vec<(u32, u32)> {
-        let mut postings = self.shard.postings(field, term).unwrap_or_default();
-        if self.tombstoned_count > 0 {
-            postings.retain(|&(id, _)| !self.is_tombstoned(id));
-        }
-        postings
+    pub(super) fn live_postings(&self, field: usize, term: u32) -> impl Iterator<Item = (u32, u32)> + Clone {
+        self.shard.postings(field, term).unwrap_or_default()
+            .filter(|&(id, _)| self.tombstoned_count == 0 || !self.is_tombstoned(id))
     }
 
     /// Base doc `id`'s symbols, read on demand from the shard (fallback symbols, else call graph section),
@@ -282,14 +279,7 @@ struct OverlayTerm {
     concept: usize,
 }
 
-/// A live base doc's text and symbols, copied out for a shard sealed over a base.
-struct BaseCopy<'a> {
-    id: u32,
-    record: ShardDoc<'a>,
-    content: Cow<'a, str>,
-    symbols: Vec<SymbolDef>,
-    tests: Vec<bool>,
-}
+mod seal;
 
 impl CodeSearchIndex {
     /// The live doc at `path`: the delta's, else the base's.
@@ -387,7 +377,8 @@ impl CodeSearchIndex {
         scores.retain(|&key, score| {
             *score > 0.0 && score.is_finite() && self.key_doc(key).is_some_and(|doc| allow_path(doc.path()))
         });
-        let view = self.graph_view();
+        let names = Default::default();
+        let view = self.graph_view(&names);
         let asked = asked.or(DocClass::asked_by_query(query, wants_tests));
         // The symbols the query names whole that hand-written code defines, and the lower-ranked docs defining any.
         let mut handwritten: HashSet<String> = HashSet::new();
@@ -547,17 +538,22 @@ impl CodeSearchIndex {
                 index.postings_iter().filter(|(id, _)| wanted.contains(id)).collect()
             };
             for term in &terms {
-                let base_postings = term.base.map(|id| base.live_postings(field, id)).unwrap_or_default();
+                let base_postings = term.base.into_iter().flat_map(|id| base.live_postings(field, id));
                 let delta_postings = term.delta.and_then(|id| delta.get(&id).copied()).unwrap_or(&[]);
-                if base_postings.is_empty() && delta_postings.is_empty() {
+                let base_df = if base.tombstoned_count == 0 {
+                    term.base.and_then(|id| base.shard.doc_freq(field, id)).unwrap_or(0) as usize
+                } else {
+                    base_postings.clone().count()
+                };
+                if base_df == 0 && delta_postings.is_empty() {
                     continue;
                 }
-                let df = (base_postings.len() + delta_postings.len()) as f64;
+                let df = (base_df + delta_postings.len()) as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                 if idf <= 0.0 {
                     continue;
                 }
-                let from_base = base_postings.iter().map(|&(id, tf)| {
+                let from_base = base_postings.map(|(id, tf)| {
                     let record = base.shard.doc(id);
                     (base_key(id), tf, record.map_or(0, |r| r.field_lens[field]), record.is_some_and(|r| r.is_test_file))
                 });
@@ -618,16 +614,15 @@ impl CodeSearchIndex {
                 return false;
             };
             // Persist raw bytes first so a failing store leaves the live index intact, then drop
-            // the serialized buffer and unsealed maps BEFORE inflating the newly sealed shard.
+            // the serialized buffer before validating the newly sealed shard.
             let Some(stored) = store.store_shard(key, &bytes) else {
                 return false;
             };
             drop(bytes);
-            self.base = None;
-            self.clear_unsealed_state();
             let Some(opened) = ImmutableShard::open_fresh(stored).filter(usable).map(Arc::new) else {
                 return false;
             };
+            self.clear_unsealed_state();
             store.cache_opened_shard(key, &opened);
             opened
         };
@@ -779,102 +774,6 @@ impl CodeSearchIndex {
         true
     }
 
-    /// Every live doc of both layers as one shard's bytes. The delta's terms keep their ids and its docs theirs;
-    /// a live base doc is named past every delta id, and a base term the delta lacks takes the next id.
-    fn live_shard_bytes(&self, external_content: bool) -> Option<Vec<u8>> {
-        let offset = self.next_doc_id;
-        let mut terms: Vec<&str> = (0..self.interner.count()).map(|id| self.interner.term_str(id as TermId)).collect();
-        let mut owned: [HashMap<TermId, Vec<(u32, u32)>>; FIELD_COUNT] = Default::default();
-        let mut copies = Vec::new();
-        if let Some(base) = &self.base {
-            offset.checked_add(base.shard.doc_count())?;
-            for id in base.live_ids() {
-                let (symbols, tests) = base.shard.fallback_symbols(id)?;
-                copies.push(BaseCopy { id, record: base.shard.doc(id)?, content: base.shard.content(id)?, symbols, tests });
-            }
-            for term in 0..base.shard.term_count() {
-                let text = base.shard.term(term)?;
-                let id = match self.interner.lookup(text) {
-                    Some(id) => id,
-                    None => {
-                        terms.push(text);
-                        (terms.len() - 1) as TermId
-                    }
-                };
-                for (field, postings) in owned.iter_mut().enumerate() {
-                    let live = base.live_postings(field, term);
-                    if !live.is_empty() {
-                        postings.insert(id, live.into_iter().map(|(doc, tf)| (offset + doc, tf)).collect());
-                    }
-                }
-            }
-        }
-        let fields = self.scored_fields();
-        for (postings, (index, ..)) in owned.iter_mut().zip(&fields) {
-            for (term, slice) in index.postings_iter() {
-                if let Some(merged) = postings.get_mut(&term) {
-                    merged.extend_from_slice(slice);
-                }
-            }
-        }
-        let field_inputs: [ShardFieldInput<'_>; FIELD_COUNT] = std::array::from_fn(|field| {
-            let index = fields[field].0;
-            let (base_tokens, base_docs) = self.base.as_ref().map_or((0, 0), |b| b.live_field_stats(field));
-            let mut postings: Vec<(u32, &[(u32, u32)])> = owned[field].iter().map(|(&t, v)| (t, v.as_slice())).collect();
-            postings.extend(index.postings_iter().filter(|(t, _)| !owned[field].contains_key(t)));
-            ShardFieldInput { total_tokens: base_tokens + index.total_tokens(), doc_count: base_docs + index.doc_count(), postings }
-        });
-        let mut docs = Vec::with_capacity(self.docs.len() + copies.len());
-        for (&doc_id, doc) in &self.docs {
-            let (content, raw_len, content_deflated) = doc.content.raw_or_deflate();
-            docs.push(ShardDocInput {
-                doc_id,
-                path: &doc.path,
-                content,
-                raw_len,
-                content_deflated,
-                precomputed_trigrams: doc.trigrams.as_input(),
-                sha256: doc.sha256,
-                sha256_ascii: if doc.sha256.is_none() { DocRef::Delta(doc).sha256_text_borrowed() } else { None },
-                total_lines: doc.total_lines,
-                field_lens: [doc.prod_symbol_len, doc.test_symbol_len, doc.path_len, doc.doc_header_len, doc.body_len],
-                is_test_file: doc.is_test_file,
-                body_truncated: doc.body_truncated,
-                class: doc.class,
-                fallback_symbols: &doc.fallback_symbols,
-                fallback_symbol_is_test: &doc.fallback_symbol_is_test,
-            });
-        }
-        let base = self.base.as_ref();
-        for copy in &copies {
-            docs.push(ShardDocInput {
-                doc_id: offset + copy.id,
-                path: base.map_or("", |b| b.path(copy.id)),
-                content: copy.content.as_bytes(),
-                raw_len: copy.content.len(),
-                content_deflated: false,
-                precomputed_trigrams: None,
-                sha256: copy.record.sha256,
-                sha256_ascii: copy.record.sha256_ascii,
-                total_lines: copy.record.total_lines,
-                field_lens: copy.record.field_lens,
-                is_test_file: copy.record.is_test_file,
-                body_truncated: copy.record.body_truncated,
-                class: copy.record.class,
-                fallback_symbols: &copy.symbols,
-                fallback_symbol_is_test: &copy.tests,
-            });
-        }
-        let paths = &self.path_to_id;
-        let graph = self.graph_view().shard_input(offset, |path| paths.get(path).copied())?;
-        let compiler_edges = self.encode_live_compiler_edges().ok()?;
-        let input = ShardInput { docs, terms, fields: field_inputs, graph };
-        if external_content {
-            write_shard_file_sliced(&input, &compiler_edges).ok()
-        } else {
-            write_shard_with_compiler_edges(&input, &compiler_edges).ok()
-        }
-    }
 }
 
 /// Whether `shard` holds any document whose path is denied by ingest secret policy.

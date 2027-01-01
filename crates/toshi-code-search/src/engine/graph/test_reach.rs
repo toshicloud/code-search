@@ -199,7 +199,7 @@ impl CodeSearchIndex {
 
     /// How many admitted sites name `name`, counted up to `cap`: a cheap bound on how widely it is called.
     fn naming_sites(&self, name: &str, cap: usize, allow_path: &impl Fn(&str) -> bool) -> usize {
-        self.graph_view().refs_named(name).filter(|g| allow_path(g.path)).take(cap).count()
+        self.graph_view(&Default::default()).refs_named(name).filter(|g| allow_path(g.path)).take(cap).count()
     }
 
     /// The test files, at most `cap` and the closest package's first, that by name and place are `path`'s own:
