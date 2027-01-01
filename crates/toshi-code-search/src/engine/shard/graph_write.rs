@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use super::super::graph::{REF_LINE_BITS, REF_LINE_MASK};
+use super::super::graph::{REF_LINE_BITS, REF_LINE_MASK, ShardFileRefs, ShardSites};
 use super::super::symbols::SymbolKind;
 use super::front::terms_section;
 use super::write::to_u32;
@@ -54,11 +54,13 @@ pub(crate) struct GraphRefInput<'a> {
 }
 
 /// What one doc, named by its live doc id, contributes to the graph; present even where every list is empty.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ShardGraphFileInput<'a> {
     pub(crate) doc_id: u32,
     pub(crate) symbols: Vec<GraphSymbolInput<'a>>,
     pub(crate) imports: Vec<GraphImportInput<'a>>,
+    pub(crate) compact: Option<ShardFileRefs<'a>>,
+    #[cfg(test)]
     pub(crate) refs: Vec<GraphRefInput<'a>>,
 }
 
@@ -89,17 +91,48 @@ pub(crate) struct GraphReexportInput<'a> {
 }
 
 /// The whole graph a shard holds: the files that have one, in any order, and the three by-name indexes.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ShardGraphInput<'a> {
     pub(crate) files: Vec<ShardGraphFileInput<'a>>,
     pub(crate) defs: Vec<GraphDefInput<'a>>,
+    pub(crate) sites: Option<ShardSites<'a>>,
+    #[cfg(test)]
     pub(crate) refs: Vec<GraphRefSiteInput<'a>>,
     pub(crate) reexports: Vec<GraphReexportInput<'a>>,
+}
+
+impl<'a> ShardGraphFileInput<'a> {
+    fn ref_count(&self) -> usize {
+        #[cfg(test)]
+        if self.compact.is_none() {
+            return self.refs.len();
+        }
+        self.compact.map_or(0, ShardFileRefs::len)
+    }
+
+    fn references(&self) -> impl Iterator<Item = GraphRefInput<'a>> {
+        let refs = self.compact.into_iter().flat_map(ShardFileRefs::iter);
+        #[cfg(test)]
+        let refs = refs.chain(self.refs.iter().copied());
+        refs
+    }
+}
+
+impl<'a> ShardGraphInput<'a> {
+    fn visit_sites(&self, mut emit: impl FnMut(GraphRefSiteInput<'a>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        if let Some(sites) = &self.sites {
+            sites.visit(&mut emit)?;
+        }
+        #[cfg(test)]
+        self.refs.iter().copied().try_for_each(emit)?;
+        Ok(())
+    }
 }
 
 /// The section's strings by 1-based id, each stored once.
 struct Pool<'a> {
     ids: HashMap<&'a str, u32>,
+    site_count: usize,
     strings: Vec<&'a str>,
 }
 
@@ -118,7 +151,7 @@ impl<'a> Pool<'a> {
                 add(i.imported_name);
                 add(i.module_path);
             }
-            for r in &file.refs {
+            for r in file.references() {
                 add(r.target_name);
                 r.receiver.into_iter().for_each(&mut add);
             }
@@ -126,10 +159,13 @@ impl<'a> Pool<'a> {
         for d in &graph.defs {
             add(d.name);
         }
-        for site in &graph.refs {
+        let mut site_count = 0;
+        graph.visit_sites(|site| {
+            site_count += 1;
             add(site.name);
             site.receiver.into_iter().chain(site.import_module_path).for_each(&mut add);
-        }
+            Ok(())
+        })?;
         for export in &graph.reexports {
             add(export.name);
         }
@@ -138,7 +174,7 @@ impl<'a> Pool<'a> {
         for (idx, &text) in strings.iter().enumerate() {
             ids.insert(text, to_u32(idx + 1, "too many graph strings")?);
         }
-        Ok(Self { ids, strings })
+        Ok(Self { ids, strings, site_count })
     }
 
     fn id(&self, text: &str) -> Result<u32, &'static str> {
@@ -221,9 +257,9 @@ fn write_imports<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, imports: &[GraphImportI
 }
 
 fn write_refs<'a>(out: &mut Vec<u8>, pool: &Pool<'a>, file: &ShardGraphFileInput<'a>) -> Result<(), &'static str> {
-    let mut skips = Skips::begin(out, file.refs.len(), 12)?;
+    let mut skips = Skips::begin(out, file.ref_count(), 12)?;
     let (mut prev_line, mut prev_enc) = (0, NO_ENCLOSING);
-    for (idx, r) in file.refs.iter().enumerate() {
+    for (idx, r) in file.references().enumerate() {
         skips.record(out, idx, &[prev_line, prev_enc])?;
         if r.enclosing_idx.is_some_and(|idx| idx as usize >= file.symbols.len()) {
             return Err("enclosing symbol past its file");
@@ -290,14 +326,15 @@ pub(super) fn graph_section(
         }
         defs.push((pool.id(d.name)?, base, d.sym_idx, [0; 2]));
     }
-    let mut sites = Vec::with_capacity(graph.refs.len());
-    for r in &graph.refs {
+    let mut sites = Vec::with_capacity(pool.site_count);
+    graph.visit_sites(|r| {
         let (base, file) = file_of(r.doc_id)?;
-        if r.ref_idx as usize >= file.refs.len() {
+        if r.ref_idx as usize >= file.ref_count() {
             return Err("reference site past its file");
         }
         sites.push((pool.id(r.name)?, base, r.ref_idx, [pool.opt(r.receiver)?, pool.opt(r.import_module_path)?]));
-    }
+        Ok(())
+    })?;
     let mut reexports = Vec::with_capacity(graph.reexports.len());
     for r in &graph.reexports {
         let (base, file) = file_of(r.doc_id)?;

@@ -55,7 +55,7 @@ use module::{
     ImportView, ModuleEvidence, is_js_ts_path, is_plain_name, is_relative_module, module_matches, parent,
     resolve_ref_in, starts_upper,
 };
-pub(crate) use overlay::{GraphView, base_symbol_defs};
+pub(crate) use overlay::{GraphView, ShardFileRefs, ShardSites, base_symbol_defs};
 use overlay::{FileH, GraphRef, SymRec};
 pub(crate) use pool::{
     CompactImport, CompactRef, CompactSymbol, FileGraphEntry, GlobalRefSite, REF_LINE_BITS, REF_LINE_MASK, SymId, SymPool,
@@ -554,6 +554,10 @@ impl<'a> GraphView<'a> {
             (a.sym.is_test, Reverse(n), a.path, a.sym.start_line).cmp(&(b.sym.is_test, Reverse(m), b.path, b.sym.start_line))
         });
         ranked.iter().map(|(_, d)| self.location(d)).collect()
+    }
+
+    pub(crate) fn sibling_defs(&self, name: &str) -> impl Iterator<Item = (&'a str, SymbolDef)> {
+        self.defs_named(name).map(|d| (d.path, d.sym.def()))
     }
 
     /// Admitted containers of definitions named `method`, the container half of `is_known_type`.

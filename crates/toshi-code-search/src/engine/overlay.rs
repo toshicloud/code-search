@@ -16,7 +16,7 @@ use super::shard::content_cache::ExternalContent;
 use super::shard::trigram::TrigramQuery;
 use super::shard::{
     FIELD_COUNT, ImmutableShard, ShardDoc, ShardDocInput, ShardFieldInput, ShardInput,
-    write_shard_file_sliced, write_shard_with_compiler_edges,
+    EncodedShard, encode_shard,
 };
 use super::symbols::{SymbolDef, SymbolKind};
 use super::{CodeSearchConfig, CodeSearchIndex, FieldIndex, IndexedDoc, SearchHit, snippet};
@@ -594,15 +594,13 @@ impl CodeSearchIndex {
             self.clear_unsealed_state();
             kept
         } else {
-            let Some(bytes) = self.live_shard_bytes(external.is_some()) else {
+            let Some(shard) = self.live_shard(external.is_some()) else {
                 return false;
             };
-            // Persist raw bytes first so a failing store leaves the live index intact, then drop
-            // the serialized buffer before validating the newly sealed shard.
-            let Some(stored) = store.store_shard(key, &bytes) else {
+            // Do not discard the live index if encoding or publication fails.
+            let Some(stored) = shard.store(store, key) else {
                 return false;
             };
-            drop(bytes);
             let Some(opened) = ImmutableShard::open_fresh(stored).filter(usable).map(Arc::new) else {
                 return false;
             };

@@ -109,6 +109,8 @@ pub(super) struct CandidateRefs<'a> {
     names: HashSet<String>,
     must_keep: HashSet<DocKey>,
     all_allowed: bool,
+    forced: bool,
+    read_failed: bool,
 }
 
 /// Inflate independent chunks in parallel, preserving input order within and across chunks.
@@ -159,7 +161,7 @@ impl CodeSearchIndex {
     }
 
     /// Live, admitted candidates for one spelling. None means no index can rule out a mention.
-    fn candidate_keys_for_name(&self, name: &str, allowed: &HashSet<&str>) -> Option<HashSet<DocKey>> {
+    fn candidate_keys_for_name(&self, name: &str, allowed: &HashSet<&str>, read_failed: &mut bool) -> Option<HashSet<DocKey>> {
         let mut keys = HashSet::new();
         if let Some(base) = &self.base {
             let ids = (name.is_ascii() && name.len() >= 3)
@@ -207,7 +209,9 @@ impl CodeSearchIndex {
                 // Hash-like or overlong identifiers need not appear in the delta postings.
                 for (&id, doc) in &self.docs {
                     if allowed.contains(doc.path.as_str())
-                        && (doc.body_truncated || self.doc_content(DocRef::Delta(doc)).is_some_and(|c| c.contains(name)))
+                        && (doc.body_truncated || self.doc_content(DocRef::Delta(doc)).map_or_else(
+                            || { *read_failed = true; false }, |c| c.contains(name),
+                        ))
                     {
                         keys.insert(delta_key(id));
                     }
@@ -228,6 +232,7 @@ impl CodeSearchIndex {
     }
 
     /// Only inflate files that can name the symbol or an alias, plus the definition and reported sites.
+    #[cfg(test)]
     pub(in super::super) fn census_candidates(
         &self,
         path: &str,
@@ -235,12 +240,30 @@ impl CodeSearchIndex {
         reported: &SymbolGraph,
         allowed: &HashSet<&str>,
     ) -> Vec<CensusDoc<'_>> {
-        let CandidateRefs { refs, names, must_keep, all_allowed } = self.census_candidate_refs(path, symbol, reported, allowed);
-        // Default imports need not spell "default" or have a plain local name.
+        self.census_inputs(path, symbol, reported, allowed).0
+    }
+
+    pub(in super::super) fn census_inputs(
+        &self, path: &str, symbol: &SymbolDef, reported: &SymbolGraph, allowed: &HashSet<&str>,
+    ) -> (Vec<CensusDoc<'_>>, bool, bool) {
+        let CandidateRefs { refs, names, must_keep, all_allowed, forced, read_failed } =
+            self.census_candidate_refs(path, symbol, reported, allowed);
+        // Share only when the definition and reported edges added no extra files.
+        // Otherwise even a non-mention could change the alias closure for a sibling.
         let can_prefilter = !all_allowed && !names.contains("default");
-        inflate_docs(self, &refs, |key, text| {
-            !can_prefilter || must_keep.contains(&key) || names.iter().any(|n| super::contains_ident_word(text, n))
-        })
+        let shareable = std::sync::atomic::AtomicBool::new(!forced);
+        let docs = inflate_docs(self, &refs, |key, text| {
+            if !can_prefilter || names.iter().any(|n| super::contains_ident_word(text, n)) {
+                return true;
+            }
+            if must_keep.contains(&key) {
+                shareable.store(false, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            }
+            false
+        });
+        let failed = read_failed || docs.iter().any(|d| d.unreadable);
+        (docs, shareable.into_inner(), failed)
     }
 
     pub(super) fn census_candidate_refs(
@@ -251,6 +274,8 @@ impl CodeSearchIndex {
         allowed: &HashSet<&str>,
     ) -> CandidateRefs<'_> {
         let mut matched_keys = HashSet::new();
+        let mut read_failed = false;
+        let mut forced = false;
         let mut all_allowed = false;
         let scratch = Default::default();
         let Aliases { names, paths: alias_paths, .. } = alias_names(
@@ -262,7 +287,7 @@ impl CodeSearchIndex {
                     if all_allowed {
                         return allowed.clone();
                     }
-                    let Some(keys) = self.candidate_keys_for_name(name, allowed) else {
+                    let Some(keys) = self.candidate_keys_for_name(name, allowed, &mut read_failed) else {
                         all_allowed = true;
                         return allowed.clone();
                     };
@@ -281,7 +306,7 @@ impl CodeSearchIndex {
         let mut must_keep = HashSet::new();
         if all_allowed {
             let refs = self.live_docs().filter(|(_, d)| allowed.contains(d.path())).collect();
-            return CandidateRefs { refs, names, must_keep, all_allowed };
+            return CandidateRefs { refs, names, must_keep, all_allowed, forced, read_failed };
         }
         let reported_paths = reported.callers.iter().chain(&reported.tests).map(|e| e.path.as_str());
         for p in [path].into_iter().chain(reported_paths).chain(alias_paths) {
@@ -295,7 +320,9 @@ impl CodeSearchIndex {
             } else {
                 continue;
             };
-            matched_keys.insert(key);
+            if matched_keys.insert(key) {
+                forced = true;
+            }
             must_keep.insert(key);
         }
         let refs: Vec<_> = matched_keys
@@ -303,7 +330,7 @@ impl CodeSearchIndex {
             .filter_map(|key| self.census_doc(key).map(|doc| (key, doc)))
             .filter(|(_, doc)| allowed.contains(doc.path()))
             .collect();
-        CandidateRefs { refs, names, must_keep, all_allowed }
+        CandidateRefs { refs, names, must_keep, all_allowed, forced, read_failed }
     }
 }
 

@@ -47,7 +47,7 @@ const TEST_PATTERNS: &[&str] = &["test_", "_test", "#[test]", "cfg(test)", "test
 
 /// Whether `query` asks for test code, so none of it is ranked down.
 pub(crate) fn query_wants_tests(query: &str) -> bool {
-    let lower = query.to_lowercase();
+    let lower = super::casefold::lowercase(query);
     let short = query.split_whitespace().count() <= GENERIC_TEST_MAX_WORDS;
     TEST_PATTERNS.iter().any(|pattern| lower.contains(pattern))
         || tokenize_code(query).iter().any(|token| {

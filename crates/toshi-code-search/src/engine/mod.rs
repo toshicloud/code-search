@@ -20,6 +20,7 @@ pub mod ast;
 pub mod ast_arena;
 mod ast_langs;
 pub mod caller_check;
+pub mod casefold;
 pub mod compiler_edges;
 #[cfg(test)]
 mod compiler_edges_tests;
@@ -91,7 +92,7 @@ pub fn tokenize_code(text: &str) -> Vec<String> {
 /// the whole buffer and no token is a separate allocation.
 #[derive(Default)]
 struct Scratch {
-    buf: String,
+    buf: Vec<u8>,
     ranges: Vec<(usize, usize)>,
 }
 
@@ -137,12 +138,12 @@ fn emit_chunk_tokens(raw_chunk: &str, scratch: &mut Scratch, emit: &mut impl FnM
         return;
     }
 
-    if scratch.ranges.len() >= 2 && scratch.buf.len() <= MAX_TOKEN_BYTES {
-        emit(&scratch.buf);
+    let buf = std::str::from_utf8(&scratch.buf).expect("lowercased UTF-8 tokens");
+    if scratch.ranges.len() >= 2 && buf.len() <= MAX_TOKEN_BYTES {
+        emit(buf);
     }
-
     for &(from, to) in &scratch.ranges {
-        emit(&scratch.buf[from..to]);
+        emit(&buf[from..to]);
     }
 }
 
@@ -171,11 +172,10 @@ fn split_camel_and_acronyms(segment: &str, scratch: &mut Scratch) {
 
 fn push_lowercase_slice(slice: &str, scratch: &mut Scratch) {
     let from = scratch.buf.len();
-    for c in slice.chars() {
-        if c.is_ascii() {
-            scratch.buf.push(c.to_ascii_lowercase());
-        } else {
-            scratch.buf.extend(c.to_lowercase());
+    if !casefold::fold_ascii_lowercase_into(slice.as_bytes(), &mut scratch.buf) {
+        scratch.buf.truncate(from);
+        for c in slice.chars().flat_map(char::to_lowercase) {
+            scratch.buf.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
     let len = scratch.buf.len() - from;
@@ -294,7 +294,7 @@ struct CallerCheckCacheKey {
     symbol_kind: SymbolKind,
     start_line: usize,
     end_line: usize,
-    admitted_digest: [u8; 32],
+    admitted_digest: Option<[u8; 32]>,
     reported_digest: [u8; 32],
 }
 
@@ -302,6 +302,7 @@ struct CallerCheckCacheKey {
 struct CallerCheckCache {
     version: u64,
     clock: u64,
+    scope: Option<(u64, Vec<overlay::DocKey>, [u8; 32])>,
     entries: HashMap<CallerCheckCacheKey, (u64, CallerCheckReport)>,
     #[cfg(test)]
     hits: u64,
@@ -346,33 +347,6 @@ impl CallerCheckCache {
         self.clock += 1;
         self.entries.insert(key, (self.clock, report));
     }
-}
-
-fn hash_admitted_paths(admitted: &HashSet<&str>) -> [u8; 32] {
-    let mut sorted: Vec<&str> = admitted.iter().copied().collect();
-    sorted.sort_unstable();
-    let mut h = Sha256::new();
-    h.update((sorted.len() as u64).to_le_bytes());
-    for p in sorted {
-        h.update((p.len() as u64).to_le_bytes());
-        h.update(p.as_bytes());
-    }
-    h.finalize().into()
-}
-
-fn hash_reported_edges(reported: &SymbolGraph) -> [u8; 32] {
-    let mut h = Sha256::new();
-    for edges in [reported.callers.as_slice(), reported.tests.as_slice()] {
-        let mut pairs: Vec<(&str, usize)> = edges.iter().map(|e| (e.path.as_str(), e.line)).collect();
-        pairs.sort_unstable();
-        h.update((pairs.len() as u64).to_le_bytes());
-        for (path, line) in pairs {
-            h.update((path.len() as u64).to_le_bytes());
-            h.update(path.as_bytes());
-            h.update((line as u64).to_le_bytes());
-        }
-    }
-    h.finalize().into()
 }
 
 /// Live, incremental, field-weighted BM25 code search index: a sealed base shard, where there is one, under the
@@ -727,6 +701,7 @@ impl CodeSearchIndex {
 
     pub(super) fn clear_caller_check_cache(&self) {
         let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.scope = None;
         cache.entries.clear();
         cache.entries.shrink_to_fit();
     }

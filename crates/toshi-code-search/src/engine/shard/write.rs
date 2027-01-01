@@ -1,8 +1,9 @@
-//! [`write_shard`]: a [`ShardInput`] laid out as one `TSHCS001` shard, its docs ranked by path.
+//! [`encode_shard`]: a [`ShardInput`] laid out as one `TSHCS001` shard, its docs ranked by path.
 
 use std::collections::HashMap;
 
-use crate::sha256::sha256_bytes;
+use crate::shard_store::{IndexShardStore, ShardBytes};
+use sha2::{Digest, Sha256};
 
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::compress_content_bytes;
@@ -57,32 +58,34 @@ pub(crate) struct ShardInput<'a> {
 
 /// `input` as one shard's bytes, or why it can't be one (a duplicate path, doc or term, a posting naming no doc,
 /// text that is no UTF-8, a graph [`graph_section`] refuses, or a count past the format's limits).
+#[cfg(test)]
 pub(crate) fn write_shard(input: &ShardInput<'_>) -> Result<Vec<u8>, &'static str> {
-    write_shard_inner(input, &[], false)
+    write_shard_with_compiler_edges(input, &[])
 }
 
+#[cfg(test)]
 pub(crate) fn write_shard_with_compiler_edges(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    write_shard_inner(input, compiler_edges, false)
+    encode_shard(input, compiler_edges.to_vec(), false).map(EncodedShard::into_bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn write_shard_file_sliced(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    write_shard_inner(input, compiler_edges, true)
+    encode_shard(input, compiler_edges.to_vec(), true).map(EncodedShard::into_bytes)
 }
 
-
-fn write_shard_inner(
+pub(crate) fn encode_shard(
     input: &ShardInput<'_>,
-    compiler_edges: &[u8],
+    compiler_edges: Vec<u8>,
     external_content: bool,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<EncodedShard, &'static str> {
     if !compiler_edges.is_empty() {
-        CompilerEdgeStore::decode(compiler_edges)?;
+        CompilerEdgeStore::decode(&compiler_edges)?;
     }
     if input.docs.len() > MAX_ADDRESS {
         return Err("too many docs");
@@ -111,54 +114,77 @@ fn write_shard_inner(
         old_to_new[old_id] = to_u32(canon_terms.len(), "too many terms")?;
         canon_terms.push(term);
     }
-    let sections = std::thread::scope(|scope| {
-        let t_terms = scope.spawn(|| terms_section(&canon_terms));
-        let t_fields = scope.spawn(|| {
-            fields_section(input, &base_of, &old_to_new)
-        });
-        let t_graph = scope.spawn(|| {
-            graph_section(&input.graph, &base_of, order.len())
-        });
-        let t_trigrams = scope.spawn(|| trigrams_section(&order));
-        let paths = paths_section(&order);
-        let records = doc_sections(&order, external_content);
-        // Join every handle before propagating errors, including errors on the main thread.
-        let [terms, fields, graph, trigrams] = [t_terms, t_fields, t_graph, t_trigrams]
-            .map(|handle| handle.join().map_err(|_| "shard section thread panicked"));
-        let (docs, symbols, content) = records?;
-        Ok::<_, &'static str>([
-            (SEC_PATHS, paths?),
-            (SEC_DOCS, docs),
-            (SEC_FALLBACK_SYMS, symbols),
-            (SEC_CONTENT, content),
-            (SEC_TERMS, terms??),
-            (SEC_FIELDS, fields??),
-            (SEC_GRAPH, graph??),
-            (SEC_TRIGRAMS, trigrams??),
-            (SEC_COMPILER_EDGES, compiler_edges.to_vec()),
-        ])
-    })?;
+    // Build the largest temporary index first. Its reverse postings are gone
+    // before allocating graph sort rows or the field encoder's scratch space.
+    let trigrams = trigrams_section(&order)?;
+    let graph = graph_section(&input.graph, &base_of, order.len())?;
+    let fields = fields_section(input, &base_of, &old_to_new)?;
+    drop(old_to_new);
+    let terms = terms_section(&canon_terms)?;
+    let paths = paths_section(&order)?;
+    let (docs, symbols, content) = doc_sections(&order, external_content)?;
+    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges];
+    Ok(EncodedShard::new(order.len() as u32, sections))
+}
 
-    let total: usize = sections.iter().map(|(_, body)| body.len() + SECTION_ALIGN).sum();
-    let mut out = Vec::with_capacity(HEADER_LEN + total + DIGEST_LEN);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&(order.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
-    out.resize(HEADER_LEN, 0);
-    for (at, (id, body)) in sections.into_iter().enumerate() {
-        out.resize(out.len().next_multiple_of(SECTION_ALIGN), 0);
-        let entry = HEADER_FIXED_LEN + at * DIR_ENTRY_LEN;
-        let offset = out.len() as u64;
-        out.extend_from_slice(&body);
-        let stored_len = body.len() as u64;
-        out[entry..entry + 4].copy_from_slice(&id.to_le_bytes());
-        out[entry + 4..entry + 12].copy_from_slice(&offset.to_le_bytes());
-        out[entry + 12..entry + 20].copy_from_slice(&stored_len.to_le_bytes());
+/// v12 places the directory first. Stage only the encoded bodies, then emit
+/// each once in directory order, hashing the exact padding and bytes written.
+pub(crate) struct EncodedShard {
+    header: [u8; HEADER_LEN],
+    sections: [Vec<u8>; SECTIONS.len()],
+    total_len: usize,
+}
+
+impl EncodedShard {
+    fn new(count: u32, sections: [Vec<u8>; SECTIONS.len()]) -> Self {
+        let mut header = [0; HEADER_LEN];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&count.to_le_bytes());
+        header[16..20].copy_from_slice(&(SECTIONS.len() as u32).to_le_bytes());
+        let mut end = HEADER_LEN;
+        let (directory, _) = header[HEADER_FIXED_LEN..].as_chunks_mut::<DIR_ENTRY_LEN>();
+        for ((entry, id), body) in directory.iter_mut().zip(SECTIONS).zip(&sections) {
+            let offset = end.next_multiple_of(SECTION_ALIGN);
+            entry[..4].copy_from_slice(&id.to_le_bytes());
+            entry[4..12].copy_from_slice(&(offset as u64).to_le_bytes());
+            entry[12..20].copy_from_slice(&(body.len() as u64).to_le_bytes());
+            end = offset + body.len();
+        }
+        Self { header, sections, total_len: end + DIGEST_LEN }
     }
-    let digest = sha256_bytes(&out);
-    out.extend_from_slice(&digest);
-    Ok(out)
+
+    fn write_to(self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let mut hash = Sha256::new();
+        hash.update(self.header);
+        out.write_all(&self.header)?;
+        let mut end = HEADER_LEN;
+        for body in self.sections {
+            let padding = end.next_multiple_of(SECTION_ALIGN) - end;
+            let zeros = &[0; SECTION_ALIGN][..padding];
+            out.write_all(zeros)?;
+            out.write_all(&body)?;
+            hash.update(zeros);
+            hash.update(&body);
+            end += padding + body.len();
+        }
+        out.write_all(&hash.finalize())
+    }
+
+    pub(crate) fn store(self, store: &dyn IndexShardStore, key: &str) -> Option<ShardBytes> {
+        let len = self.total_len as u64;
+        let mut shard = Some(self);
+        store.store_shard_streaming(key, len, &mut |out| {
+            shard.take().ok_or_else(|| std::io::Error::other("shard already written"))?.write_to(out)
+        })
+    }
+
+    #[cfg(test)]
+    fn into_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.total_len);
+        self.write_to(&mut out).expect("writing to a Vec");
+        out
+    }
 }
 
 pub(super) fn to_u32(value: usize, what: &'static str) -> Result<u32, &'static str> {

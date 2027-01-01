@@ -18,6 +18,9 @@ use super::pool::{CompactRef, FileGraphEntry, OneOrMany, SymId, to_u32};
 use super::ts_paths::{TsConfigSource, TsResolveOutcome};
 use super::{CallGraph, DefRef, TYPE_KINDS, is_test_file};
 
+mod seal;
+pub(crate) use seal::{ShardFileRefs, ShardSites};
+
 /// Maximum barrel re-export hops followed when tracing a JS/TS import through `export ... from`.
 const MAX_BARREL_DEPTH: usize = 6;
 /// Maximum `(file, name)` states visited in one barrel walk.
@@ -648,91 +651,6 @@ impl<'a> GraphView<'a> {
     pub(crate) fn is_known_type(&self, name: &str, method: &str, allow_path: &impl Fn(&str) -> bool) -> bool {
         self.defs_named(method).any(|d| d.container == Some(name) && allow_path(d.path))
             || self.defs_named(name).any(|d| TYPE_KINDS.contains(&d.sym.kind) && allow_path(d.path))
-    }
-
-    /// Every live file's graph as a shard's [`SEC_GRAPH`] input: a delta file under the doc id `delta_doc` gives
-    /// its path, a live base doc under `base_offset` plus its id. `None` where a delta file has no doc.
-    ///
-    /// [`SEC_GRAPH`]: super::super::shard::SEC_GRAPH
-    pub(crate) fn shard_input(&self, base_offset: u32, delta_doc: impl Fn(&str) -> Option<u32>) -> Option<ShardGraphInput<'a>> {
-        let mut input = ShardGraphInput::default();
-        for (path, file) in self.all_live_files() {
-            let doc_id = match file {
-                FileH::Delta(..) => delta_doc(path)?,
-                FileH::Base(_, doc) => base_offset.checked_add(doc)?,
-            };
-            let symbols: Vec<GraphSymbolInput<'a>> = file
-                .syms()
-                .map(|s| GraphSymbolInput {
-                    name: s.name,
-                    kind: s.kind,
-                    is_test: s.is_test,
-                    start_line: s.start_line,
-                    end_line: s.end_line,
-                    container: s.container,
-                })
-                .collect();
-            let imports: Vec<ImpRec<'a>> = file.imps().collect();
-            for (sym_idx, s) in symbols.iter().enumerate() {
-                input.defs.push(GraphDefInput { name: s.name, doc_id, sym_idx: to_u32(sym_idx) });
-            }
-            for (imp_idx, imp) in imports.iter().enumerate().filter(|(_, imp)| imp.is_reexport) {
-                let name = last_segment(imp.view.imported);
-                if is_plain_name(name) {
-                    input.reexports.push(GraphReexportInput { name, doc_id, imp_idx: to_u32(imp_idx) });
-                }
-            }
-            input.files.push(ShardGraphFileInput {
-                doc_id,
-                symbols,
-                imports: imports
-                    .iter()
-                    .map(|i| GraphImportInput {
-                        local_name: i.view.local,
-                        imported_name: i.view.imported,
-                        module_path: i.view.module,
-                        line: i.line,
-                        is_reexport: i.is_reexport,
-                    })
-                    .collect(),
-                refs: file
-                    .sites()
-                    .map(|r| GraphRefInput {
-                        target_name: file.s(r.target_name),
-                        receiver: r.receiver.map(|x| file.s(x)),
-                        enclosing_idx: r.enclosing().map(to_u32),
-                        line_and_flags: r.line_and_flags,
-                    })
-                    .collect(),
-            });
-        }
-        if let (Some(base), Some(shard)) = (self.base, self.shard) {
-            for sym in 1..=shard.sym_count() {
-                let Some(name) = shard.sym_str(sym) else { continue };
-                for site in shard.refs_by_name(sym).filter(|site| !base.is_tombstoned(site.file_id)) {
-                    input.refs.push(GraphRefSiteInput {
-                        name,
-                        doc_id: base_offset.checked_add(site.file_id)?,
-                        ref_idx: site.ref_idx,
-                        receiver: site.receiver.and_then(|r| shard.sym_str(r.get())),
-                        import_module_path: site.import_module_path.and_then(|m| shard.sym_str(m.get())),
-                    });
-                }
-            }
-        }
-        let delta = self.delta;
-        for (name, sites) in delta.refs_by_name_iter() {
-            for site in sites {
-                input.refs.push(GraphRefSiteInput {
-                    name: delta.s(name),
-                    doc_id: delta_doc(delta.file_path(site.file_id)?)?,
-                    ref_idx: site.ref_idx,
-                    receiver: site.receiver.map(|r| delta.s(r)),
-                    import_module_path: site.import_module_path.map(|m| delta.s(m)),
-                });
-            }
-        }
-        Some(input)
     }
 }
 

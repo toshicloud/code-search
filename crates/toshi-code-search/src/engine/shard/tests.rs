@@ -397,6 +397,7 @@ fn gsym(name: &'static str, kind: SymbolKind, start_line: u32, container: Option
 /// with nothing in it; doc 19 (base 0) has no graph. The definitions come out of name order.
 fn graph_input() -> ShardGraphInput<'static> {
     let lib = ShardGraphFileInput {
+        compact: None,
         doc_id: 7,
         symbols: vec![
             gsym("greet", SymbolKind::Function, 1, None),
@@ -409,6 +410,7 @@ fn graph_input() -> ShardGraphInput<'static> {
         ],
     };
     ShardGraphInput {
+        sites: None,
         files: vec![ShardGraphFileInput { doc_id: 40, ..Default::default() }, lib],
         defs: vec![GraphDefInput { name: "Widget", doc_id: 7, sym_idx: 1 }, GraphDefInput { name: "greet", doc_id: 7, sym_idx: 0 }],
         refs: vec![
