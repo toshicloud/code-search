@@ -557,3 +557,86 @@ fn estimate_blob_bytes_counts_realistic_per_ref_and_symbol_overhead() {
     // Deterministic: the same analysis estimates the same bytes again.
     assert_eq!(approx_of(&analysis), two_each);
 }
+
+#[test]
+fn layered_get_compact_blob_calls_backing_compact_directly_and_promotes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyCompactBacking {
+        inner: InMemoryParseBlobStore,
+        get_blob_calls: AtomicUsize,
+        get_compact_calls: AtomicUsize,
+    }
+
+    impl ParseBlobStore for SpyCompactBacking {
+        fn get_blob(&self, key: &BlobKey) -> Option<crate::code_search::AstFileAnalysis> {
+            self.get_blob_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_blob(key)
+        }
+        fn get_compact_blob(
+            &self,
+            key: &BlobKey,
+        ) -> Option<crate::code_search::CompactAstAnalysis> {
+            self.get_compact_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .get_blob(key)
+                .map(|a| crate::code_search::CompactAstAnalysis::from_analysis(&a))
+        }
+        fn put_blob(&self, key: &BlobKey, analysis: &crate::code_search::AstFileAnalysis) {
+            self.inner.put_blob(key, analysis);
+        }
+        fn load_manifest(&self, workspace_id: &str) -> Option<MerkleManifest> {
+            self.inner.load_manifest(workspace_id)
+        }
+        fn save_manifest(&self, workspace_id: &str, manifest: &MerkleManifest) {
+            self.inner.save_manifest(workspace_id, manifest);
+        }
+    }
+
+    let backing = Arc::new(SpyCompactBacking {
+        inner: InMemoryParseBlobStore::new(),
+        get_blob_calls: AtomicUsize::new(0),
+        get_compact_calls: AtomicUsize::new(0),
+    });
+    let key = bounded_key("direct_compact");
+    let analysis = crate::code_search::analyze_file(
+        "a.rs",
+        "pub fn alpha() { beta(); }\nfn beta() {}\n",
+    );
+    backing.put_blob(&key, &analysis);
+
+    let layered = LayeredParseBlobStore::new(Some(backing.clone()));
+    // First compact read misses L1 and calls backing.get_compact_blob() directly, never get_blob().
+    let got = layered
+        .get_compact_blob(&key)
+        .expect("backing compact hit");
+    assert_eq!(got.to_analysis(), analysis);
+    assert_eq!(backing.get_blob_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.get_compact_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(layered.memory().misses(), 1);
+    assert_eq!(layered.memory().hits(), 0);
+    assert_eq!(layered.memory().blob_count(), 1);
+
+    // Second compact read hits L1 directly without touching backing.
+    let got2 = layered.get_compact_blob(&key).expect("promoted L1 hit");
+    assert_eq!(got2.to_analysis(), analysis);
+    assert_eq!(backing.get_blob_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.get_compact_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(layered.memory().hits(), 1);
+
+    // A full get_blob() read also hits the promoted L1 entry without touching backing.
+    assert_eq!(layered.get_blob(&key), Some(analysis.clone()));
+    assert_eq!(backing.get_blob_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.get_compact_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(layered.memory().hits(), 2);
+
+    // Clearing memory drops L1 so the next compact read again goes straight to backing.get_compact_blob().
+    layered.clear_memory();
+    assert_eq!(layered.memory().blob_count(), 0);
+    assert_eq!(
+        layered.get_compact_blob(&key).unwrap().to_analysis(),
+        analysis
+    );
+    assert_eq!(backing.get_blob_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.get_compact_calls.load(Ordering::Relaxed), 2);
+}

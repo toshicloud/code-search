@@ -24,6 +24,7 @@ mod pool;
 mod reaper;
 
 pub(crate) use guard::*;
+pub(crate) use reaper::release_allocator_memory;
 use pool::SharedWorkspacePool;
 pub(in crate::disk) use pool::resolve_existing_prefix;
 pub use pool::{

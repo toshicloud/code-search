@@ -711,3 +711,137 @@ fn cancellable_fs_scan_raw_batch_preserves_indices_and_stops_when_cancelled() {
             .all(|res| matches!(res, Err(err) if err.kind == FsErrorKind::Cancelled))
     );
 }
+
+#[test]
+fn cold_discovery_cache_reuses_candidates_and_invalidates_on_policy_clear_and_ttl() {
+    struct ListCountingFs {
+        inner: MemFs,
+        list_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fs for ListCountingFs {
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            self.inner.stat(path)
+        }
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            self.inner.read(path)
+        }
+        fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+            self.inner.read_batch(paths)
+        }
+        fn scan_raw_batch(
+            &self,
+            paths: &[&str],
+            max_bytes: usize,
+            predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+        ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+            self.inner.scan_raw_batch(paths, max_bytes, predicate)
+        }
+        fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
+            self.inner.stat_batch(paths)
+        }
+        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.list(path)
+        }
+        fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
+            self.list_calls.fetch_add(paths.len(), Ordering::Relaxed);
+            self.inner.list_batch(paths)
+        }
+        fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+            self.inner.verify_digests(checks)
+        }
+        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+            self.inner.write(path, bytes, if_digest)
+        }
+        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+            self.inner.delete(path, if_digest)
+        }
+    }
+
+    let _guard = LazyMinFilesGuard::set(4);
+    let fs = ListCountingFs {
+        inner: sample_repo(12),
+        list_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let cache = CodeSearchCache::default();
+    let search = RwLock::new(WorkspaceCodeSearch::new("/w").unwrap());
+    let policy = ReadPolicy::default();
+
+    let run = |query: &str, pol: &ReadPolicy| {
+        let args = CodeSearchArgs {
+            query: query.into(),
+            mode: Some("search".into()),
+            ..Default::default()
+        };
+        run_code_search_with_cancel(
+            CodeSearchServices::indexes(&search, &cache),
+            &args,
+            &fs,
+            "s1",
+            Some(pol),
+            Some("/w"),
+            &|| false,
+        )
+        .expect("lazy query succeeds")
+        .text
+    };
+
+    // Query 1 discovers directories and populates the cold-discovery cache.
+    assert!(run("verify_session_token", &policy).contains("auth.rs"));
+    let after_q1 = fs.list_calls.load(Ordering::Relaxed);
+    assert!(after_q1 > 0);
+    assert_eq!(cache.cold_discovery_len(), 1);
+
+    // Query 2 reuses the cached candidate list with zero additional list calls.
+    assert!(run("dispatch_http_route", &policy).contains("router.rs"));
+    assert_eq!(fs.list_calls.load(Ordering::Relaxed), after_q1);
+
+    // A different policy misses the cache and re-discovers.
+    let mut stricter = ReadPolicy::default();
+    stricter.read_denies.push("/w/src/metrics.rs".into());
+    assert!(!run("record_latency_sample_42", &stricter).contains("metrics.rs"));
+    let after_policy = fs.list_calls.load(Ordering::Relaxed);
+    assert!(after_policy > after_q1);
+    assert_eq!(cache.cold_discovery_len(), 2);
+
+    // Invalidating the root drops entries for /w so the next query re-discovers.
+    cache.invalidate_cold_discovery("/w/");
+    assert_eq!(cache.cold_discovery_len(), 0);
+    assert!(run("verify_session_token", &policy).contains("auth.rs"));
+    let after_inval = fs.list_calls.load(Ordering::Relaxed);
+    assert!(after_inval > after_policy);
+
+    // TTL expiration drops stale entries cleanly.
+    cache.backdate_cold_discovery(std::time::Duration::from_secs(20));
+    assert!(run("dispatch_http_route", &policy).contains("router.rs"));
+    let after_ttl = fs.list_calls.load(Ordering::Relaxed);
+    assert!(after_ttl > after_inval);
+
+    // clear_cold_discovery empties the cache immediately.
+    cache.clear_cold_discovery();
+    assert_eq!(cache.cold_discovery_len(), 0);
+}
+
+#[test]
+fn query_prefilter_ascii_fast_path_matches_case_insensitively_and_falls_back_for_unicode() {
+    let prefilter = QueryPrefilter::compile("verify_session_token");
+    assert_eq!(
+        prefilter.matches_ascii_bytes(b"fn VERIFY_SESSION_TOKEN() {}"),
+        Some(true)
+    );
+    assert_eq!(
+        prefilter.matches_ascii_bytes(b"fn unrelated_helper() {}"),
+        Some(false)
+    );
+    // Non-ASCII bytes return None so the caller falls back to full UTF-8 matching.
+    assert_eq!(
+        prefilter.matches_ascii_bytes("fn café() {}".as_bytes()),
+        None
+    );
+
+    // Regex queries still work cleanly in the ASCII byte fast path.
+    let re_prefilter = QueryPrefilter::compile(r"fns+alpha_[0-9]+");
+    assert_eq!(re_prefilter.matches_ascii_bytes(b"pub fn alpha_42() {}"), Some(true));
+    assert_eq!(re_prefilter.matches_ascii_bytes(b"pub fn beta() {}"), Some(false));
+}

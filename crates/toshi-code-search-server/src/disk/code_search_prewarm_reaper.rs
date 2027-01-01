@@ -51,8 +51,8 @@ pub(crate) fn register_shared_index(root: String, search: Weak<RwLock<WorkspaceC
 
 /// Idle duration after which the shard store forgets buffers no reader holds, before full `ttl` eviction.
 ///
-/// Shards are owned heap buffers, so a live one stays resident: its memory goes when its last reader drops it, and back
-/// to the OS with [`release_allocator_memory`].
+/// Mapped immutable shards release resident pages when unmapped or advised cold; owned buffers drop with their
+/// last reader, and free heap pages return to the OS with [`release_allocator_memory`].
 pub(crate) fn idle_advise_threshold(ttl: Duration) -> Duration {
     (ttl / 4).min(Duration::from_secs(60))
 }
@@ -120,13 +120,8 @@ pub(super) fn reap_once_with(
     let session_reaped = window.expired()
         && current.expired()
         && prewarmer.runner.dirty.swap(false, Ordering::AcqRel);
-    if evicted.0 > 0 || evicted.1 > 0 || session_reaped {
-        if let Some(cache) = parse_cache {
-            cache.clear_memory();
-        }
-        if evicted.1 > 0 || session_reaped {
-            prewarmer.clear_recent();
-        }
+    if evicted.1 > 0 || session_reaped {
+        prewarmer.clear_recent();
     }
     let ready = |w: ReapWindow| w.in_flight == 0 && w.idle >= idle_advise_threshold(w.ttl);
     let idle = ready(window) && ready(current);
@@ -137,11 +132,15 @@ pub(super) fn reap_once_with(
         0
     };
     if first_idle || evicted.0 > 0 || evicted.1 > 0 || session_reaped {
+        if let Some(cache) = parse_cache {
+            cache.clear_memory();
+        }
         toshi_code_search::clear_caller_parse_cache();
         toshi_code_search::clear_shared_content_cache();
         crate::disk::disk_fs::clear_idle_caches();
         crate::workspace::pack::code_search::clear_skeleton_file_cache();
         crate::workspace::code_search::clear_cochange_cache();
+        CodeSearchCache::clear_all_cold_discovery_caches();
         release_allocator_memory();
     } else {
         crate::disk::disk_fs::prune_stale_root_fds();
@@ -149,8 +148,8 @@ pub(super) fn reap_once_with(
     (evicted.0, evicted.1, session_reaped, advised)
 }
 
-/// Return free allocator pages to the OS after pre-warm bursts or idle cache reclamation.
-pub(super) fn release_allocator_memory() {
+/// Return free allocator pages to the OS after pre-warm bursts, heavy traces, or idle cache reclamation.
+pub(crate) fn release_allocator_memory() {
     let hook = *crate::ALLOCATOR_PURGE
         .read()
         .unwrap_or_else(PoisonError::into_inner);
@@ -185,6 +184,94 @@ fn allocator_hook_runs_on_the_calling_worker() {
     release_allocator_memory();
     *crate::ALLOCATOR_PURGE.write().unwrap() = None;
     assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
+fn thread_idle_hook_runs_on_the_calling_worker() {
+    let _guard = crate::THREAD_IDLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    CALLS.set(0);
+    crate::set_thread_idle_hook(|| CALLS.set(CALLS.get() + 1));
+    crate::notify_worker_thread_idle();
+    *crate::THREAD_IDLE_HOOK.write().unwrap() = None;
+    assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
+fn first_idle_clears_parse_cache_memory_and_cold_discovery_without_evicting_indexes() {
+    struct ClearSpy(AtomicUsize);
+    impl ParseBlobStore for ClearSpy {
+        fn get_blob(
+            &self,
+            _key: &crate::workspace::parse_cache::BlobKey,
+        ) -> Option<crate::workspace::code_search::AstFileAnalysis> {
+            None
+        }
+        fn put_blob(
+            &self,
+            _key: &crate::workspace::parse_cache::BlobKey,
+            _analysis: &crate::workspace::code_search::AstFileAnalysis,
+        ) {
+        }
+        fn load_manifest(
+            &self,
+            _workspace_id: &str,
+        ) -> Option<crate::workspace::parse_cache::MerkleManifest> {
+            None
+        }
+        fn save_manifest(
+            &self,
+            _workspace_id: &str,
+            _manifest: &crate::workspace::parse_cache::MerkleManifest,
+        ) {
+        }
+        fn clear_memory(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let shared = SharedIndexes::default();
+    let pool = Arc::new(super::SharedWorkspacePool::with_capacity(1));
+    let prewarmer = SessionPrewarmer::new(
+        Duration::ZERO,
+        1,
+        1,
+        1,
+        Arc::new(|_, _| false),
+        pool,
+        Arc::new(WorkspaceCodeSearch::new),
+    );
+    let spy = ClearSpy(AtomicUsize::new(0));
+    let ttl = Duration::from_secs(60);
+    // Idle past advise threshold (15s) but strictly below full eviction TTL (60s).
+    let window = ReapWindow {
+        in_flight: 0,
+        idle: idle_advise_threshold(ttl),
+        ttl,
+    };
+    let (cache_evicted, shared_evicted, session_reaped, _) = reap_once_with(
+        &shared,
+        &prewarmer,
+        || window,
+        WorkspaceCodeSearch::new,
+        Some(&spy),
+        None,
+    );
+    assert_eq!((cache_evicted, shared_evicted, session_reaped), (0, 0, false));
+    assert_eq!(spy.0.load(Ordering::Relaxed), 1);
+
+    // Repeating while already idle does not re-trigger first_idle.
+    reap_once_with(
+        &shared,
+        &prewarmer,
+        || window,
+        WorkspaceCodeSearch::new,
+        Some(&spy),
+        None,
+    );
+    assert_eq!(spy.0.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(test)]

@@ -192,7 +192,9 @@ fn cold_answer(
             (walked, start_mutation) = (index.fresh_for_cold_walk(), index.mutation_generation());
             continue;
         }
+        let root = walked.workspace_root().to_owned();
         index.install_cold_workspace_at_mutation(walked, start_mutation);
+        ask.services.cache.invalidate_cold_discovery(&root);
         drop(index);
         let index = read(lock);
         return Cold::Answered(Box::new(Ok(answered(

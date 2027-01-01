@@ -78,6 +78,9 @@ pub struct CodeSearchServices<'a> {
     pub cache: &'a CodeSearchCache,
     pub test_reports: Option<&'a Mutex<TestReportCache>>,
     pub enrich_call_edges: Option<CallEdgeEnricher<'a>>,
+    /// Index generation already verified clean against disk for this RPC call (for example by an
+    /// attached kernel watcher). Only trusted on `self.search` at this exact generation.
+    pub verified_clean_generation: Option<u64>,
 }
 
 impl<'a> CodeSearchServices<'a> {
@@ -102,7 +105,14 @@ impl<'a> CodeSearchServices<'a> {
             cache,
             test_reports: None,
             enrich_call_edges: None,
+            verified_clean_generation: None,
         }
+    }
+
+    /// Mark `generation` of `self.search` as already verified clean against disk for this call.
+    pub fn with_verified_clean_generation(mut self, generation: Option<u64>) -> Self {
+        self.verified_clean_generation = generation;
+        self
     }
 }
 

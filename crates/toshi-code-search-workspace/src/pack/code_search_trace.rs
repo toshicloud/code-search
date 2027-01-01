@@ -122,6 +122,8 @@ pub(crate) struct Scope<'a> {
     test_reports: Option<&'a Mutex<TestReportCache>>,
     /// The reports on disk, loaded once per answer the first time a graph names a test.
     reports: OnceCell<TestReportIndex>,
+    /// Optional index generation already verified clean against disk for this RPC call.
+    verified_clean_generation: Option<u64>,
     /// Per answer, whether each path asked about is one [`Scope::allows`].
     allowed_cache: RefCell<HashMap<String, bool>>,
     /// Every indexed path the scope admits, listed once per answer.
@@ -148,6 +150,7 @@ impl<'a> Scope<'a> {
             read_back: RefCell::default(),
             test_reports: None,
             reports: OnceCell::new(),
+            verified_clean_generation: None,
             allowed_cache: RefCell::default(),
             admitted_paths: OnceCell::new(),
             trace_meta: RefCell::default(),
@@ -200,6 +203,13 @@ impl<'a> Scope<'a> {
         self
     }
 
+    /// Record an index generation already verified clean against disk for this RPC call so
+    /// [`Scope::confirm`] avoids re-statting and re-hashing unchanged files at that generation.
+    pub(crate) fn with_verified_clean_generation(mut self, generation: Option<u64>) -> Self {
+        self.verified_clean_generation = generation;
+        self
+    }
+
     /// Drops each edge of `graph` whose file doesn't read back through `fs` with the text `search` holds for it:
     /// refused, missing, unreadable or other bytes now ([`Scope::confirm`]).
     fn read_back(&self, search: &WorkspaceCodeSearch, graph: &mut SymbolGraph) {
@@ -246,6 +256,16 @@ impl<'a> Scope<'a> {
         paths: impl IntoIterator<Item = &'p str>,
     ) {
         let mut known = self.read_back.borrow_mut();
+        if self.verified_clean_generation == Some(search.generation())
+            && search.is_workspace_indexed()
+        {
+            for rel in paths {
+                if !known.contains_key(rel) {
+                    known.insert(rel.to_owned(), search.file_sha256(rel).is_some());
+                }
+            }
+            return;
+        }
         let mut fresh: Vec<String> = paths
             .into_iter()
             .filter(|rel| !known.contains_key(*rel))

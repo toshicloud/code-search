@@ -135,16 +135,22 @@ fn caller_check_of_admitted(
     let admitted = scope.admitted_paths(search);
     if admitted.len() <= max_confirm_files {
         scope.confirm(search, admitted.iter().map(String::as_str));
-        let failed: HashSet<&str> = admitted
-            .iter()
-            .map(String::as_str)
-            .filter(|rel| !scope.read_back_ok(rel))
-            .collect();
-        let mut report = search.caller_check(rel_path, symbol, reported, |rel| {
-            scope.allows(search, rel) && !failed.contains(rel)
-        });
-        for _ in 0..failed.len() {
-            report.mark_unverified(None, 0);
+        let mut failed: Option<HashSet<&str>> = None;
+        for rel in admitted.iter().map(String::as_str) {
+            if !scope.read_back_ok(rel) {
+                failed.get_or_insert_with(HashSet::new).insert(rel);
+            }
+        }
+        let mut report = match failed.as_ref() {
+            None => search.caller_check(rel_path, symbol, reported, |rel| scope.allows(search, rel)),
+            Some(failed_set) => search.caller_check(rel_path, symbol, reported, |rel| {
+                scope.allows(search, rel) && !failed_set.contains(rel)
+            }),
+        };
+        if let Some(failed_set) = failed {
+            for _ in 0..failed_set.len() {
+                report.mark_unverified(None, 0);
+            }
         }
         return report;
     }

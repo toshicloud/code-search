@@ -532,35 +532,35 @@ pub const DEFAULT_MAX_MEM_ENTRIES: usize = 4_096;
 /// Default approximate byte budget for a [`BoundedMemoryParseBlobStore`].
 pub const DEFAULT_MAX_MEM_BYTES: usize = 32 * 1024 * 1024;
 
-/// Approximate heap bytes of a stored parse: a base for the key and blob, plus per-entry struct and `String`
-/// costs (`.len() + 16` allocator overhead for each non-empty optional string), so eviction tracks real RAM.
-fn estimate_blob_bytes(key: &BlobKey, analysis: &AstFileAnalysis) -> usize {
+/// Approximate heap bytes of a stored parse: a base for the key and blob, plus per-entry struct and string
+/// costs (`.len() + 16` overhead for each non-empty optional string), so eviction tracks real RAM.
+fn estimate_compact_blob_bytes(key: &BlobKey, analysis: &CompactAstAnalysis) -> usize {
     let mut total = 128usize.saturating_add(key.content_sha256.len());
     for sym in &analysis.symbols {
         total = total
             .saturating_add(112)
-            .saturating_add(sym.def.name.len())
+            .saturating_add(analysis.str(sym.name).len())
             .saturating_add(
-                sym.container
-                    .as_deref()
+                analysis
+                    .opt_str(sym.container)
                     .map_or(0, |s| s.len().saturating_add(16)),
             );
     }
     for imp in &analysis.imports {
         total = total
             .saturating_add(96)
-            .saturating_add(imp.local_name.len())
-            .saturating_add(imp.imported_name.len())
-            .saturating_add(imp.module_path.len())
+            .saturating_add(analysis.str(imp.local_name).len())
+            .saturating_add(analysis.str(imp.imported_name).len())
+            .saturating_add(analysis.str(imp.module_path).len())
             .saturating_add(48);
     }
     for r in &analysis.refs {
         total = total
             .saturating_add(128)
-            .saturating_add(r.target_name.len())
+            .saturating_add(analysis.str(r.target_name).len())
             .saturating_add(
-                r.receiver
-                    .as_deref()
+                analysis
+                    .opt_str(r.receiver)
                     .map_or(0, |s| s.len().saturating_add(16)),
             );
     }
@@ -569,7 +569,7 @@ fn estimate_blob_bytes(key: &BlobKey, analysis: &AstFileAnalysis) -> usize {
 
 #[derive(Debug)]
 struct MemEntry {
-    blob: ParsedFileBlob,
+    compact: CompactAstAnalysis,
     bytes: usize,
     seq: u64,
 }
@@ -657,6 +657,41 @@ impl BoundedMemoryParseBlobStore {
             .unwrap_or_else(PoisonError::into_inner)
             .approx_bytes
     }
+
+    fn put_compact_blob(&self, key: &BlobKey, compact: CompactAstAnalysis) {
+        if key.parser_version != PARSE_SCHEMA_VERSION
+            || self.max_entries == 0
+            || self.max_bytes == 0
+        {
+            return;
+        }
+        let est_bytes = estimate_compact_blob_bytes(key, &compact);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if est_bytes > self.max_bytes {
+            if let Some(old) = state.entries.remove(key) {
+                state.approx_bytes = state.approx_bytes.saturating_sub(old.bytes);
+            }
+            return;
+        }
+        let seq = state.touch(key);
+        if let Some(old) = state.entries.insert(
+            key.clone(),
+            MemEntry {
+                compact,
+                bytes: est_bytes,
+                seq,
+            },
+        ) {
+            state.approx_bytes = state
+                .approx_bytes
+                .saturating_sub(old.bytes)
+                .saturating_add(est_bytes);
+        } else {
+            state.approx_bytes = state.approx_bytes.saturating_add(est_bytes);
+        }
+        state.evict(self.max_entries, self.max_bytes);
+        state.compact_if_needed();
+    }
 }
 
 impl Default for BoundedMemoryParseBlobStore {
@@ -667,6 +702,10 @@ impl Default for BoundedMemoryParseBlobStore {
 
 impl ParseBlobStore for BoundedMemoryParseBlobStore {
     fn get_blob(&self, key: &BlobKey) -> Option<AstFileAnalysis> {
+        self.get_compact_blob(key).map(|compact| compact.to_analysis())
+    }
+
+    fn get_compact_blob(&self, key: &BlobKey) -> Option<CompactAstAnalysis> {
         if key.parser_version != PARSE_SCHEMA_VERSION {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -677,7 +716,7 @@ impl ParseBlobStore for BoundedMemoryParseBlobStore {
                 let seq = state.touch(key);
                 let entry = state.entries.get_mut(key).expect("present");
                 entry.seq = seq;
-                let out = Some(entry.blob.analysis.clone());
+                let out = Some(entry.compact.clone());
                 state.compact_if_needed();
                 out
             } else {
@@ -700,36 +739,7 @@ impl ParseBlobStore for BoundedMemoryParseBlobStore {
         {
             return;
         }
-        let est_bytes = estimate_blob_bytes(key, analysis);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if est_bytes > self.max_bytes {
-            if let Some(old) = state.entries.remove(key) {
-                state.approx_bytes = state.approx_bytes.saturating_sub(old.bytes);
-            }
-            return;
-        }
-        let seq = state.touch(key);
-        let blob = ParsedFileBlob {
-            schema_version: PARSE_SCHEMA_VERSION,
-            analysis: analysis.clone(),
-        };
-        if let Some(old) = state.entries.insert(
-            key.clone(),
-            MemEntry {
-                blob,
-                bytes: est_bytes,
-                seq,
-            },
-        ) {
-            state.approx_bytes = state
-                .approx_bytes
-                .saturating_sub(old.bytes)
-                .saturating_add(est_bytes);
-        } else {
-            state.approx_bytes = state.approx_bytes.saturating_add(est_bytes);
-        }
-        state.evict(self.max_entries, self.max_bytes);
-        state.compact_if_needed();
+        self.put_compact_blob(key, CompactAstAnalysis::from_analysis(analysis));
     }
 
     fn load_manifest(&self, _workspace_id: &str) -> Option<MerkleManifest> {
@@ -781,6 +791,14 @@ impl ParseBlobStore for LayeredParseBlobStore {
         let analysis = self.backing.as_ref().and_then(|b| b.get_blob(key))?;
         self.memory.put_blob(key, &analysis);
         Some(analysis)
+    }
+    fn get_compact_blob(&self, key: &BlobKey) -> Option<CompactAstAnalysis> {
+        if let Some(compact) = self.memory.get_compact_blob(key) {
+            return Some(compact);
+        }
+        let compact = self.backing.as_ref().and_then(|b| b.get_compact_blob(key))?;
+        self.memory.put_compact_blob(key, compact.clone());
+        Some(compact)
     }
     fn put_blob(&self, key: &BlobKey, analysis: &AstFileAnalysis) {
         self.memory.put_blob(key, analysis);

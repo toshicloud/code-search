@@ -227,28 +227,44 @@ pub(super) fn try_lazy_search(
         ephemeral = ephemeral.with_git_history(provider);
     }
 
-    let discovered = match ephemeral.discover_files_with_cancel(
-        fs,
-        policy,
-        DEFAULT_MAX_INDEXED_FILES,
-        min_files,
-        is_cancelled,
-    ) {
-        Ok(discovered) => discovered,
-        Err(err) if is_walk_cancelled(&err) => return LazyOutcome::Cancelled,
-        Err(err) => return LazyOutcome::Error(err),
+    let discovered_files: Arc<Vec<(String, String)>> = match services
+        .cache
+        .get_cold_discovery(workspace, policy, DEFAULT_MAX_INDEXED_FILES)
+        .filter(|files| files.len() >= min_files)
+    {
+        Some(cached) => cached,
+        None => {
+            let discovered = match ephemeral.discover_files_with_cancel(
+                fs,
+                policy,
+                DEFAULT_MAX_INDEXED_FILES,
+                min_files,
+                is_cancelled,
+            ) {
+                Ok(discovered) => discovered,
+                Err(err) if is_walk_cancelled(&err) => return LazyOutcome::Cancelled,
+                Err(err) => return LazyOutcome::Error(err),
+            };
+            if discovered.files.len() < min_files {
+                return LazyOutcome::BelowThreshold(discovered.cached_lists);
+            }
+            let files = Arc::new(discovered.files);
+            services.cache.put_cold_discovery(
+                workspace,
+                policy,
+                DEFAULT_MAX_INDEXED_FILES,
+                Arc::clone(&files),
+            );
+            files
+        }
     };
-    if discovered.files.len() < min_files {
-        return LazyOutcome::BelowThreshold(discovered.cached_lists);
-    }
 
-    let candidates: Vec<(String, String)> = match selection.glob.as_ref() {
-        Some(glob) => discovered
-            .files
-            .into_iter()
+    let candidates: Vec<&(String, String)> = match selection.glob.as_ref() {
+        Some(glob) => discovered_files
+            .iter()
             .filter(|(rel, _)| glob.matches(rel))
             .collect(),
-        None => discovered.files,
+        None => discovered_files.iter().collect(),
     };
     let in_scope_count = candidates.len();
 
@@ -389,7 +405,7 @@ struct MatchedFile {
 }
 
 fn scan_and_prefilter(
-    candidates: &[(String, String)],
+    candidates: &[&(String, String)],
     fs: &dyn Fs,
     prefilter: &QueryPrefilter,
     wants_tests: bool,
@@ -410,6 +426,9 @@ fn scan_and_prefilter(
             if prefilter.matches_path(rel) {
                 return true;
             }
+            if let Some(hit) = prefilter.matches_ascii_bytes(bytes) {
+                return hit;
+            }
             match std::str::from_utf8(bytes) {
                 Ok(text) => prefilter.matches_text(text),
                 Err(_) => {
@@ -422,7 +441,7 @@ fn scan_and_prefilter(
         if is_cancelled() {
             return Err(());
         }
-        for ((rel, abs), scan_res) in chunk.iter().zip(scans) {
+        for ((rel, abs), scan_res) in chunk.iter().copied().zip(scans) {
             let Some(bytes) = (match scan_res {
                 Ok(maybe_bytes) => maybe_bytes,
                 Err(err) if err.kind == FsErrorKind::Cancelled => return Err(()),
@@ -517,6 +536,10 @@ struct QueryPrefilter {
     /// Pure literal/stem set without definition regexes so raw byte streaming stays on the SIMD
     /// multi-literal fast path across non-matching files.
     literal_set: Option<RegexSet>,
+    /// ASCII-only byte set with `unicode(false)` so pure-ASCII files skip UTF-8 validation and
+    /// Unicode case-folding tables while staying mathematically identical for ASCII needles.
+    ascii_byte_set: Option<regex::bytes::RegexSet>,
+    ascii_byte_regex: Option<regex::bytes::Regex>,
     set: Option<RegexSet>,
     fallback_terms: Vec<String>,
     regex: Option<Regex>,
@@ -607,6 +630,30 @@ impl QueryPrefilter {
                 .ok()
         };
 
+        let all_literals_ascii = def_start > 0 && patterns[..def_start].iter().all(|p| p.is_ascii());
+        let ascii_byte_set = all_literals_ascii
+            .then(|| {
+                regex::bytes::RegexSetBuilder::new(&patterns[..def_start])
+                    .case_insensitive(true)
+                    .unicode(false)
+                    .size_limit(LAZY_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+        let ascii_byte_regex = (regex.is_some() && trimmed.is_ascii())
+            .then(|| {
+                regex::bytes::RegexBuilder::new(trimmed)
+                    .case_insensitive(true)
+                    .unicode(false)
+                    .size_limit(LAZY_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+
         let set = if patterns.is_empty() {
             None
         } else {
@@ -630,10 +677,30 @@ impl QueryPrefilter {
             term_count,
             def_start,
             literal_set,
+            ascii_byte_set,
+            ascii_byte_regex,
             set,
             fallback_terms,
             regex,
         }
+    }
+
+    /// Fast path for pure-ASCII files: bypasses UTF-8 validation and Unicode case-folding.
+    /// Returns `None` when the file contains non-ASCII bytes or the query cannot be evaluated
+    /// purely in ASCII byte mode, so the caller falls back to exact UTF-8 matching.
+    fn matches_ascii_bytes(&self, bytes: &[u8]) -> Option<bool> {
+        let set = self.ascii_byte_set.as_ref()?;
+        if !bytes.is_ascii() {
+            return None;
+        }
+        if set.is_match(bytes) {
+            return Some(true);
+        }
+        if self.regex.is_some() {
+            let re = self.ascii_byte_regex.as_ref()?;
+            return Some(re.is_match(bytes));
+        }
+        Some(false)
     }
 
     fn matches_path(&self, rel: &str) -> bool {

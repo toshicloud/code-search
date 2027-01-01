@@ -350,7 +350,36 @@ impl DiskFreshnessStore {
         disk: &DiskFs,
         policy: Option<&ReadPolicy>,
     ) {
-        self.sync_if_indexed_with_hook(search, real_root, disk, policy, &mut || {});
+        let _ = self.sync_if_indexed_with_hook(search, real_root, disk, policy, &mut || {});
+    }
+
+    /// Reconcile freshness and return the index generation only when confirmed clean against disk
+    /// under `policy` with a verified baseline and no pending drift.
+    pub(crate) fn sync_if_indexed_verified(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        real_root: &Path,
+        disk: &DiskFs,
+        policy: Option<&ReadPolicy>,
+    ) -> Option<u64> {
+        self.sync_if_indexed_with_hook(search, real_root, disk, policy, &mut || {})
+    }
+
+    fn verified_clean_generation(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        policy: Option<&ReadPolicy>,
+    ) -> Option<u64> {
+        let (generation, indexed) = index_state(search)?;
+        if !indexed {
+            return None;
+        }
+        let snap = self.get_matching(search, generation)?;
+        (snap.baseline_verified
+            && !snap.force_sync
+            && snap.pending_paths.is_empty()
+            && policy == snap.captured_policy.as_ref())
+        .then_some(generation)
     }
 
     fn sync_if_indexed_with_hook(
@@ -360,13 +389,11 @@ impl DiskFreshnessStore {
         disk: &DiskFs,
         policy: Option<&ReadPolicy>,
         before_apply: &mut dyn FnMut(),
-    ) {
+    ) -> Option<u64> {
         for attempt in 0..MAX_SYNC_RETRIES {
-            let Some((generation, indexed)) = index_state(search) else {
-                return;
-            };
+            let (generation, indexed) = index_state(search)?;
             if !indexed {
-                return;
+                return None;
             }
             let snapshot = match self.lookup_snapshot(search, generation) {
                 SnapshotLookup::Matched(snap) => snap,
@@ -379,14 +406,14 @@ impl DiskFreshnessStore {
                     {
                         continue;
                     }
-                    return;
+                    return self.verified_clean_generation(search, policy);
                 }
                 SnapshotLookup::Absent | SnapshotLookup::StaleForced => {
                     // A forced invalidation was pending or a concurrent non-freshness writer moved
                     // generation past our baseline; fail closed with reset rather than baselining
                     // over missed creations.
                     self.reset_and_remove(search);
-                    return;
+                    return None;
                 }
                 SnapshotLookup::Stale if attempt == 0 => {
                     if self.capture(search, real_root, Some(disk), policy)
@@ -394,11 +421,11 @@ impl DiskFreshnessStore {
                     {
                         continue;
                     }
-                    return;
+                    return self.verified_clean_generation(search, policy);
                 }
                 SnapshotLookup::Stale => {
                     self.reset_and_remove(search);
-                    return;
+                    return None;
                 }
             };
             let sync_now_ns = now_ns();
@@ -422,7 +449,7 @@ impl DiskFreshnessStore {
                 self.metrics
                     .watch_clean_hits
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return Some(generation);
             }
 
             let (outcome, watch_seq, ran_full_scan) = if can_use_watch_fast_path
@@ -526,11 +553,11 @@ impl DiskFreshnessStore {
                         !same_policy,
                         ran_full_scan,
                     );
-                    return;
+                    return self.verified_clean_generation(search, policy);
                 }
                 CheckOutcome::Reset => {
                     self.reset_and_remove(search);
-                    return;
+                    return None;
                 }
                 CheckOutcome::Apply(plan) => {
                     before_apply();
@@ -545,10 +572,12 @@ impl DiskFreshnessStore {
                         watch_seq,
                         ran_full_scan,
                     ) {
-                        ApplyOutcome::Committed => return,
+                        ApplyOutcome::Committed => {
+                            return self.verified_clean_generation(search, policy);
+                        }
                         ApplyOutcome::NotIndexed => {
                             self.remove(search);
-                            return;
+                            return None;
                         }
                         ApplyOutcome::GenerationMismatch => {
                             // Another writer or peer sync advanced generation, snapshot_seq, or
@@ -563,6 +592,7 @@ impl DiskFreshnessStore {
         // Retry budget exhausted under sustained concurrent mutation: fail closed so the caller
         // walks cleanly rather than returning stale results or baselining over missed creations.
         self.reset_and_remove(search);
+        None
     }
 
     fn reset_and_remove(&self, search: &Arc<RwLock<WorkspaceCodeSearch>>) {

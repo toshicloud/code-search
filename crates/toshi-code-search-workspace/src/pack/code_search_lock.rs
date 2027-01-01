@@ -260,10 +260,16 @@ pub(super) fn answer_from(
                 gone.paths.clear();
                 gone.generation = index.generation();
             }
+            let verified_clean_gen = if std::ptr::eq(lock, services.search) {
+                services.verified_clean_generation
+            } else {
+                None
+            };
             let scope = Scope::new(prefix, &gone.paths, policy, fs)
                 .with_services(services)
                 .with_glob(how.selection.glob.as_ref())
-                .with_diff_source(diff_source.clone());
+                .with_diff_source(diff_source.clone())
+                .with_verified_clean_generation(verified_clean_gen);
             let hits = trace::ranked(&index, args, limit, &scope);
             let digests = hits
                 .iter()

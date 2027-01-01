@@ -446,6 +446,7 @@ impl PrewarmCoordinator for BundlePrewarmCoordinator {
         let result = index.walk_cold(fs, policy, subtree, cancel);
         drop(guard);
         toshi_code_search::engine::ast::clear_thread_parsers();
+        crate::notify_worker_thread_idle();
         super::release_allocator_memory();
         result
     }
