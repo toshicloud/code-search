@@ -144,9 +144,13 @@ impl WatchState {
         false
     }
 
-    fn mark_consumed(&mut self, seen_seq: u64) {
+    fn mark_consumed(&mut self, seen_seq: u64) -> bool {
         if self.event_seq == seen_seq {
+            let had_pending = !matches!(self.pending, PendingWatch::Clean);
             self.pending = PendingWatch::Clean;
+            had_pending
+        } else {
+            false
         }
     }
 }
@@ -169,8 +173,10 @@ struct MetaSig {
 struct Snapshot {
     real_root: PathBuf,
     generation: u64,
+    snapshot_seq: u64,
     captured_at_ns: i128,
     captured_policy: Option<ReadPolicy>,
+    baseline_verified: bool,
     files: BTreeMap<String, FileSig>,
     dirs: BTreeMap<String, FileSig>,
     meta_files: BTreeMap<String, Option<MetaSig>>,
@@ -180,7 +186,7 @@ struct Snapshot {
     watcher: Option<Arc<Mutex<WatchState>>>,
 }
 
-type SnapshotEntry = (Weak<RwLock<WorkspaceCodeSearch>>, Snapshot);
+type SnapshotEntry = (Weak<RwLock<WorkspaceCodeSearch>>, Arc<Snapshot>);
 
 #[cfg(test)]
 #[derive(Default)]
@@ -283,7 +289,9 @@ impl DiskFreshnessStore {
         {
             return false;
         }
+        let snap = Arc::make_mut(snap);
         snap.generation = new_generation;
+        snap.snapshot_seq = snap.snapshot_seq.wrapping_add(1);
         for path in paths {
             let Ok(rel) = path.strip_prefix(real_root) else {
                 continue;
@@ -321,8 +329,10 @@ impl DiskFreshnessStore {
         {
             return false;
         }
+        let snap = Arc::make_mut(snap);
         snap.force_sync = true;
         snap.force_sync_seq = snap.force_sync_seq.wrapping_add(1);
+        snap.snapshot_seq = snap.snapshot_seq.wrapping_add(1);
         true
     }
 
@@ -359,7 +369,7 @@ impl DiskFreshnessStore {
                 return;
             }
             let snapshot = match self.lookup_snapshot(search, generation) {
-                SnapshotLookup::Matched(snap) => *snap,
+                SnapshotLookup::Matched(snap) => snap,
                 SnapshotLookup::Absent if attempt == 0 => {
                     // No snapshot yet (e.g. background prewarm finished before the first search):
                     // capture one now so all subsequent searches stay fresh.
@@ -384,10 +394,13 @@ impl DiskFreshnessStore {
             };
             let sync_now_ns = now_ns();
             let seen_seq = snapshot.force_sync_seq;
+            let expected_snapshot_seq = snapshot.snapshot_seq;
             let was_force_sync = snapshot.force_sync;
             let same_policy = policy == snapshot.captured_policy.as_ref();
-            let can_use_watch_fast_path =
-                !was_force_sync && snapshot.pending_paths.is_empty() && same_policy;
+            let can_use_watch_fast_path = !was_force_sync
+                && snapshot.baseline_verified
+                && snapshot.pending_paths.is_empty()
+                && same_policy;
 
             let polled = snapshot.watcher.as_ref().and_then(|w| {
                 w.lock()
@@ -403,7 +416,7 @@ impl DiskFreshnessStore {
                 return;
             }
 
-            let (outcome, watch_seq) = if can_use_watch_fast_path
+            let (outcome, watch_seq, ran_full_scan) = if can_use_watch_fast_path
                 && let Some((
                     PendingWatch::Dirty {
                         ref touched_dirs,
@@ -426,7 +439,7 @@ impl DiskFreshnessStore {
                     touched_dirs,
                     touched_files,
                 ) {
-                    DirtyCheckOutcome::Resolved(outcome) => (outcome, Some(wseq)),
+                    DirtyCheckOutcome::Resolved(outcome) => (outcome, Some(wseq), false),
                     DirtyCheckOutcome::FallbackFullRescan => {
                         #[cfg(test)]
                         self.metrics.full_scans.fetch_add(1, Ordering::Relaxed);
@@ -450,7 +463,7 @@ impl DiskFreshnessStore {
                             snapshot.watcher.as_ref(),
                             true,
                         );
-                        (outcome, wseq)
+                        (outcome, wseq, true)
                     }
                 }
             } else {
@@ -486,32 +499,24 @@ impl DiskFreshnessStore {
                     snapshot.watcher.as_ref(),
                     was_watch_full_rescan,
                 );
-                (outcome, wseq)
+                (outcome, wseq, true)
             };
 
             match outcome {
                 CheckOutcome::Clean => {
-                    if let (Some(w), Some(wseq)) = (snapshot.watcher.as_ref(), watch_seq) {
-                        w.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .mark_consumed(wseq);
-                    }
-                    let watcher_degraded = snapshot.watcher.as_ref().is_some_and(|w| {
-                        w.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .watcher
-                            .is_none()
-                    });
-                    if was_force_sync || !same_policy || watcher_degraded {
-                        self.finish_sync_clean(
-                            search,
-                            generation,
-                            seen_seq,
-                            sync_now_ns,
-                            policy,
-                            watcher_degraded,
-                        );
-                    }
+                    self.finish_sync_clean(
+                        search,
+                        generation,
+                        expected_snapshot_seq,
+                        seen_seq,
+                        sync_now_ns,
+                        policy,
+                        snapshot.watcher.as_ref(),
+                        watch_seq,
+                        was_force_sync,
+                        !same_policy,
+                        ran_full_scan,
+                    );
                     return;
                 }
                 CheckOutcome::Reset => {
@@ -522,13 +527,14 @@ impl DiskFreshnessStore {
                     before_apply();
                     match self.apply_and_commit(
                         search,
-                        snapshot,
+                        &snapshot,
                         plan,
                         real_root,
                         sync_now_ns,
                         seen_seq,
                         policy,
                         watch_seq,
+                        ran_full_scan,
                     ) {
                         ApplyOutcome::Committed => return,
                         ApplyOutcome::NotIndexed => {
@@ -536,8 +542,9 @@ impl DiskFreshnessStore {
                             return;
                         }
                         ApplyOutcome::GenerationMismatch => {
-                            // Another writer committed between check_changes and the write lock;
-                            // retry against the updated generation without dropping the snapshot.
+                            // Another writer or peer sync advanced generation, snapshot_seq, or
+                            // watch event_seq before we locked `search`; retry cleanly against the
+                            // latest snapshot without applying a stale plan.
                             continue;
                         }
                     }
@@ -727,7 +734,15 @@ impl DiskFreshnessStore {
         }
 
         // Phase 2: Stat tracked files and meta files AFTER all directory watches are armed.
+        // Any already-indexed file that disappeared between `index_workspace` and `capture` is
+        // recorded in `pending_paths` so the baseline verification pass deletes it cleanly.
         let files = stat_files_parallel(real_root, &allowed_files);
+        let mut pending_paths = BTreeSet::new();
+        for rel in &allowed_files {
+            if !files.contains_key(rel) {
+                pending_paths.insert(rel.clone());
+            }
+        }
 
         let mut meta_files = BTreeMap::new();
         for meta_rel in [".gitignore", ".git/HEAD", ".git/index"] {
@@ -752,12 +767,16 @@ impl DiskFreshnessStore {
                 Snapshot {
                     real_root: real_root.to_path_buf(),
                     generation,
+                    snapshot_seq: 0,
                     captured_at_ns,
                     captured_policy: policy.cloned(),
+                    // First sync after initial capture reconciles any drift between `index_workspace`
+                    // and arming `inotify` before enabling the zero-stat clean fast path.
+                    baseline_verified: false,
                     files,
                     dirs,
                     meta_files,
-                    pending_paths: BTreeSet::new(),
+                    pending_paths,
                     force_sync: false,
                     force_sync_seq: 0,
                     watcher: watch_state,
@@ -784,7 +803,7 @@ impl DiskFreshnessStore {
             return SnapshotLookup::Absent;
         }
         if snap.generation == generation {
-            SnapshotLookup::Matched(Box::new(snap.clone()))
+            SnapshotLookup::Matched(Arc::clone(snap))
         } else if snap.force_sync {
             SnapshotLookup::StaleForced
         } else {
@@ -792,14 +811,20 @@ impl DiskFreshnessStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_sync_clean(
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
         expected_generation: u64,
+        expected_snapshot_seq: u64,
         seen_seq: u64,
         synced_at_ns: i128,
         policy: Option<&ReadPolicy>,
-        watcher_degraded: bool,
+        expected_watcher: Option<&Arc<Mutex<WatchState>>>,
+        watch_seq: Option<u64>,
+        was_force_sync: bool,
+        policy_changed: bool,
+        verify_baseline: bool,
     ) {
         let key = Arc::as_ptr(search) as usize;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -810,15 +835,40 @@ impl DiskFreshnessStore {
         if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search)) {
             return;
         }
-        if snap.generation == expected_generation {
-            if snap.force_sync_seq == seen_seq {
-                snap.force_sync = false;
-                snap.captured_at_ns = synced_at_ns;
+        if snap.generation != expected_generation || snap.snapshot_seq != expected_snapshot_seq {
+            return;
+        }
+        let mut consumed_events = false;
+        let mut watcher_degraded = false;
+        if let (Some(cur_w), Some(exp_w)) = (snap.watcher.as_ref(), expected_watcher)
+            && Arc::ptr_eq(cur_w, exp_w)
+        {
+            let mut guard = cur_w.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(wseq) = watch_seq {
+                consumed_events = guard.mark_consumed(wseq);
             }
-            snap.captured_policy = policy.cloned();
+            watcher_degraded = guard.watcher.is_none();
+        }
+        let needs_baseline_flip = verify_baseline && !snap.baseline_verified;
+        if consumed_events
+            || was_force_sync
+            || policy_changed
+            || watcher_degraded
+            || needs_baseline_flip
+        {
+            let snap_mut = Arc::make_mut(snap);
+            if was_force_sync && snap_mut.force_sync_seq == seen_seq {
+                snap_mut.force_sync = false;
+                snap_mut.captured_at_ns = synced_at_ns;
+            }
+            snap_mut.captured_policy = policy.cloned();
+            if verify_baseline {
+                snap_mut.baseline_verified = true;
+            }
             if watcher_degraded {
-                snap.watcher = None;
+                snap_mut.watcher = None;
             }
+            snap_mut.snapshot_seq = snap_mut.snapshot_seq.wrapping_add(1);
         }
     }
 
@@ -826,21 +876,55 @@ impl DiskFreshnessStore {
     fn apply_and_commit(
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
-        mut snap: Snapshot,
+        base_snap: &Arc<Snapshot>,
         plan: RefreshPlan,
         real_root: &Path,
         captured_at_ns: i128,
         seen_seq: u64,
         policy: Option<&ReadPolicy>,
         watch_seq: Option<u64>,
+        verify_baseline: bool,
     ) -> ApplyOutcome {
         let mut index = search.write().unwrap_or_else(PoisonError::into_inner);
         if !index.is_workspace_indexed() {
             return ApplyOutcome::NotIndexed;
         }
-        if index.generation() != snap.generation {
+        if index.generation() != base_snap.generation {
             return ApplyOutcome::GenerationMismatch;
         }
+
+        // Verify snapshot_seq and watch event_seq under `entries` (lock order: search -> entries
+        // -> watch_state) BEFORE mutating `index`, then release `entries` before tree-sitter
+        // parsing so concurrent readers of other workspaces are never blocked.
+        let key = Arc::as_ptr(search) as usize;
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+            let Some((weak, current)) = entries.get(&key) else {
+                return ApplyOutcome::GenerationMismatch;
+            };
+            if weak.upgrade().is_none_or(|w| !Arc::ptr_eq(&w, search))
+                || current.generation != base_snap.generation
+                || current.snapshot_seq != base_snap.snapshot_seq
+            {
+                return ApplyOutcome::GenerationMismatch;
+            }
+            if let Some(exp_wseq) = watch_seq {
+                let Some((cur_w, exp_w)) = current.watcher.as_ref().zip(base_snap.watcher.as_ref())
+                else {
+                    return ApplyOutcome::GenerationMismatch;
+                };
+                if !Arc::ptr_eq(cur_w, exp_w) {
+                    return ApplyOutcome::GenerationMismatch;
+                }
+                let guard = cur_w.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.event_seq != exp_wseq {
+                    return ApplyOutcome::GenerationMismatch;
+                }
+            }
+        }
+
+        let mut snap = (**base_snap).clone();
         for rel in &plan.deletes {
             let abs = real_root.join(rel).to_string_lossy().into_owned();
             index.remove_path(&abs);
@@ -868,24 +952,16 @@ impl DiskFreshnessStore {
         for (meta_rel, meta_sig) in plan.meta_updates {
             snap.meta_files.insert(meta_rel, meta_sig);
         }
-        if let Some(w) = &snap.watcher {
-            let mut guard = w.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(wseq) = watch_seq {
-                guard.mark_consumed(wseq);
-            }
-            let degraded = guard.watcher.is_none();
-            drop(guard);
-            if degraded {
-                snap.watcher = None;
-            }
-        }
         snap.pending_paths.clear();
         snap.generation = new_generation;
         snap.captured_at_ns = captured_at_ns;
         snap.captured_policy = policy.cloned();
+        if verify_baseline {
+            snap.baseline_verified = true;
+        }
         // Commit the snapshot while still holding `search.write()` so no concurrent reader or
         // retrying sync can observe `new_generation` before `self.entries` reflects it.
-        self.put_synced(search, snap, seen_seq);
+        self.put_synced(search, snap, seen_seq, watch_seq);
         ApplyOutcome::Committed
     }
 
@@ -894,29 +970,58 @@ impl DiskFreshnessStore {
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
         mut snap: Snapshot,
         seen_seq: u64,
+        watch_seq: Option<u64>,
     ) {
         let key = Arc::as_ptr(search) as usize;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let mut next_snapshot_seq = snap.snapshot_seq.wrapping_add(1);
+        let mut force_resync_needed = false;
         if let Some((weak, existing)) = entries.get(&key)
             && weak.upgrade().is_some_and(|w| Arc::ptr_eq(&w, search))
-            && existing.force_sync
-            && existing.force_sync_seq != seen_seq
         {
-            snap.force_sync = true;
-            snap.force_sync_seq = existing.force_sync_seq;
+            next_snapshot_seq = existing.snapshot_seq.wrapping_add(1);
+            if existing.force_sync && existing.force_sync_seq != seen_seq {
+                snap.force_sync = true;
+                snap.force_sync_seq = existing.force_sync_seq;
+            } else {
+                snap.force_sync = false;
+                snap.force_sync_seq = seen_seq;
+            }
         } else {
             snap.force_sync = false;
             snap.force_sync_seq = seen_seq;
         }
-        entries.insert(key, (Arc::downgrade(search), snap));
+        if let Some(w) = &snap.watcher {
+            let mut guard = w.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(wseq) = watch_seq {
+                if guard.event_seq == wseq {
+                    let _ = guard.mark_consumed(wseq);
+                } else {
+                    // A concurrent thread drained newer events while we applied edits; force one
+                    // verification pass on the next sync so no concurrent deletion is ever missed.
+                    force_resync_needed = true;
+                }
+            }
+            let degraded = guard.watcher.is_none();
+            drop(guard);
+            if degraded {
+                snap.watcher = None;
+            }
+        }
+        if force_resync_needed {
+            snap.force_sync = true;
+            snap.force_sync_seq = snap.force_sync_seq.wrapping_add(1);
+        }
+        snap.snapshot_seq = next_snapshot_seq;
+        entries.insert(key, (Arc::downgrade(search), Arc::new(snap)));
     }
 
     fn get_matching(
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
         generation: u64,
-    ) -> Option<Snapshot> {
+    ) -> Option<Arc<Snapshot>> {
         let key = Arc::as_ptr(search) as usize;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, (weak, _)| weak.strong_count() > 0);
@@ -925,14 +1030,14 @@ impl DiskFreshnessStore {
         if !Arc::ptr_eq(&alive, search) || snap.generation != generation {
             return None;
         }
-        Some(snap.clone())
+        Some(Arc::clone(snap))
     }
 
     fn put(&self, search: &Arc<RwLock<WorkspaceCodeSearch>>, snap: Snapshot) {
         let key = Arc::as_ptr(search) as usize;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, (weak, _)| weak.strong_count() > 0);
-        entries.insert(key, (Arc::downgrade(search), snap));
+        entries.insert(key, (Arc::downgrade(search), Arc::new(snap)));
     }
 
     fn remove(&self, search: &Arc<RwLock<WorkspaceCodeSearch>>) {
@@ -943,7 +1048,7 @@ impl DiskFreshnessStore {
 }
 
 enum SnapshotLookup {
-    Matched(Box<Snapshot>),
+    Matched(Arc<Snapshot>),
     Absent,
     Stale,
     StaleForced,
@@ -1729,15 +1834,18 @@ mod tests {
             DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
         store.capture_if_stale(&search, &scratch.0, None);
 
+        // First sync verifies the initial capture baseline once; subsequent clean syncs take the
+        // zero-stat O(1) watch fast path without any full stat sweep.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
         store.sync_if_indexed(&search, &scratch.0, &disk, None);
         store.sync_if_indexed(&search, &scratch.0, &disk, None);
 
         #[cfg(target_os = "linux")]
         {
             assert!(store.has_active_watcher(&search));
+            assert_eq!(store.full_scans(), 1);
             assert_eq!(store.watch_clean_hits(), 2);
             assert_eq!(store.watch_dirty_hits(), 0);
-            assert_eq!(store.full_scans(), 0);
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1745,7 +1853,7 @@ mod tests {
             assert_eq!(store.watch_clean_hits(), 0);
             assert_eq!(store.watch_dirty_hits(), 0);
             assert_eq!(store.active_budget_watchers(), 0);
-            assert_eq!(store.full_scans(), 2);
+            assert_eq!(store.full_scans(), 3);
         }
         assert!(!search.read().unwrap().search("steady_sym", 10).is_empty());
     }
@@ -1770,6 +1878,10 @@ mod tests {
         let store =
             DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
         store.capture_if_stale(&search, &scratch.0, None);
+        // Complete the one-time baseline verification pass so subsequent mutations hit the watch path.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        #[cfg(target_os = "linux")]
+        let baseline_scans = store.full_scans();
 
         // 1. Same-length rapid edit within the same millisecond.
         let edited = "pub fn omega_two() -> i32 { 2 }\n";
@@ -1784,7 +1896,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             assert_eq!(store.watch_dirty_hits(), 1);
-            assert_eq!(store.full_scans(), 0);
+            assert_eq!(store.full_scans(), baseline_scans);
         }
 
         // 2. Create a new file inside a previously empty nested directory.
@@ -1802,7 +1914,7 @@ mod tests {
                 .is_empty()
         );
         #[cfg(target_os = "linux")]
-        assert_eq!(store.full_scans(), 0);
+        assert_eq!(store.full_scans(), baseline_scans);
 
         // 3. Create a brand-new directory and file inside it, then edit that file.
         fs::create_dir_all(scratch.0.join("src/fresh_sub")).unwrap();
@@ -1881,13 +1993,13 @@ mod tests {
         let store =
             DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
         store.capture_if_stale(&search, &scratch.0, None);
-
-        // Same policy (`None`) uses the O(1) clean fast path.
+        // Verify initial baseline, then confirm repeat same-policy sync hits the O(1) clean path.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
         store.sync_if_indexed(&search, &scratch.0, &disk, None);
         #[cfg(target_os = "linux")]
         {
             assert_eq!(store.watch_clean_hits(), 1);
-            assert_eq!(store.full_scans(), 0);
+            assert_eq!(store.full_scans(), 1);
         }
 
         // Switching to a stricter policy must bypass clean fast path and drop denied paths at once.
@@ -1896,7 +2008,7 @@ mod tests {
             ..Default::default()
         };
         store.sync_if_indexed(&search, &scratch.0, &disk, Some(&stricter));
-        assert!(store.full_scans() >= 1);
+        assert!(store.full_scans() >= 2);
         {
             let guard = search.read().unwrap();
             assert!(guard.search("restricted_private_vault", 10).is_empty());
@@ -1982,7 +2094,8 @@ mod tests {
         {
             let key = Arc::as_ptr(&search) as usize;
             let mut entries = store.entries.lock().unwrap();
-            entries.get_mut(&key).unwrap().1.captured_at_ns += RACY_WINDOW_NS + 1_000_000_000;
+            Arc::make_mut(&mut entries.get_mut(&key).unwrap().1).captured_at_ns +=
+                RACY_WINDOW_NS + 1_000_000_000;
         }
 
         // Clean parallel sweep across >256 tracked files.
@@ -2037,6 +2150,8 @@ mod tests {
             store.has_active_watcher(&search),
             "linked worktree `.git` regular file must not degrade watcher"
         );
+        // Complete the initial baseline verification pass so subsequent edits use the watch path.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
 
         fs::write(scratch.0.join("a.rs"), "pub fn updated_beacon() {}\n").unwrap();
 
@@ -2083,5 +2198,141 @@ mod tests {
         store.sync_if_indexed(&search, &scratch.0, &disk, None);
         #[cfg(target_os = "linux")]
         assert_eq!(store.watch_clean_hits(), 2);
+    }
+
+    #[test]
+    fn initial_capture_reconciles_pre_watch_edit_and_creation_before_blessing_clean_fast_path() {
+        use crate::disk::freshness_watch::{MAX_WATCH_DIRS, MAX_WATCHED_WORKSPACES};
+
+        let scratch = Scratch::new("pre-watch-drift");
+        let root_str = scratch.0.to_str().unwrap().to_owned();
+        fs::write(
+            scratch.0.join("a.rs"),
+            "pub fn amber_initial() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let disk = DiskFs::open(&root_str).unwrap();
+        let mut idx = WorkspaceCodeSearch::new(&root_str).unwrap();
+        idx.index_workspace(&disk, None).unwrap();
+        let search = Arc::new(RwLock::new(idx));
+        let store =
+            DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
+
+        // Mutate an indexed file and create a new file AFTER `index_workspace` and BEFORE
+        // `capture` arms its `inotify` watches (so the kernel queue has zero events).
+        let replacement = "pub fn cobalt_edited() -> i32 { 2 }\n";
+        assert_eq!(
+            replacement.len(),
+            "pub fn amber_initial() -> i32 { 1 }\n".len()
+        );
+        fs::write(scratch.0.join("a.rs"), replacement).unwrap();
+        fs::write(
+            scratch.0.join("added.rs"),
+            "pub fn garnet_added_file() {}\n",
+        )
+        .unwrap();
+
+        store.capture_if_stale(&search, &scratch.0, None);
+
+        // First sync must reconcile pre-watch drift instead of returning a false watch-clean hit.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        {
+            let guard = search.read().unwrap();
+            assert!(!guard.search("cobalt_edited", 10).is_empty());
+            assert!(guard.search("amber_initial", 10).is_empty());
+            assert!(!guard.search("garnet_added_file", 10).is_empty());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(store.full_scans(), 1);
+            assert_eq!(store.watch_clean_hits(), 0);
+        }
+
+        // Once the baseline is verified, subsequent clean syncs take the O(1) watch-clean path.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(store.full_scans(), 1);
+            assert_eq!(store.watch_clean_hits(), 1);
+        }
+    }
+
+    #[test]
+    fn stale_refresh_retries_instead_of_resurrecting_deleted_file_when_peer_consumes_delete() {
+        use crate::disk::freshness_watch::{MAX_WATCH_DIRS, MAX_WATCHED_WORKSPACES};
+
+        let scratch = Scratch::new("no-resurrection");
+        let root_str = scratch.0.to_str().unwrap().to_owned();
+        fs::write(scratch.0.join("keep.rs"), "pub fn keeper_anchor() {}\n").unwrap();
+
+        let disk = DiskFs::open(&root_str).unwrap();
+        let mut idx = WorkspaceCodeSearch::new(&root_str).unwrap();
+        idx.index_workspace(&disk, None).unwrap();
+        let search = Arc::new(RwLock::new(idx));
+        let store = Arc::new(DiskFreshnessStore::with_isolated_watch_budget(
+            MAX_WATCHED_WORKSPACES,
+            MAX_WATCH_DIRS,
+        ));
+        store.capture_if_stale(&search, &scratch.0, None);
+        // Verify initial baseline so subsequent mutations run on the watch fast path.
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+
+        // Create `ephemeral.rs` so Sync A reads it into a RefreshPlan and pauses at `before_apply`.
+        let ephemeral = scratch.0.join("ephemeral.rs");
+        fs::write(&ephemeral, "pub fn ghost_resurrection_probe() {}\n").unwrap();
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let a_search = Arc::clone(&search);
+        let a_store = Arc::clone(&store);
+        let a_root = scratch.0.clone();
+        let a_root_str = root_str.clone();
+        let a_release = Arc::clone(&release);
+        let handle = thread::spawn(move || {
+            let a_disk = DiskFs::open(&a_root_str).unwrap();
+            let mut fired = false;
+            a_store.sync_if_indexed_with_hook(&a_search, &a_root, &a_disk, None, &mut || {
+                if !fired {
+                    fired = true;
+                    paused_tx.send(()).unwrap();
+                    a_release.wait();
+                }
+            });
+        });
+
+        paused_rx.recv().unwrap();
+
+        // Delete `ephemeral.rs` while Sync A is paused, then run Sync B which consumes the
+        // deletion without bumping `index.generation()` (ephemeral.rs was never indexed).
+        let gen_before_b = search.read().unwrap().generation();
+        fs::remove_file(&ephemeral).unwrap();
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        assert_eq!(
+            search.read().unwrap().generation(),
+            gen_before_b,
+            "Sync B consumes the deletion without bumping index generation"
+        );
+
+        // Unblock Sync A: it must detect snapshot_seq/event_seq drift and retry instead of
+        // applying its stale plan and resurrecting the deleted file.
+        release.wait();
+        handle.join().unwrap();
+
+        let guard = search.read().unwrap();
+        assert!(guard.is_workspace_indexed());
+        assert!(
+            guard.search("ghost_resurrection_probe", 10).is_empty(),
+            "stale refresh must never resurrect a deleted file after peer consumed the deletion"
+        );
+        assert!(!guard.search("keeper_anchor", 10).is_empty());
+        drop(guard);
+
+        // Subsequent clean sync resumes the O(1) watch-clean path.
+        #[cfg(target_os = "linux")]
+        let clean_before = store.watch_clean_hits();
+        store.sync_if_indexed(&search, &scratch.0, &disk, None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(store.watch_clean_hits(), clean_before + 1);
     }
 }

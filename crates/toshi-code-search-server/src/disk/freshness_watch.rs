@@ -61,6 +61,7 @@ const WATCH_MASK: u32 = libc::IN_MODIFY
     | libc::IN_ONLYDIR;
 
 /// Result of draining queued filesystem watch events for one workspace.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WatchDelta {
     /// Zero events drained and no queue overflow.

@@ -562,7 +562,8 @@ fn warm_server_search_uses_watch_fast_path_and_detects_nested_and_gitignore_chan
     assert!(!first.is_error, "{first:?}");
     assert!(first.text.contains("src/lib.rs"), "{first:?}");
 
-    // Repeat warm search with zero disk edits takes the O(1) watch clean fast path on Linux.
+    // First warm search verifies the initial capture baseline once; the next warm search with
+    // zero disk edits takes the O(1) watch clean fast path on Linux.
     let second = run_search(
         &cache,
         &freshness,
@@ -571,10 +572,18 @@ fn warm_server_search_uses_watch_fast_path_and_detects_nested_and_gitignore_chan
         None,
     );
     assert!(!second.is_error, "{second:?}");
+    let third = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "watch_alpha", "mode": "trace"}),
+        None,
+    );
+    assert!(!third.is_error, "{third:?}");
     #[cfg(target_os = "linux")]
     {
+        assert_eq!(freshness.full_scans(), 1);
         assert_eq!(freshness.watch_clean_hits(), 1);
-        assert_eq!(freshness.full_scans(), 0);
     }
 
     // Creating a file inside a previously empty nested dir is caught immediately.
