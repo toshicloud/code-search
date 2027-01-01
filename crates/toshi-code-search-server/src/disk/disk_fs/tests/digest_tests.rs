@@ -582,3 +582,88 @@ fn scan_raw_tls_scratch_reuses_shrinks_oversized_and_clears_on_idle() {
     clear_scan_read_scratch();
     assert_eq!(scan_read_scratch_cap(), 0);
 }
+
+#[test]
+fn grouped_batch_io_preserves_shuffled_order_across_directories() {
+    let repo = Folder::new();
+    let dirs = ["alpha", "beta", "gamma", "delta"];
+    let mut created = Vec::new();
+    for (d_idx, dir) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(repo.0.join(dir)).unwrap();
+        for f_idx in 0..24usize {
+            let abs = repo.0.join(dir).join(format!("f_{f_idx:02}.rs"));
+            let body = format!("pub fn fn_{d_idx}_{f_idx}() -> usize {{ {f_idx} }}\n");
+            std::fs::write(&abs, &body).unwrap();
+            created.push((abs.to_string_lossy().into_owned(), body));
+        }
+    }
+    // Deterministic interleaved order so adjacent items always change parent directory.
+    let mut shuffled = Vec::with_capacity(created.len());
+    for f_idx in 0..24usize {
+        for d_idx in (0..dirs.len()).rev() {
+            shuffled.push(created[d_idx * 24 + f_idx].clone());
+        }
+    }
+    assert!(shuffled.len() >= 96);
+    let paths: Vec<&str> = shuffled.iter().map(|(p, _)| p.as_str()).collect();
+    let disk = DiskFs::open_without_git_index(repo.0.to_str().unwrap()).unwrap();
+
+    let stats = disk.stat_batch(&paths);
+    assert_eq!(stats.len(), paths.len());
+    for (i, res) in stats.into_iter().enumerate() {
+        let st = res.unwrap().unwrap();
+        assert_eq!(st.path, paths[i]);
+        assert_eq!(st.size, shuffled[i].1.len() as u64);
+    }
+
+    let reads = disk.read_batch(&paths);
+    assert_eq!(reads.len(), paths.len());
+    for (i, res) in reads.into_iter().enumerate() {
+        let c = res.unwrap();
+        assert_eq!(std::str::from_utf8(&c.bytes).unwrap(), shuffled[i].1);
+    }
+
+    let scans = disk.scan_raw_batch(&paths, 4096, &|orig_idx, bytes| {
+        let expected = shuffled[orig_idx].1.as_bytes();
+        bytes == expected && orig_idx % 2 == 0
+    });
+    assert_eq!(scans.len(), paths.len());
+    for (i, res) in scans.into_iter().enumerate() {
+        let hit = res.unwrap();
+        if i % 2 == 0 {
+            assert_eq!(hit.as_deref(), Some(shuffled[i].1.as_bytes()));
+        } else {
+            assert!(hit.is_none());
+        }
+    }
+}
+
+#[test]
+fn snippet_cache_caches_old_files_and_respects_racy_window() {
+    let repo = Folder::new();
+    let path = repo.0.join("cached.rs");
+    std::fs::write(&path, "fn cached(){").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut st_old = fstat_fd(&file).unwrap();
+    st_old.st_mtime = 1_000;
+    st_old.st_mtime_nsec = 0;
+    st_old.st_ctime = 1_000;
+    st_old.st_ctime_nsec = 0;
+    let mut st_new = st_old;
+    st_new.st_mtime = 1_000_000;
+    st_new.st_ctime = 1_000_000;
+    let now_ns = Some(1_000_001i128 * 1_000_000_000);
+    let sha = content_hash(b"fn cached(){");
+
+    snippet_cache::clear();
+    assert_eq!(snippet_cache::len(), 0);
+    snippet_cache::insert(&st_new, sha, "fn cached(){", now_ns);
+    assert_eq!(snippet_cache::len(), 0, "fresh file inside racy window must not cache");
+    assert_eq!(snippet_cache::get(&st_new, &sha, now_ns), None);
+
+    snippet_cache::insert(&st_old, sha, "fn cached(){", now_ns);
+    assert_eq!(snippet_cache::get(&st_old, &sha, now_ns).as_deref(), Some("fn cached(){"));
+    assert_eq!(snippet_cache::get(&st_old, &[9u8; 32], now_ns), None);
+    snippet_cache::clear();
+    assert_eq!(snippet_cache::len(), 0);
+}

@@ -5,6 +5,7 @@ use super::*;
 pub(crate) fn clear_idle_caches() {
     super::pinned::clear_scan_read_scratch();
     super::parents::clear();
+    super::snippet_cache::clear();
     crate::disk::git_index::clear_snapshot_cache();
     crate::disk::shard_lineage::clear_oid_cache();
     if let Some(cache) = STAT_DIGEST_CACHE.get() {

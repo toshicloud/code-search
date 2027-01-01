@@ -52,6 +52,19 @@ pub(crate) fn open_at(at: libc::c_int, name: &OsStr, flags: libc::c_int) -> io::
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Lazily loaded `.git/index` snapshot and `(git_blob_oid, size) -> sha256` side-table so clean
+/// watch-hit warm queries never open or read `.git/` metadata.
+struct GitIndexState {
+    git_index: Option<Arc<GitIndexSnapshot>>,
+    cache_root: Option<CacheRoot>,
+    oid_map: Mutex<Arc<OidShaMap>>,
+}
+
+struct LazyGitIndex {
+    policy: Option<ReadPolicy>,
+    state: OnceLock<GitIndexState>,
+}
+
 /// A read-only view of the daemon's disk for code-search pre-warm walks: only folders and regular files below the
 /// root, never through a link, at most [`DEFAULT_MAX_FILE_BYTES`] and one byte.
 pub struct DiskFs {
@@ -61,12 +74,8 @@ pub struct DiskFs {
     real_root: PathBuf,
     /// The real root, held open from the start: every read walks down from this handle, one part at a time.
     pinned: OwnedFd,
-    /// Optional read-only `.git/index` snapshot for zero-read stat digests on clean tracked files.
-    git_index: Option<Arc<GitIndexSnapshot>>,
-    /// Cache root for persisting newly discovered `(git_blob_oid, size) -> content_sha256` mappings lazily.
-    cache_root: Option<CacheRoot>,
-    /// In-memory `(oid, size) -> sha256` side-table, flushed lazily on drop only when dirty.
-    oid_map: Mutex<Arc<OidShaMap>>,
+    /// Optional lazy `.git/index` loader; `None` for subtree-scoped handles.
+    git_loader: Option<LazyGitIndex>,
     /// On a cold walk, let read compute the digest instead of opening the same file twice.
     skip_cold_stat_digest: bool,
     /// Pool priority used for batch operations (`Foreground` for interactive queries,
@@ -85,9 +94,12 @@ pub struct DiskFs {
 impl Drop for DiskFs {
     fn drop(&mut self) {
         // Only a private copy can have dirty entries. Never clone a clean map on drop.
-        if let (Some(idx), Some(root)) = (&self.git_index, &self.cache_root)
+        if let Some(loader) = &mut self.git_loader
+            && let Some(state) = loader.state.get_mut()
+            && let (Some(idx), Some(root)) = (&state.git_index, &state.cache_root)
             && let Some(map) = Arc::get_mut(
-                self.oid_map
+                state
+                    .oid_map
                     .get_mut()
                     .unwrap_or_else(PoisonError::into_inner),
             )
@@ -107,6 +119,16 @@ impl DiskFs {
     /// caller then reads through this view is still its own to check.
     pub fn open_readable(root: &str, policy: Option<&ReadPolicy>) -> io::Result<Self> {
         let real_root = std::fs::canonicalize(root)?;
+        Self::open_readable_canonical(root, real_root, policy)
+    }
+
+    /// Open a confined handle using an already-canonicalized workspace root and lazy `.git/index`
+    /// loading so clean watch-hit requests skip all `.git/` opens and reads.
+    pub(crate) fn open_readable_canonical(
+        root: &str,
+        real_root: PathBuf,
+        policy: Option<&ReadPolicy>,
+    ) -> io::Result<Self> {
         let pinned = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?;
         Ok(Self::from_pinned(root, real_root, pinned, policy))
     }
@@ -116,14 +138,19 @@ impl DiskFs {
     /// so opening the handle never reads sibling `.gitattributes` or `.git/` files outside the lease.
     pub fn open_without_git_index(root: &str) -> io::Result<Self> {
         let real_root = std::fs::canonicalize(root)?;
+        Self::open_without_git_index_canonical(root, real_root)
+    }
+
+    pub(crate) fn open_without_git_index_canonical(
+        root: &str,
+        real_root: PathBuf,
+    ) -> io::Result<Self> {
         let pinned = crate::disk::code_search_prewarm::open_dir_nofollow(&real_root)?;
         Ok(Self {
             root: root.trim_end_matches('/').to_owned(),
             real_root,
             pinned,
-            git_index: None,
-            cache_root: None,
-            oid_map: Mutex::default(),
+            git_loader: None,
             skip_cold_stat_digest: false,
             pool_priority: PoolPriority::Foreground,
             #[cfg(test)]
@@ -137,9 +164,33 @@ impl DiskFs {
         })
     }
 
+    fn git_state(&self) -> Option<&GitIndexState> {
+        let loader = self.git_loader.as_ref()?;
+        Some(loader.state.get_or_init(|| {
+            let git_index = GitIndexSnapshot::load_readable(&self.real_root, loader.policy.as_ref());
+            let cache_root = (!cfg!(test))
+                .then(|| {
+                    resolve_cache_root_from(
+                        std::env::var_os("XDG_CACHE_HOME"),
+                        std::env::var_os("HOME"),
+                    )
+                })
+                .flatten();
+            let oid_map = match (&git_index, &cache_root) {
+                (Some(idx), Some(cache)) => OidShaMap::load(cache, &idx.repo_id),
+                _ => Arc::default(),
+            };
+            GitIndexState {
+                git_index,
+                cache_root,
+                oid_map: Mutex::new(oid_map),
+            }
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn has_git_index(&self) -> bool {
-        self.git_index.is_some()
+        self.git_state().is_some_and(|s| s.git_index.is_some())
     }
 
     pub(crate) fn from_pinned(
@@ -148,26 +199,14 @@ impl DiskFs {
         pinned: OwnedFd,
         policy: Option<&ReadPolicy>,
     ) -> Self {
-        let git_index = GitIndexSnapshot::load_readable(&real_root, policy);
-        let cache_root = (!cfg!(test))
-            .then(|| {
-                resolve_cache_root_from(
-                    std::env::var_os("XDG_CACHE_HOME"),
-                    std::env::var_os("HOME"),
-                )
-            })
-            .flatten();
-        let oid_map = match (&git_index, &cache_root) {
-            (Some(idx), Some(cache)) => OidShaMap::load(cache, &idx.repo_id),
-            _ => Arc::default(),
-        };
         Self {
             root: root.trim_end_matches('/').to_owned(),
             real_root,
             pinned,
-            git_index,
-            cache_root,
-            oid_map: Mutex::new(oid_map),
+            git_loader: Some(LazyGitIndex {
+                policy: policy.cloned(),
+                state: OnceLock::new(),
+            }),
             skip_cold_stat_digest: false,
             pool_priority: PoolPriority::Foreground,
             #[cfg(test)]
@@ -193,13 +232,20 @@ impl DiskFs {
 
     #[cfg(test)]
     pub(crate) fn with_cache_root(mut self, root: CacheRoot) -> Self {
-        let map = self
-            .git_index
-            .as_ref()
-            .map(|idx| OidShaMap::load(&root, &idx.repo_id))
-            .unwrap_or_default();
-        self.cache_root = Some(root);
-        self.oid_map = Mutex::new(map);
+        if let Some(loader) = &mut self.git_loader {
+            let git_index = GitIndexSnapshot::load_readable(&self.real_root, loader.policy.as_ref());
+            let map = git_index
+                .as_ref()
+                .map(|idx| OidShaMap::load(&root, &idx.repo_id))
+                .unwrap_or_default();
+            let state = OnceLock::new();
+            let _ = state.set(GitIndexState {
+                git_index,
+                cache_root: Some(root),
+                oid_map: Mutex::new(map),
+            });
+            loader.state = state;
+        }
         self
     }
 
@@ -223,9 +269,10 @@ mod idle;
 pub(crate) use idle::{clear_idle_caches, prune_stale_root_fds};
 mod parents;
 mod pinned;
-use pinned::fstat_fd;
+use pinned::{fstat_fd, same_stat_identity};
 mod pool;
 mod snapshot_cache;
+mod snippet_cache;
 pub(super) use snapshot_cache::SnapshotCache;
 
 /// Maximum entries retained in the process-local racy-safe stat-to-SHA-256 cache.
@@ -631,11 +678,18 @@ impl ContentBacking for DiskContentBacking {
         let (leaf, parents) = parts.split_last()?;
         let root_fd = open_cached_root(workspace_root)?;
         let file = std::fs::File::from(parents::open(&root_fd, parents, leaf)?);
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > DEFAULT_MAX_FILE_BYTES as u64 {
+        let st_before = fstat_fd(&file).ok()?;
+        let size = u64::try_from(st_before.st_size).ok()?;
+        if (st_before.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || size > DEFAULT_MAX_FILE_BYTES as u64
+        {
             return None;
         }
-        let mut bytes = Vec::with_capacity((meta.len() as usize).min(DEFAULT_MAX_FILE_BYTES));
+        let now_ns = now_unix_nanos();
+        if let Some(cached) = snippet_cache::get(&st_before, expected_sha256, now_ns) {
+            return Some(cached);
+        }
+        let mut bytes = Vec::with_capacity((size as usize).min(DEFAULT_MAX_FILE_BYTES));
         (&file)
             .take(DEFAULT_MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -643,16 +697,22 @@ impl ContentBacking for DiskContentBacking {
         if bytes.len() > DEFAULT_MAX_FILE_BYTES {
             return None;
         }
-        match String::from_utf8(bytes) {
-            Ok(text) => (content_hash(text.as_bytes()) == *expected_sha256).then_some(text),
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => (content_hash(text.as_bytes()) == *expected_sha256).then_some(text)?,
             Err(err) if !err.as_bytes().contains(&0) => {
                 let lossy = String::from_utf8_lossy(err.as_bytes());
                 (lossy.len() <= DEFAULT_MAX_FILE_BYTES
                     && content_hash(lossy.as_bytes()) == *expected_sha256)
-                    .then(|| lossy.into_owned())
+                    .then(|| lossy.into_owned())?
             }
-            Err(_) => None,
+            Err(_) => return None,
+        };
+        if let Ok(st_after) = fstat_fd(&file)
+            && same_stat_identity(&st_before, &st_after)
+        {
+            snippet_cache::insert(&st_after, *expected_sha256, &text, now_ns);
         }
+        Some(text)
     }
 }
 

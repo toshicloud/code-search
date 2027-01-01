@@ -452,9 +452,10 @@ pub(super) fn search(
     // workspace-wide `.git/` metadata or sibling `.gitattributes` files outside the leased subtree,
     // and skip fallback stat hashing since `index_subtree` never reopens shards from stat digests.
     let disk = if root == workspace {
-        disk::DiskFs::open_readable(base_str, policy)
+        disk::DiskFs::open_readable_canonical(base_str, base.clone(), policy)
     } else {
-        disk::DiskFs::open_without_git_index(base_str).map(|d| d.with_skip_cold_stat_digest(true))
+        disk::DiskFs::open_without_git_index_canonical(base_str, base.clone())
+            .map(|d| d.with_skip_cold_stat_digest(true))
     };
     let disk = match disk {
         Ok(disk) => disk,
