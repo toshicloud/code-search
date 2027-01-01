@@ -761,6 +761,6 @@ impl CodeSearchIndex {
 }
 
 /// Whether `shard` holds any document whose path is denied by ingest secret policy.
-fn shard_holds_denied_path(shard: &ImmutableShard) -> bool {
+pub(super) fn shard_holds_denied_path(shard: &ImmutableShard) -> bool {
     (0..shard.doc_count()).any(|id| shard.path(id).is_none_or(super::ingest_guard::is_denied_secret_path))
 }

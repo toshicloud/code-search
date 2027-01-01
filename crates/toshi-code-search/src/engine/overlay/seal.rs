@@ -10,6 +10,29 @@ struct BaseCopy<'a> {
     tests: Vec<bool>,
 }
 
+impl IndexedDoc {
+    pub(in crate::engine) fn shard_input(&self, doc_id: u32) -> ShardDocInput<'_> {
+        let (content, raw_len, content_deflated) = self.content.raw_or_deflate();
+        ShardDocInput {
+            doc_id,
+            path: &self.path,
+            content,
+            raw_len,
+            content_deflated,
+            precomputed_trigrams: self.trigrams.as_input(),
+            sha256: self.sha256,
+            sha256_ascii: if self.sha256.is_none() { DocRef::Delta(self).sha256_text_borrowed() } else { None },
+            total_lines: self.total_lines,
+            field_lens: [self.prod_symbol_len, self.test_symbol_len, self.path_len, self.doc_header_len, self.body_len],
+            is_test_file: self.is_test_file,
+            body_truncated: self.body_truncated,
+            class: self.class,
+            fallback_symbols: &self.fallback_symbols,
+            fallback_symbol_is_test: &self.fallback_symbol_is_test,
+        }
+    }
+}
+
 impl CodeSearchIndex {
 
     /// Every live doc of both layers as one shard's bytes. The delta's terms keep their ids and its docs theirs;
@@ -61,24 +84,7 @@ impl CodeSearchIndex {
         });
         let mut docs = Vec::with_capacity(self.docs.len() + copies.len());
         for (&doc_id, doc) in &self.docs {
-            let (content, raw_len, content_deflated) = doc.content.raw_or_deflate();
-            docs.push(ShardDocInput {
-                doc_id,
-                path: &doc.path,
-                content,
-                raw_len,
-                content_deflated,
-                precomputed_trigrams: doc.trigrams.as_input(),
-                sha256: doc.sha256,
-                sha256_ascii: if doc.sha256.is_none() { DocRef::Delta(doc).sha256_text_borrowed() } else { None },
-                total_lines: doc.total_lines,
-                field_lens: [doc.prod_symbol_len, doc.test_symbol_len, doc.path_len, doc.doc_header_len, doc.body_len],
-                is_test_file: doc.is_test_file,
-                body_truncated: doc.body_truncated,
-                class: doc.class,
-                fallback_symbols: &doc.fallback_symbols,
-                fallback_symbol_is_test: &doc.fallback_symbol_is_test,
-            });
+            docs.push(doc.shard_input(doc_id));
         }
         let base = self.base.as_ref();
         for copy in &copies {

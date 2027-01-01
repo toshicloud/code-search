@@ -1,5 +1,9 @@
 //! Doc-level trigram prefilter. A query is a necessary condition, never a proof of a match.
 
+mod seen;
+pub use seen::clear_trigram_scratch;
+pub(crate) use seen::extract_worker_trigrams;
+
 use super::super::casefold::{fold_ascii_lowercase_into, lower};
 use super::*;
 
@@ -35,6 +39,10 @@ fn is_valid_trigram_key(key: u32) -> bool {
     if key & EXACT_CASE_BIT != 0 { has_upper } else { !has_upper }
 }
 
+fn special_ascii_fold(raw: &[u8]) -> bool {
+    raw.windows(3).any(|w| w == "K".as_bytes()) || raw.windows(2).any(|w| w == "ſ".as_bytes())
+}
+
 /// All the file's keys or none: a partial index could suppress a live grep match.
 pub(crate) fn extract_doc_trigrams(raw: &[u8], body_truncated: bool) -> Option<Box<[u32]>> {
     if body_truncated {
@@ -43,7 +51,7 @@ pub(crate) fn extract_doc_trigrams(raw: &[u8], body_truncated: bool) -> Option<B
     let mut folded = Vec::with_capacity(raw.len());
     // Unicode simple folding can match ASCII k and s against these two non-ASCII characters.
     if !fold_ascii_lowercase_into(raw, &mut folded)
-        && (raw.windows(3).any(|w| w == "K".as_bytes()) || raw.windows(2).any(|w| w == "ſ".as_bytes()))
+        && special_ascii_fold(raw)
     {
         return None;
     }

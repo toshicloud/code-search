@@ -486,6 +486,15 @@ impl DiskShardStore {
 }
 
 impl IndexShardStore for DiskShardStore {
+    #[cfg(unix)]
+    fn create_scratch_file(&self) -> Option<(File, File)> {
+        super::safe_fs::scratch_pair(self.shards_dir(true)?)
+    }
+
+    fn advise_scratch_dontneed(&self, file: &File) {
+        super::safe_fs::advise_scratch_dontneed(file);
+    }
+
     fn load_shard(&self, key: &str) -> Option<ShardBytes> {
         let name = shard_name(key)?;
         let dir = self.shards_dir(false)?;

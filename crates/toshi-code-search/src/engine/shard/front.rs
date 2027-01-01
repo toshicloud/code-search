@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use super::{push_varint, read_varint, slice_at, u32_at, write::to_u32};
 
-const RESTART: usize = 16;
+pub(super) const RESTART: usize = 16;
 
 fn common(a: &str, b: &str) -> usize {
     a.floor_char_boundary(a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count())
@@ -17,21 +17,27 @@ pub(super) fn terms_section(strings: &[&str]) -> Result<Vec<u8>, &'static str> {
         if id != 0 && text <= prev {
             return Err("unsorted strings");
         }
-        let mut shared = 0;
         if id.is_multiple_of(RESTART) {
             let at = 4 + 4 * (id / RESTART);
             let off = to_u32(out.len(), "string table past u32")?;
             out[at..at + 4].copy_from_slice(&off.to_le_bytes());
-        } else {
-            shared = common(prev, text);
-            push_varint(&mut out, to_u32(shared, "prefix past u32")?);
         }
-        let suffix = &text.as_bytes()[shared..];
-        push_varint(&mut out, to_u32(suffix.len(), "suffix past u32")?);
-        out.extend_from_slice(suffix);
+        append_term(&mut out, id, prev, text)?;
         prev = text;
     }
     Ok(out)
+}
+
+pub(super) fn append_term(out: &mut Vec<u8>, id: usize, prev: &str, text: &str) -> Result<(), &'static str> {
+    let mut shared = 0;
+    if !id.is_multiple_of(RESTART) {
+        shared = common(prev, text);
+        push_varint(out, to_u32(shared, "prefix past u32")?);
+    }
+    let suffix = &text.as_bytes()[shared..];
+    push_varint(out, to_u32(suffix.len(), "suffix past u32")?);
+    out.extend_from_slice(suffix);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]

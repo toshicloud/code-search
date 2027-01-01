@@ -37,6 +37,7 @@
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
 mod adaptive;
+pub(super) mod cold;
 mod splits;
 mod bp128;
 pub(super) mod content_cache;

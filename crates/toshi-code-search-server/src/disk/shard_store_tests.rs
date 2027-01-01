@@ -777,3 +777,6 @@ mod retention;
 
 #[path = "streaming_shard_tests.rs"]
 mod streaming;
+
+#[path = "cold_shard_tests.rs"]
+mod cold;

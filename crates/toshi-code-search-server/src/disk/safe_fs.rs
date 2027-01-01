@@ -53,6 +53,20 @@ impl<W: io::Write> io::Write for LimitedWriter<W> {
     }
 }
 
+/// Create separate read and write handles, then unlink before returning.
+#[cfg(unix)]
+pub(crate) fn scratch_pair(dir: OwnedFd) -> Option<(File, File)> {
+    use std::hash::{BuildHasher, RandomState};
+    let dir = DirFd::from_owned_fd(dir);
+    let nonce = RandomState::new().hash_one(std::process::id());
+    let name = format!("{TMP_PREFIX}run.{nonce:016x}");
+    let name = OsStr::new(&name);
+    let writer = dir.create_excl_nofollow(name, FILE_MODE).ok()?;
+    let reader = dir.open_file_nofollow(name);
+    dir.unlink_file(name).ok()?;
+    Some((File::from(writer), File::from(reader.ok()?)))
+}
+
 #[cfg(unix)]
 struct TempGuard<'a> {
     dir: &'a DirFd,

@@ -702,6 +702,18 @@ impl WorkspaceCodeSearch {
         prepared: PreparedWalkFile,
         stats: &mut IndexStats,
     ) -> bool {
+        let Some(doc) = self.count_walk_prepared(prepared, stats) else {
+            return false;
+        };
+        self.bump();
+        self.index.upsert_prepared(doc)
+    }
+
+    pub(super) fn count_walk_prepared(
+        &mut self,
+        prepared: PreparedWalkFile,
+        stats: &mut IndexStats,
+    ) -> Option<PreparedDoc> {
         let PreparedWalkFile {
             doc,
             cache_hit,
@@ -711,11 +723,7 @@ impl WorkspaceCodeSearch {
         stats.cache_hits += usize::from(cache_hit);
         self.cache_misses += usize::from(cache_miss);
         stats.cache_misses += usize::from(cache_miss);
-        let Some(doc) = doc else {
-            return false;
-        };
-        self.bump();
-        self.index.upsert_prepared(doc)
+        doc
     }
 
     /// Index `content` as the file `rel` from `prepared` where it was made for `rel`, else as

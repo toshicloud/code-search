@@ -10,7 +10,7 @@ pub(super) fn encode(
     list: List<'_>,
     docs: usize,
     out: &mut Vec<u8>,
-    origin: usize,
+    off: usize,
 ) -> Result<u64, &'static str> {
     let (df, singleton) = match list {
         List::Docs(ids) => (ids.len(), (ids[0], 1)),
@@ -20,7 +20,6 @@ pub(super) fn encode(
         return Ok(META_INLINE | (u64::from(singleton.0) << 32) | u64::from(singleton.1));
     }
     let start = out.len();
-    let off = start - origin;
     if off > MAX_ADDRESS || df > META_DF_MASK as usize {
         return Err("posting offset or frequency too large");
     }
