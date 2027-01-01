@@ -2,20 +2,18 @@
 //! The seal includes SHA-256 commitments to the blocks, checked on demand.
 use super::*;
 use crate::engine::caller_check::facts;
-use crate::sha256::sha256_bytes;
-use miniz_oxide::{deflate::compress_to_vec, inflate::decompress_to_vec_with_limit};
+use std::io::{self, Write};
 use std::ops::Range;
 
 const DOCS: usize = 16;
 const HEADER: usize = 48;
-const MAX_BLOCK: usize = 32 * 1024 * 1024;
 
 pub(super) struct Encoder {
     directory: Vec<u8>,
     raw: Vec<u8>,
     docs: usize,
     count: usize,
-    size: u32,
+    frames: blocks::Encoder,
 }
 
 impl Encoder {
@@ -23,7 +21,7 @@ impl Encoder {
         let blocks = count.div_ceil(DOCS);
         let offsets = HEADER + count * 8;
         let payload = offsets + (blocks + 1) * 4 + blocks * DIGEST_LEN;
-        let mut directory = vec![0; payload];
+        let mut directory = vec![0; offsets];
         directory[..4].copy_from_slice(&(DOCS as u32).to_le_bytes());
         directory[4..8].copy_from_slice(&(blocks as u32).to_le_bytes());
         for (i, off) in [HEADER, offsets, payload].into_iter().enumerate() {
@@ -34,69 +32,55 @@ impl Encoder {
             raw: Vec::new(),
             docs: 0,
             count,
-            size: 0,
+            frames: blocks::Encoder::default(),
         }
     }
 
-    /// Return a completed block to stream into memory or a scratch file.
-    pub(super) fn push(&mut self, bytes: &[u8], bloom: u64) -> Result<Option<Vec<u8>>, &'static str> {
+    /// Queue a completed block, flushing bounded batches in order.
+    pub(super) fn push(
+        &mut self,
+        bytes: &[u8],
+        bloom: u64,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         let at = HEADER + self.docs * 8;
         self.directory[at..at + 8].copy_from_slice(&bloom.to_le_bytes());
-        let block = self.docs / DOCS;
         self.docs += 1;
         push_varint(
             &mut self.raw,
-            write::to_u32(bytes.len(), "oversized mention record")?,
+            write::to_u32(bytes.len(), "oversized mention record").map_err(io::Error::other)?,
         );
+        if bytes.len() > blocks::MAX_BLOCK.saturating_sub(self.raw.len()) {
+            return Err(io::Error::other("oversized mention block"));
+        }
         self.raw.extend_from_slice(bytes);
         if self.docs != self.count && !self.docs.is_multiple_of(DOCS) {
-            return Ok(None);
+            return Ok(());
         }
-        let mut frame = vec![0];
-        if self.raw.len() > MAX_BLOCK {
-            return Err("oversized mention block");
-        }
-        if self.raw.len() > DOCS {
-            let compressed = compress_to_vec(&self.raw, 1);
-            if compressed.len() < self.raw.len() {
-                frame[0] = 1;
-                push_varint(&mut frame, self.raw.len() as u32);
-                frame.extend_from_slice(&compressed);
-            }
-        }
-        if frame[0] == 0 {
-            frame.extend_from_slice(&self.raw);
-        }
-        self.raw.clear();
-        self.size = self
-            .size
-            .checked_add(write::to_u32(frame.len(), "oversized block")?)
-            .ok_or("mentions past u32")?;
-        let offsets = HEADER + self.count * 8;
-        let end = offsets + (block + 1) * 4;
-        self.directory[end..end + 4].copy_from_slice(&self.size.to_le_bytes());
-        let hash = offsets + (self.count.div_ceil(DOCS) + 1) * 4 + block * DIGEST_LEN;
-        self.directory[hash..hash + DIGEST_LEN].copy_from_slice(&sha256_bytes(&frame));
-        Ok(Some(frame))
+        self.frames.push(std::mem::take(&mut self.raw), out)
     }
 
-    pub(super) fn finish(mut self, body: write::Part, table: Vec<u8>) -> write::Section {
-        let table_at = self.directory.len() as u64 + u64::from(self.size);
+    pub(super) fn finish<W: Write>(
+        mut self,
+        mut out: W,
+        table: Vec<u8>,
+        body: impl FnOnce(W) -> io::Result<write::Part>,
+    ) -> io::Result<write::Section> {
+        let size = self.frames.finish(&mut out, &mut self.directory)?;
+        let table_at = (self.directory.len() + size) as u64;
         self.directory[32..40].copy_from_slice(&table_at.to_le_bytes());
         self.directory[40..48].copy_from_slice(&(table.len() as u64).to_le_bytes());
         let mut section = write::Section::from(self.directory);
-        section.push(body);
+        section.push_cold(body(out)?);
         section.push(write::Part::Bytes(table));
-        section
+        Ok(section)
     }
 }
 
 #[derive(Clone)]
 pub(super) struct Directory {
     bloom: usize,
-    offsets: usize,
-    hashes: usize,
-    pub(super) payload: Range<usize>,
+    pub(super) frames: blocks::Directory,
     pub(super) names: front::StringTable,
     count: usize,
 }
@@ -121,22 +105,14 @@ impl Directory {
         {
             return None;
         }
-        let mut last = 0;
-        for i in 1..=blocks {
-            let next = u32_at(bytes, offsets + i * 4)? as usize;
-            if next <= last || next > table - payload {
-                return None;
-            }
-            last = next;
-        }
-        if last != table - payload {
-            return None;
-        }
         Some(Self {
             bloom: start + HEADER,
-            offsets: start + offsets,
-            hashes: start + hashes,
-            payload: start + payload..start + table,
+            frames: blocks::Directory::open(
+                data,
+                start + offsets,
+                blocks,
+                start + payload..start + table,
+            )?,
             count,
             names: front::StringTable::open(data, start + table, table_len)?,
         })
@@ -158,31 +134,7 @@ impl Directory {
     }
 
     fn decode(&self, data: &[u8], block: usize) -> Option<Block> {
-        let at = self.offsets + block * 4;
-        let start = u32_at(data, at)? as usize;
-        let end = u32_at(data, at + 4)? as usize;
-        let frame = data.get(self.payload.clone())?.get(start..end)?;
-        let digest = slice_at(data, self.hashes + block * DIGEST_LEN, DIGEST_LEN)?;
-        if sha256_bytes(frame) != digest {
-            return None;
-        }
-        let (&flag, body) = frame.split_first()?;
-        let raw = match flag {
-            0 if body.len() <= MAX_BLOCK => body.to_vec(),
-            1 => {
-                let mut pos = 0;
-                let len = read_varint(body, &mut pos)? as usize;
-                if len == 0 || len > MAX_BLOCK {
-                    return None;
-                }
-                let raw = decompress_to_vec_with_limit(body.get(pos..)?, len).ok()?;
-                if raw.len() != len {
-                    return None;
-                }
-                raw
-            }
-            _ => return None,
-        };
+        let raw = self.frames.decode(data, block)?;
         let mut spans = Vec::new();
         let mut pos = 0;
         for _ in 0..DOCS.min(self.count - block * DOCS) {
@@ -229,12 +181,4 @@ impl Cache {
     pub(in crate::engine) fn probed(&self) -> bool {
         self.number.is_some()
     }
-}
-
-pub(super) fn seal(data: &[u8], payload: Range<usize>) -> [u8; DIGEST_LEN] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(&data[..payload.start]);
-    hash.update(&data[payload.end..]);
-    hash.finalize().into()
 }

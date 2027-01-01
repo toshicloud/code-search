@@ -16,7 +16,7 @@ pub(super) fn encode(
         List::Docs(ids) => (ids.len(), (ids[0], 1)),
         List::Field(pairs) => (pairs.len(), pairs[0]),
     };
-    if matches!(list, List::Docs(_)) && docs >= 128 && df > docs / 2 && df <= META_DF_MASK as usize {
+    if matches!(list, List::Docs(_)) && trigram::ubiquitous(docs, df) && df <= META_DF_MASK as usize {
         return Ok(FLAG_OMITTED_ALL | df as u64);
     }
     if df == 1 {
@@ -101,7 +101,8 @@ mod tests {
         for (ids, docs, expected) in [
             (&sparse, 60_000, 0),
             (&dense, 2048, FLAG_BP128),
-            (&dense, 256, FLAG_BP128),
+            (&dense, 384, FLAG_BP128),
+            (&dense, 256, FLAG_OMITTED_ALL),
         ] {
             let mut out = vec![];
             let meta = encode(List::Docs(ids), docs, &mut out, 0).unwrap();
@@ -109,8 +110,8 @@ mod tests {
             assert!(out.len() <= ids.len() + 2);
         }
         let mut out = vec![];
-        let meta = encode(List::Docs(&dense[..100]), 200, &mut out, 0).unwrap();
-        assert_ne!(meta & FLAG_BITSET, 0);
+        let meta = encode(List::Docs(&dense[..100]), 300, &mut out, 0).unwrap();
+        assert_eq!(meta & FLAG_OMITTED_ALL, FLAG_BITSET);
         let pairs: Vec<_> = sparse.iter().map(|&id| (id, 1)).collect();
         let meta = encode(List::Field(&pairs), 60_000, &mut out, 0).unwrap();
         assert_eq!(meta & (FLAG_BITSET | FLAG_BP128), 0);

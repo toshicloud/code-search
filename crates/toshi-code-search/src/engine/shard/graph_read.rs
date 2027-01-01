@@ -1,5 +1,5 @@
-//! [`ShardGraph`]: the [`SEC_GRAPH`] of a shard ([`super::graph_write`] lays it out), every part, id, index and
-//! record checked once on open, then read in place through a [`GraphView`] with no copy of what it holds.
+//! [`ShardGraph`]: hot graph records are validated in place on open. Cold frames are
+//! authenticated and decoded only in query-local scratch.
 //!
 //! Records decode to the call graph's own compact types; their ids name strings in the shard's symbol pool
 //! ([`GraphView::sym_str`]), not a live [`super::super::graph::SymPool`], and a [`GlobalRefSite::file_id`] is a
@@ -14,10 +14,13 @@ use super::scratch::TextSlots;
 use super::*;
 
 /// [`SEC_GRAPH`]'s parts, each `(offset, len)` absolute, and the symbol pool.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ShardGraph {
     pub(super) pool: StringTable,
     doc_count: usize,
+    end: usize,
+    refs: graph_blocks::Stream,
+    sites: graph_blocks::Stream,
     parts: [(usize, usize); GRAPH_PARTS],
 }
 
@@ -25,6 +28,7 @@ pub(crate) struct ShardGraph {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GraphView<'a> {
     graph: &'a ShardGraph,
+    open_id: u64,
     names: &'a TextSlots,
     data: &'a [u8],
 }
@@ -177,23 +181,46 @@ impl ShardGraph {
         for (at, part) in parts.iter_mut().enumerate() {
             let off = section_off.checked_add(usize_at(data, section_off + at * 16)?)?;
             let len = usize_at(data, section_off + at * 16 + 8)?;
+            if at == GP_REF_FRAMES && next != end {
+                let aligned = next.checked_next_multiple_of(GRAPH_PAGE)?;
+                if off != aligned || data.get(next..aligned)?.iter().any(|&b| b != 0) { return None; }
+                next = aligned;
+            }
             if off != next || off.checked_add(len)? > end {
                 return None;
             }
             next = off + len;
             *part = (off, len);
         }
-        if next != end {
+        if parts[GP_REF_FRAMES].1 + parts[GP_SITE_FRAMES].1 != 0 {
+            if next.checked_next_multiple_of(GRAPH_PAGE)? != end {
+                return None;
+            }
+        } else if next != end {
             return None;
         }
         let pool = StringTable::open(data, parts[GP_POOL].0, parts[GP_POOL].1)?;
-        let graph = Self { pool, doc_count, parts };
-        graph.view(data, &TextSlots::default()).check().then_some(graph)
+        let range = |i: usize| parts[i].0..parts[i].0 + parts[i].1;
+        let refs = graph_blocks::Stream::open(data, parts[GP_REF_OFFSETS + 1], range(GP_REF_FRAMES), graph_blocks::DOCS, doc_count)?;
+        let sites = graph_blocks::Stream::open(data, parts[GP_REFS_INDEX + 1], range(GP_SITE_FRAMES), graph_blocks::GROUPS,
+            parts[GP_REFS_INDEX].1 / GRAPH_INDEX_LEN)?;
+        let graph = Self { pool, doc_count, parts, refs, sites, end };
+        graph.view(data, &TextSlots::default(), 0).check().then_some(graph)
+    }
+
+    pub(super) fn payload(&self) -> std::ops::Range<usize> {
+        self.refs.frames.payload.start..self.end
+    }
+
+    // Padding shares the final cold page. Check it with the last frame,
+    // never from the open path or while sealing the hot ranges.
+    fn check_padding(&self, data: &[u8]) -> Option<()> {
+        data.get(self.sites.frames.payload.end..self.end)?.iter().all(|&b| b == 0).then_some(())
     }
 
     /// The graph read over `data`, the bytes it was opened on.
-    pub(crate) fn view<'a>(&'a self, data: &'a [u8], names: &'a TextSlots) -> GraphView<'a> {
-        GraphView { graph: self, data, names }
+    pub(crate) fn view<'a>(&'a self, data: &'a [u8], names: &'a TextSlots, open_id: u64) -> GraphView<'a> {
+        GraphView { graph: self, data, names, open_id }
     }
 }
 
@@ -260,7 +287,7 @@ impl Iterator for Rows<'_> {
 }
 
 impl<'a> GraphView<'a> {
-    /// Every part's length, record and row against its doc, the pool and the rest; see [`ShardGraph::open`].
+    /// Check hot records and all indexes. No frame is accessed here.
     fn check(&self) -> bool {
         self.check_files().is_some()
             && [GP_DEFS_INDEX, GP_REFS_INDEX, GP_REEXPORTS_INDEX].into_iter().all(|index| self.check_by_name(index).is_some())
@@ -281,7 +308,22 @@ impl<'a> GraphView<'a> {
         if bits_len != docs.div_ceil(8) || (!docs.is_multiple_of(8) && self.data[bits + bits_len - 1] >> (docs % 8) != 0) {
             return None;
         }
-        for offsets in [GP_SYM_OFFSETS, GP_IMP_OFFSETS, GP_REF_OFFSETS] {
+        let (start, len) = self.part(GP_REF_OFFSETS);
+        if len != docs.checked_mul(8)?.checked_add(4)? || u32_at(self.data, start)? != 0
+            || u32_at(self.data, start + docs * 4)? as usize != self.graph.refs.raw_len {
+            return None;
+        }
+        let mut block_start = 0;
+        for doc in 0..docs as u32 {
+            let (lo, hi) = self.range(GP_REF_OFFSETS, doc)?;
+            if (doc as usize).is_multiple_of(graph_blocks::DOCS) { block_start = lo; }
+            if hi.checked_sub(block_start)? as usize > blocks::MAX_BLOCK { return None; }
+            let count = self.file_ref_count(doc);
+            if count > hi.checked_sub(lo)? || (count == 0) != (lo == hi) || (count != 0 && !self.has_file_graph(doc)) {
+                return None;
+            }
+        }
+        for offsets in [GP_SYM_OFFSETS, GP_IMP_OFFSETS] {
             let (start, len) = self.part(offsets);
             if len != docs.checked_add(1)?.checked_mul(4)? || u32_at(self.data, start)? != 0
                 || u32_at(self.data, start + docs * 4)? as usize != self.part(offsets + 1).1 {
@@ -292,8 +334,7 @@ impl<'a> GraphView<'a> {
                 if records.count > 0 && !self.has_file_graph(doc) {
                     return None;
                 }
-                let symbols = if offsets == GP_REF_OFFSETS { self.file_sym_count(doc) } else { 0 };
-                self.check_records(&mut records, offsets, symbols)?;
+                self.check_records(&mut records, offsets, 0)?;
             }
         }
         Some(())
@@ -326,18 +367,23 @@ impl<'a> GraphView<'a> {
         (r.payload.pos == r.payload.bytes.len()).then_some(())
     }
 
+    fn rows_len(&self, index: usize) -> usize {
+        if index == GP_REFS_INDEX { self.graph.sites.raw_len } else { self.part(index + 1).1 }
+    }
+
     /// A by-name index strictly ascending by id, its groups non-empty and covering the rows back to back, and
-    /// every row naming a doc with a graph, an index inside that doc's records and ids in the pool, ordered
+    /// every hot row naming a doc with a graph, an index inside that doc's records and ids in the pool, ordered
     /// strictly by `(doc, idx)` within its group. Definitions name their symbol exactly; a reference site may
     /// be indexed under the resolved name of an aliased import, which differs from its `target_name`; a
     /// re-export is indexed under `last_segment(imported_name)` (or its local/imported name) and must be one.
     fn check_by_name(&self, index: usize) -> Option<()> {
         let (start, len) = self.part(index);
-        let rows_len = self.part(index + 1).1;
+        let rows_len = self.rows_len(index);
         if !len.is_multiple_of(GRAPH_INDEX_LEN) || (len == 0 && rows_len != 0) {
             return None;
         }
         let mut prev = 0;
+        let mut block_start = 0;
         for at in 0..len / GRAPH_INDEX_LEN {
             let entry = start + at * GRAPH_INDEX_LEN;
             let sym = u32_at(self.data, entry)?;
@@ -345,13 +391,18 @@ impl<'a> GraphView<'a> {
                 return None;
             }
             prev = sym;
+            if index == GP_REFS_INDEX {
+                let span = self.group_range(index, at)?;
+                if at.is_multiple_of(graph_blocks::GROUPS) { block_start = span.start; }
+                if span.end - block_start > blocks::MAX_BLOCK { return None; }
+                continue;
+            }
             let mut rows = self.group(index, at)?;
             while rows.cursor.pos < rows.cursor.bytes.len() {
                 let row = rows.next()?;
                 let (doc, idx) = (row.file_id, row.ref_idx);
                 let records = match index {
                     GP_DEFS_INDEX => self.file_sym_count(doc),
-                    GP_REFS_INDEX => self.file_ref_count(doc),
                     _ => self.file_imp_count(doc),
                 };
                 if !self.has_file_graph(doc) || idx >= records
@@ -378,10 +429,7 @@ impl<'a> GraphView<'a> {
                             return None;
                         }
                     }
-                    // GP_REFS_INDEX: no name check; an aliased import's site is indexed under the resolved
-                    // imported name, not the `target_name` as written. Bounds, pool ids and the strictly
-                    // ascending `(doc, idx)` order above are the sound invariant.
-                    _ => {}
+                    _ => unreachable!(),
                 }
             }
             if rows.packed.is_some_and(|r| r.at != r.count) { return None; }
@@ -446,7 +494,9 @@ impl<'a> GraphView<'a> {
     }
 
     pub(crate) fn file_ref_count(&self, doc: u32) -> u32 {
-        self.count(GP_REF_OFFSETS, doc)
+        if doc as usize >= self.graph.doc_count { return 0; }
+        let counts = self.part(GP_REF_OFFSETS).0 + (self.graph.doc_count + 1) * 4;
+        u32_at(self.data, counts + doc as usize * 4).unwrap_or_default()
     }
 
     pub(crate) fn file_sym(&self, doc: u32, idx: u32) -> Option<CompactSymbol> {
@@ -458,7 +508,8 @@ impl<'a> GraphView<'a> {
     }
 
     pub(crate) fn file_ref(&self, doc: u32, idx: u32) -> Option<CompactRef> {
-        self.records(GP_REF_OFFSETS, doc)?.get(idx, Records::reference)
+        let (raw, range) = self.ref_data(doc)?;
+        Records::open(raw.get(range)?)?.get(idx, Records::reference)
     }
 
     pub(crate) fn file_syms(&self, doc: u32) -> impl Iterator<Item = CompactSymbol> + 'a {
@@ -471,14 +522,46 @@ impl<'a> GraphView<'a> {
         std::iter::from_fn(move || records.as_mut()?.import())
     }
 
-    pub(crate) fn file_refs(&self, doc: u32) -> impl Iterator<Item = CompactRef> + use<'a> {
-        let mut records = self.records(GP_REF_OFFSETS, doc);
-        std::iter::from_fn(move || records.as_mut()?.reference())
+    fn ref_data(&self, doc: u32) -> Option<(std::sync::Arc<Vec<u8>>, std::ops::Range<usize>)> {
+        let (lo, hi) = self.range(GP_REF_OFFSETS, doc)?;
+        let block = doc as usize / graph_blocks::DOCS;
+        let first = block * graph_blocks::DOCS;
+        let base = self.range(GP_REF_OFFSETS, first as u32)?.0;
+        let raw = self.names.refs.get(self.open_id, block, || {
+            if first + graph_blocks::DOCS >= self.graph.doc_count && self.graph.sites.frames.payload.is_empty() {
+                self.graph.check_padding(self.data)?;
+            }
+            let raw = self.graph.refs.frames.decode(self.data, block)?;
+            let mut end = 0;
+            for i in first..(first + graph_blocks::DOCS).min(self.graph.doc_count) {
+                let id = i as u32;
+                let (_, high) = self.range(GP_REF_OFFSETS, id)?;
+                let start = end;
+                end = (high - base) as usize;
+                let mut records = Records::open(raw.get(start..end)?)?;
+                if records.count != self.file_ref_count(id) { return None; }
+                self.check_records(&mut records, GP_REF_OFFSETS, self.file_sym_count(id))?;
+            }
+            (end == raw.len()).then_some(raw)
+        })?;
+        Some((raw, (lo - base) as usize..(hi - base) as usize))
     }
 
-    fn group(&self, index: usize, at: usize) -> Option<Rows<'a>> {
+    pub(crate) fn file_refs(&self, doc: u32) -> impl Iterator<Item = CompactRef> + use<'a> {
+        let refs = self.ref_data(doc).and_then(|(raw, range)| {
+            let mut records = Records::open(raw.get(range)?)?;
+            let mut refs = Vec::with_capacity(records.count as usize);
+            for _ in 0..records.count {
+                refs.push(records.reference()?);
+            }
+            Some(refs)
+        });
+        refs.unwrap_or_default().into_iter()
+    }
+
+    fn group_range(&self, index: usize, at: usize) -> Option<std::ops::Range<usize>> {
         let (start, len) = self.part(index);
-        let (rows, rows_len) = self.part(index + 1);
+        let rows_len = self.rows_len(index);
         let entry = start + at * GRAPH_INDEX_LEN;
         let from = u32_at(self.data, entry + 4)? as usize;
         let end = if entry + GRAPH_INDEX_LEN == start + len {
@@ -486,10 +569,16 @@ impl<'a> GraphView<'a> {
         } else {
             u32_at(self.data, entry + GRAPH_INDEX_LEN + 4)? as usize
         };
-        if from >= end {
-            return None;
-        }
-        let bytes = self.data[rows..rows + rows_len].get(from..end)?;
+        (from < end && end <= rows_len).then_some(from..end)
+    }
+
+    fn group(&self, index: usize, at: usize) -> Option<Rows<'a>> {
+        let (rows, len) = self.part(index + 1);
+        let bytes = self.data[rows..rows + len].get(self.group_range(index, at)?)?;
+        Self::parse_group(index, bytes)
+    }
+
+    fn parse_group(index: usize, bytes: &[u8]) -> Option<Rows<'_>> {
         let (bytes, packed) = if index == GP_REFS_INDEX && bytes.starts_with(&[0x80, 0]) {
             let mut pos = 2;
             let count = read_varint(bytes, &mut pos)? as usize;
@@ -502,8 +591,36 @@ impl<'a> GraphView<'a> {
         Some(Rows { index, cursor: Decoder { bytes, pos: 0 }, prev: None, packed })
     }
 
+    fn sites(&self, at: usize) -> Option<Vec<GlobalRefSite>> {
+        let block = at / graph_blocks::GROUPS;
+        let first = block * graph_blocks::GROUPS;
+        let last = (first + graph_blocks::GROUPS).min(self.part(GP_REFS_INDEX).1 / GRAPH_INDEX_LEN);
+        let base = self.group_range(GP_REFS_INDEX, first)?.start;
+        let raw = self.names.sites.get(self.open_id, block, || {
+            if last == self.part(GP_REFS_INDEX).1 / GRAPH_INDEX_LEN {
+                self.graph.check_padding(self.data)?;
+            }
+            let raw = self.graph.sites.frames.decode(self.data, block)?;
+            let end = self.group_range(GP_REFS_INDEX, last - 1)?.end;
+            (raw.len() == end - base).then_some(raw)
+        })?;
+        let span = self.group_range(GP_REFS_INDEX, at)?;
+        let mut rows = Self::parse_group(GP_REFS_INDEX, raw.get(span.start - base..span.end - base)?)?;
+        let mut sites = Vec::new();
+        while rows.cursor.pos < rows.cursor.bytes.len() {
+            let row = rows.next()?;
+            if row.ref_idx >= self.file_ref_count(row.file_id)
+                || [row.receiver, row.import_module_path].into_iter().flatten().any(|id| !self.is_sym(id.get())) {
+                return None;
+            }
+            sites.push(row);
+        }
+        if rows.packed.is_some_and(|r| r.at != r.count) { return None; }
+        Some(sites)
+    }
+
     /// The rows indexed under `sym` in a by-name part, by binary search over its index.
-    fn rows(&self, index: usize, sym: u32) -> Rows<'a> {
+    fn find_group(&self, index: usize, sym: u32) -> Option<usize> {
         let (start, len) = self.part(index);
         let (mut lo, mut hi) = (0usize, len / GRAPH_INDEX_LEN);
         while lo < hi {
@@ -511,11 +628,15 @@ impl<'a> GraphView<'a> {
             match u32_at(self.data, start + mid * GRAPH_INDEX_LEN).map(|id| id.cmp(&sym)) {
                 Some(std::cmp::Ordering::Less) => lo = mid + 1,
                 Some(std::cmp::Ordering::Greater) => hi = mid,
-                Some(std::cmp::Ordering::Equal) => return self.group(index, mid).unwrap_or_default(),
+                Some(std::cmp::Ordering::Equal) => return Some(mid),
                 None => break,
             }
         }
-        Rows::default()
+        None
+    }
+
+    fn rows(&self, index: usize, sym: u32) -> Rows<'a> {
+        self.find_group(index, sym).and_then(|at| self.group(index, at)).unwrap_or_default()
     }
 
     /// The definitions named by pool id `sym`: `(base doc, index into its symbols)`, ascending.
@@ -525,7 +646,7 @@ impl<'a> GraphView<'a> {
 
     /// The reference sites indexed under pool id `sym`, each naming its base doc and index into its refs.
     pub(crate) fn refs_by_name(&self, sym: u32) -> impl Iterator<Item = GlobalRefSite> + 'a {
-        self.rows(GP_REFS_INDEX, sym)
+        self.find_group(GP_REFS_INDEX, sym).and_then(|at| self.sites(at)).unwrap_or_default().into_iter()
     }
 
     /// The re-exports of pool id `sym`: `(base doc, index into its imports)`, ascending.

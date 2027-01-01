@@ -192,6 +192,39 @@ struct RefView<'path, 'a> {
     caller_container: Option<&'a str>,
 }
 
+impl SymPool {
+    /// Resolve directly into the cold spill without materializing a per-file graph.
+    pub(crate) fn visit_arena_sites<E>(
+        &mut self,
+        path: &str,
+        file: &CompactAstAnalysis,
+        mut emit: impl FnMut(SymId, u32, Option<SymId>, Option<SymId>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let views = arena_views(path, file);
+        for (idx, site) in file.refs.iter().enumerate() {
+            let target = file.str(site.target_name);
+            let resolved = resolve_ref_in(target, file.opt_str(site.receiver), &views);
+            let receiver = resolved.receiver.map(|r| self.intern(r));
+            let module = resolved.module.as_deref().map(|m| self.intern(m));
+            for name in resolved.names {
+                emit(self.intern(name), to_u32(idx), receiver, module)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reexport_key(&mut self, imported: &str) -> Option<SymId> {
+        let name = last_segment(imported);
+        is_plain_name(name).then(|| self.intern(name))
+    }
+}
+
+fn arena_views<'a>(path: &str, file: &'a CompactAstAnalysis) -> Vec<ImportView<'a>> {
+    let js_ts = is_js_ts_path(path);
+    file.imports.iter().filter(|i| !(js_ts && i.is_reexport))
+        .map(|i| ImportView::from_arena(file, i)).collect()
+}
+
 impl CallGraph {
     /// Replaces everything `path` contributed with what `analysis` holds.
     pub fn upsert_file(&mut self, path: &str, analysis: &AstFileAnalysis) {
@@ -242,13 +275,7 @@ impl CallGraph {
             .iter()
             .map(|i| self.pool.compact_arena_import(analysis, i))
             .collect();
-        let js_ts = is_js_ts_path(path);
-        let views: Vec<ImportView<'_>> = analysis
-            .imports
-            .iter()
-            .filter(|i| !(js_ts && i.is_reexport))
-            .map(|i| ImportView::from_arena(analysis, i))
-            .collect();
+        let views = arena_views(path, analysis);
         let mut refs = Vec::with_capacity(analysis.refs.len());
         let mut ref_targets = Vec::with_capacity(analysis.refs.len());
         for site in &analysis.refs {
@@ -304,9 +331,7 @@ impl CallGraph {
         }
         let mut reexport_keys = HashSet::new();
         for (imp_idx, imported_name) in reexports {
-            let name = last_segment(imported_name);
-            if is_plain_name(name) {
-                let key = self.pool.intern(name);
+            if let Some(key) = self.pool.reexport_key(imported_name) {
                 match self.reexports_by_name.entry(key) {
                     Entry::Occupied(mut e) => e.get_mut().push((file_id, to_u32(imp_idx))),
                     Entry::Vacant(e) => {

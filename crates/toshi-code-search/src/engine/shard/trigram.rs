@@ -1,6 +1,8 @@
 //! Doc-level trigram prefilter. A query is a necessary condition, never a proof of a match.
 
 mod seen;
+mod omission;
+pub(super) use omission::{Selection, ubiquitous};
 pub use seen::clear_trigram_scratch;
 pub(crate) use seen::extract_worker_trigrams;
 
@@ -104,7 +106,7 @@ impl ShardTrigrams {
             }
             prev = Some(key);
             if is_bitset && is_bp128 {
-                if doc_count < 128 || df <= doc_count / 2 || df > doc_count || meta != FLAG_OMITTED_ALL | df as u64 {
+                if !ubiquitous(doc_count, df) || df > doc_count || meta != FLAG_OMITTED_ALL | df as u64 {
                     return None;
                 }
                 continue;
@@ -210,7 +212,8 @@ impl ShardTrigrams {
     }
 
     fn meta(&self, data: &[u8], trigram: u32) -> Option<u64> {
-        self.dir.lookup(&data[self.entries..self.postings], trigram)
+        let lookup = |key| self.dir.lookup(&data[self.entries..self.postings], key);
+        lookup(trigram).or_else(|| omission::fallback(trigram, lookup))
     }
 
     pub(super) fn df(&self, data: &[u8], trigram: u32) -> u32 {
@@ -467,7 +470,7 @@ fn all_run(bytes: &[RunByte]) -> Option<TrigramQuery> {
 fn key_implies(strong: u32, weak: u32) -> bool {
     strong == weak
         || (weak & EXACT_CASE_BIT == 0
-            && pack_trigram((strong >> 16) as u8, (strong >> 8) as u8, strong as u8) == weak)
+            && omission::folded(strong) == weak)
 }
 
 fn subsumed_by(sub: &TrigramQuery, sup: &TrigramQuery) -> bool {

@@ -3,7 +3,7 @@ use super::super::walk_reopen::shard_key;
 use super::parse::{ParseInput, prepare_all};
 use super::*;
 
-pub(super) const RUN_BYTES: usize = 24 * 1024 * 1024;
+pub(super) const RUN_BYTES: usize = 12 * 1024 * 1024;
 
 impl WorkspaceCodeSearch {
     pub(super) fn finish_files(&mut self, walk: &mut WalkState<'_>) -> Result<(), String> {

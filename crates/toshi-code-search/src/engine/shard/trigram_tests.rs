@@ -143,35 +143,33 @@ fn tight_layout_dense_bitsets_and_v3_rejection() {
     assert!(edited(&raw, 8, &4u32.to_le_bytes()).is_none());
     assert!(edited(&raw, 8, &5u32.to_le_bytes()).is_none());
     let (off, len) = section(&raw);
-    assert_eq!(len, 40 + 36 + 1 + 8);
+    assert_eq!(len, 40 + 24 + 1 + 8);
     let s = &raw[off..off + len];
-    assert_eq!(u32_at(s, 0), Some(3));
+    assert_eq!(u32_at(s, 0), Some(2));
     assert_eq!(u32_at(s, 4), Some(1));
     for (at, value) in [
         (8, 40),
-        (16, 76),
+        (16, 64),
         (24, 1),
-        (32, 77),
+        (32, 65),
         (44, FLAG_BITSET | 2),
         (56, META_INLINE | (2 << 32) | 1),
-        (68, META_INLINE | 1),
-        (77, 0),
+        (65, 0),
     ] {
         assert_eq!(u64_at(s, at), Some(value));
     }
     assert_eq!(u32_at(s, 40), Some(0x616263));
     assert_eq!(u32_at(s, 52), Some(tg("def")));
-    assert_eq!(u32_at(s, 64), Some(exact_tg("ABC")));
-    assert_eq!(&s[76..77], &[3]);
+    assert_eq!(&s[64..65], &[3]);
     let index = ImmutableShard::open(Arc::new(raw)).unwrap().clone();
     assert_eq!(index.trigram_section_len(), len);
-    assert_eq!(index.trigram_entry_count(), 3);
+    assert_eq!(index.trigram_entry_count(), 2);
     assert_eq!(index.trigram_df(tg("AbC")), 2);
-    assert_eq!(index.trigram_df(exact_tg("ABC")), 1);
+    assert_eq!(index.trigram_df(exact_tg("ABC")), 2);
     assert_eq!(index.trigram_df(tg("def")), 1);
     assert_eq!(index.trigram_df(tg("zzz")), 0);
     assert_eq!(index.trigram_candidates(&All(vec![tg("def")])), Some(vec![2]));
-    assert_eq!(index.trigram_candidates(&All(vec![exact_tg("ABC")])), Some(vec![0]));
+    assert_eq!(index.trigram_candidates(&All(vec![exact_tg("ABC")])), Some(vec![0, 1]));
     let empty = shard(&[]);
     assert_eq!(empty.trigram_section_len(), 40);
     assert_eq!(empty.trigram_candidates(&All(vec![tg("abc")])), Some(vec![]));
@@ -254,15 +252,15 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
     for n in [39, len - 1] {
         assert!(edited(&raw, dir_len, &(n as u64).to_le_bytes()).is_none());
     }
-    // Entries are: 40 = tg("abc"), 52 = tg("def"), 64 = exact_tg("ABC"), postings at 76, bits at 78.
+    // Entries are: 40 = tg("abc"), 52 = tg("def"), postings at 64, bits at 65.
     for (at, n) in [
         (0, u32::MAX),
         (4, 0),
         (40, tg("def")),
         (40, 0x414243),
         (52, EXACT_CASE_BIT),
-        (64, EXACT_CASE_BIT | 0x616263),
-        (64, 1 << 25),
+        (52, EXACT_CASE_BIT | 0x616263),
+        (52, 1 << 25),
     ] {
         assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n:#x}");
     }
@@ -276,7 +274,7 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
         (44, (2 << 32) | 2),
         (56, META_INLINE | 2),
         (56, META_INLINE | (3 << 32) | 1),
-        (77, 1 << 3),
+        (65, 1 << 3),
     ] {
         assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n}");
     }
@@ -326,7 +324,7 @@ fn dense_sparse_and_mixed_lists_match_exact_document_sets() {
             if meta & FLAG_BP128 != 0 { assert!(df >= 128); }
         }
         for keys in [&["abc", "def"][..], &["ghi", "abc"], &["jkl", "abc", "def"], &["ghi"], &["def"]] {
-            let selective = keys.iter().filter(|word| n < 128 || texts.iter().filter(|s| s.contains(**word)).count() <= n / 2).collect::<Vec<_>>();
+            let selective = keys.iter().filter(|word| n < 128 || texts.iter().filter(|s| s.contains(**word)).count() <= n / 3).collect::<Vec<_>>();
             let expected: Vec<_> = texts.iter().enumerate()
                 .filter(|(_, s)| selective.iter().copied().all(|word| s.contains(word)))
                 .map(|(i, _)| i as u32).collect();
@@ -432,6 +430,13 @@ fn exact_case_trigrams_filter_mismatched_case_while_case_insensitive_matches_all
         "max_retry_count", // 7
         "Max_Retry_Count", // 8
     ];
+    // Make each folded window common without adding any full-pattern matches.
+    let mut corpus = corpus.to_vec();
+    for pattern in ["searchfence", "max_retry_count"] {
+        for window in pattern.as_bytes().windows(3) {
+            corpus.extend([std::str::from_utf8(window).unwrap(); 17]);
+        }
+    }
     let index = shard(&corpus);
 
     // Case-sensitive literal and regex for PascalCase skip lowercase/snake/SCREAMING/mixed-case docs.
@@ -687,4 +692,49 @@ fn omitted_is_match_all_not_absent() {
     assert_eq!(index.trigram_candidates(&And(vec![common.clone(), rare.clone()])), Some(vec![3]));
     assert_eq!(index.trigram_candidates(&Any(vec![common, rare])), None);
     assert_eq!(index.trigram_candidates(&All(vec![tg("nop")])), Some(vec![]));
+}
+
+#[test]
+fn rare_exact_keys_borrow_only_their_folded_postings() {
+    for df in [1, 2, 15, 16, 17] {
+        let mut texts = vec![""; 48];
+        texts[..df].fill("abc");
+        texts[0] = "AbC";
+        let raw = bytes(&texts, |_| {});
+        let folded = bytes(&texts.iter().map(|t| if t.is_empty() { "" } else { "abc" }).collect::<Vec<_>>(), |_| {});
+        let (off, len) = section(&raw);
+        let (other, size) = section(&folded);
+        if df <= 16 {
+            assert_eq!(&raw[off..off + len], &folded[other..other + size]);
+        }
+        let index = ImmutableShard::open(Arc::new(raw)).unwrap();
+        assert_eq!(index.trigram_entry_count(), if df <= 16 { 1 } else { 2 });
+        for spelling in ["AbC", "ABC", "aBc", "XYZ"] {
+            let ids = index.trigram_candidates(&All(vec![exact_tg(spelling)])).unwrap();
+            let expected: Vec<_> = (0..df).filter(|&i| {
+                texts[i] == spelling || (df <= 16 && texts[i].eq_ignore_ascii_case(spelling))
+            }).map(|i| i as u32).collect();
+            assert_eq!(ids, expected, "{spelling}, df={df}");
+        }
+    }
+}
+
+#[test]
+fn omission_begins_strictly_above_one_third_at_128_docs() {
+    for n in [127, 128, 129] {
+        for df in [n / 3, n / 3 + 1] {
+            let mut docs = vec![""; n];
+            docs[..df].fill("AbC");
+            let raw = bytes(&docs, |_| {});
+            let (at, _) = section(&raw);
+            let omitted = n >= 128 && df > n / 3;
+            assert_eq!(usize_at(&raw, at + 24) == Some(0), omitted);
+            let index = ImmutableShard::open(Arc::new(raw)).unwrap();
+            for key in [tg("abc"), exact_tg("AbC")] {
+                assert_eq!(index.trigram_candidates(&All(vec![key])),
+                    (!omitted).then(|| (0..df as u32).collect()));
+            }
+            assert_eq!(index.trigram_candidates(&All(vec![exact_tg("ABC")])), Some(vec![]));
+        }
+    }
 }

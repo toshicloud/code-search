@@ -3,7 +3,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `15` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `16` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -22,9 +22,11 @@
 //!   of 32 delta-coded terms with a posting base, packed frequency/codec and length (inline tf and doc
 //!   for singletons). Posting payloads use LEB128, BP128 with block maxima, or bitmaps with frequencies.
 //! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
-//!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
+//!   section's start, then the hot parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
+//!   For refs and sites the data part is a block directory; both frame streams share a page-aligned cold range.
+//!   The ref offsets are followed by a u32 count per doc so site bounds need no ref decode.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
 //!   then postings and one bit per doc to search even on a miss. Both codec bits set omit ubiquitous lists.
 //!   Bit 31 marks bitmaps; bit 30 marks BP128 blocks with skip headers.
@@ -32,11 +34,13 @@
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
 //! - [`SEC_MENTIONS`]: per-doc Blooms, block offsets and SHA-256 digests, independently deflated
 //!   caller blocks and a front-coded table of names not already in the graph pool.
-//! - Trailer: the SHA-256 of the preceding bytes except the separately sealed caller blocks.
+//! - Trailer: the SHA-256 of the preceding bytes except the separately sealed caller blocks and cold graph range.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
 mod adaptive;
+mod blocks;
+mod graph_blocks;
 pub(super) mod cold;
 mod splits;
 mod bp128;
@@ -80,8 +84,8 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v15 stores caller facts in independently compressed blocks with a per-document Bloom.
-pub(crate) const VERSION: u32 = 15;
+/// v16 independently seals graph blocks and omits redundant exact-case postings.
+pub(crate) const VERSION: u32 = 16;
 // Both codec bits together are reserved for directory-only trigrams.
 const FLAG_OMITTED_ALL: u64 = FLAG_BITSET | FLAG_BP128;
 const FLAG_BITSET: u64 = 1 << 31;
@@ -157,7 +161,10 @@ const MAX_ADDRESS: usize = 0x7FFF_FFFF;
 /// The parts of [`SEC_GRAPH`], in their order: the symbol pool, the docs-with-a-graph bits, the symbol offsets and
 /// records, the import offsets and records, the ref offsets and records, then the index and rows of definitions,
 /// reference sites and re-exports by name.
-const GRAPH_PARTS: usize = 14;
+const GRAPH_PAGE: usize = 4096;
+const GRAPH_PARTS: usize = 16;
+const GP_REF_FRAMES: usize = 14;
+const GP_SITE_FRAMES: usize = 15;
 const GP_POOL: usize = 0;
 const GP_HAS_GRAPH: usize = 1;
 const GP_SYM_OFFSETS: usize = 2;

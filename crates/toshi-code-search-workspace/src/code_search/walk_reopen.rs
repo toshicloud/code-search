@@ -151,14 +151,14 @@ impl WorkspaceCodeSearch {
     }
 }
 
-/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v15\0` (so an earlier version's key never
+/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v16\0` (so an earlier version's key never
 /// names it), the policy partition it was walked under and a NUL, then, per path in order, its length (`u32` LE),
 /// its bytes and its text's raw SHA-256.
 pub(super) fn shard_key<'a>(
     partition: Option<&str>,
     files: impl Iterator<Item = (&'a str, [u8; 32])>,
 ) -> String {
-    let mut named = b"TSHCS001\0v15\0".to_vec();
+    let mut named = b"TSHCS001\0v16\0".to_vec();
     named.extend_from_slice(partition.unwrap_or_default().as_bytes());
     named.push(0);
     for (rel, sha) in files {

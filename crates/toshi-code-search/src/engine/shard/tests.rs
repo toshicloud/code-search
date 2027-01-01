@@ -28,7 +28,13 @@ pub(super) fn reseal(bytes: &mut [u8]) {
         (Some(a), Some(b)) if a <= b && b <= body => a..b,
         _ => 0..0,
     };
-    let digest = mentions::seal(&bytes[..body], range);
+    let graph = usize_at(bytes, HEADER_FIXED_LEN + 6 * DIR_ENTRY_LEN + 4).unwrap_or_default();
+    let frames = (|| {
+        let start = graph.checked_add(usize_at(bytes, graph.checked_add(GP_REF_FRAMES * 16)?)?)?;
+        let end = graph.checked_add(usize_at(bytes, HEADER_FIXED_LEN + 6 * DIR_ENTRY_LEN + 12)?)?;
+        (start <= end && end <= body && (end <= range.start || range.end <= start)).then_some(start..end)
+    })().unwrap_or(0..0);
+    let digest = blocks::seal(&bytes[..body], [frames, range]);
     bytes[body..].copy_from_slice(&digest);
 }
 
@@ -508,10 +514,9 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
 fn shard_graph_open_refuses_every_malformed_part() {
     let good = sample_with(graph_input());
     assert!(open(good.clone()).is_some());
-    let (syms, imps, refs) = (graph_part(&good, GP_SYM_OFFSETS + 1).0, graph_part(&good, GP_IMP_OFFSETS + 1).0, graph_part(&good, GP_REF_OFFSETS + 1).0);
+    let (syms, imps) = (graph_part(&good, GP_SYM_OFFSETS + 1).0, graph_part(&good, GP_IMP_OFFSETS + 1).0);
     let (sym_offsets, bits) = (graph_part(&good, GP_SYM_OFFSETS).0, graph_part(&good, GP_HAS_GRAPH).0);
     let (defs_index, defs) = (graph_part(&good, GP_DEFS_INDEX).0, graph_part(&good, GP_DEFS_INDEX + 1).0);
-    let sites = graph_part(&good, GP_REFS_INDEX + 1).0;
     let reexports = graph_part(&good, GP_REEXPORTS_INDEX + 1).0;
     let (pool, _) = graph_part(&good, GP_POOL);
     let pool_buf = pool + u32_at(&good, pool + 4).unwrap() as usize + 1;
@@ -533,12 +538,12 @@ fn shard_graph_open_refuses_every_malformed_part() {
     refuses(&good, "an import module of id 0", |b| b[imps + 3] = 0);
     refuses(&good, "an import name past the pool", |b| b[imps + 2] = 7);
     refuses(&good, "unconsumed import bytes", |b| b[imps + 1] |= 2);
-    refuses(&good, "uninitialized target slot", |b| b[refs + 1] |= 8);
-    refuses(&good, "uninitialized receiver slot", |b| b[refs + 1] |= 64);
-    refuses(&good, "a receiver past the pool", |b| b[refs + 3] = 7);
-    refuses(&good, "an enclosing symbol past its file", |b| b[refs + 5] = 3);
-    refuses(&good, "redundant enclosing id", |b| b[refs + 5] = 0);
-    refuses(&good, "negative reference line", |b| b[refs + 4] = 3);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[1] |= 8);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[1] |= 64);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[3] = 7);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[5] = 3);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[5] = 0);
+    v16::malformed(&good, GP_REF_FRAMES, |b| b[4] = 3);
     refuses(&good, "non-monotonic symbol offsets", |b| put_u32(b, sym_offsets + 8, 11));
     refuses(&good, "symbol offsets not starting at 0", |b| put_u32(b, sym_offsets, 1));
     refuses(&good, "records under a doc with no graph", |b| b[bits] &= !0b10);
@@ -546,9 +551,9 @@ fn shard_graph_open_refuses_every_malformed_part() {
     refuses(&good, "a definition naming no doc", |b| b[defs] = 3);
     refuses(&good, "a definition in a doc with no graph", |b| b[defs] = 0);
     refuses(&good, "a definition past its file", |b| b[defs + 1] = 2);
-    refuses(&good, "a reference site past its file", |b| b[sites + 1] = 2 << 2);
-    refuses(&good, "a site's module past the pool", |b| b[sites + 5] = 7);
-    refuses(&good, "a site's receiver of id 0", |b| b[sites + 4] = 0);
+    v16::malformed(&good, GP_SITE_FRAMES, |b| b[1] = 2 << 2);
+    v16::malformed(&good, GP_SITE_FRAMES, |b| b[5] = 7);
+    v16::malformed(&good, GP_SITE_FRAMES, |b| b[4] = 0);
     refuses(&good, "a re-export past its file", |b| b[reexports + 1] = 1);
     refuses(&good, "an unsorted by-name index", |b| {
         let (first, second) = (u32_at(b, defs_index).unwrap(), u32_at(b, defs_index + GRAPH_INDEX_LEN).unwrap());
@@ -614,22 +619,22 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
     file.refs.resize(5, file.refs[1]);
     graph.refs = (1..5).map(|ref_idx| GraphRefSiteInput { ref_idx, ..graph.refs[1] }).collect();
     let good = sample_with(graph);
-    let sites = graph_part(&good, GP_REFS_INDEX + 1).0;
+    let sites = graph_part(&good, GP_SITE_FRAMES).0 + 1;
     assert_eq!(&good[sites..sites + 8], &[1, 4, 0, 0, 0, 0, 0, 0]);
     for gap in [u32::MAX, u32::MAX - 1] {
         let mut tag = Vec::new();
         push_varint_u64(&mut tag, u64::from(gap) << 2);
-        refuses(&good, "duplicate or unsorted site", |b| b[sites + 3..sites + 8].copy_from_slice(&tag));
+        v16::malformed(&good, GP_SITE_FRAMES, |b| b[3..8].copy_from_slice(&tag));
     }
-    refuses(&good, "doc delta overflow", |b| b[sites + 2..sites + 7].copy_from_slice(&[255, 255, 255, 255, 15]));
+    v16::malformed(&good, GP_SITE_FRAMES, |b| b[2..7].copy_from_slice(&[255, 255, 255, 255, 15]));
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v14_and_unknown_shards_at_v15() {
-    assert_eq!(VERSION, 15);
+fn shard_open_rejects_v6_through_v15_and_unknown_shards_at_v16() {
+    assert_eq!(VERSION, 16);
     let current = sample_with(graph_input());
     assert!(open(current.clone()).unwrap().compiler_edges().is_empty());
-    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 99] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99] {
         refuses(&current, "old shard header", |b| put_u32(b, 8, version));
     }
 }
@@ -655,16 +660,16 @@ fn compact_graph_restarts_reject_bad_row_offsets_and_shrink_repeated_sites() {
     file.refs.resize(512, file.refs[0]);
     graph.refs = (0..512).map(|ref_idx| GraphRefSiteInput { ref_idx, ..graph.refs[0] }).collect();
     let bytes = sample_with(graph);
-    let (at, len) = graph_part(&bytes, GP_REFS_INDEX + 1);
+    let (_, len) = graph_part(&bytes, GP_SITE_FRAMES);
     assert!(len < 600); // v12 spends at least four bytes per site here.
-    assert!(graph_part(&bytes, GP_REF_OFFSETS + 1).1 < 512 * 4);
+    assert!(graph_part(&bytes, GP_REF_FRAMES).1 < 512 * 4);
     let shard = open(bytes.clone()).unwrap();
     let names = Default::default();
     let g = shard.graph(&names);
     let sites = g.refs_by_name(g.lookup_sym("helper").unwrap());
     assert_eq!(sites.map(|s| s.ref_idx).collect::<Vec<_>>(), (0..512).collect::<Vec<_>>());
-    refuses(&bytes, "row skip", |b| b[at + 4] ^= 1);
-    refuses(&bytes, "row count", |b| b[at + 2] ^= 1);
+    v16::bad_checkpoint(&bytes, GP_SITE_FRAMES, 4);
+    v16::bad_checkpoint(&bytes, GP_SITE_FRAMES, 2);
 }
 
 #[test]
@@ -691,13 +696,12 @@ fn graph_checkpoints_restart_the_stream_exactly() {
     }
     assert!(g.file_ref(1, 130).is_none());
     assert!(g.file_sym(1, 128).unwrap().is_test && g.file_imp(1, 64).unwrap().is_reexport);
-    for part in [GP_SYM_OFFSETS, GP_IMP_OFFSETS, GP_REF_OFFSETS] {
+    for part in [GP_SYM_OFFSETS, GP_IMP_OFFSETS] {
         let first = graph_part(&bytes, part + 1).0 + 2; // count 130
         refuses(&bytes, "bad skip offset", |b| b[first] ^= 1);
     }
-    let first = graph_part(&bytes, GP_REF_OFFSETS + 1).0 + 2;
-    for at in 4..8 {
-        refuses(&bytes, "bad ref checkpoint", |b| b[first + at] ^= 1);
+    for at in [2, 6, 7, 8, 9] {
+        v16::bad_checkpoint(&bytes, GP_REF_FRAMES, at);
     }
 }
 
@@ -776,3 +780,5 @@ mod v14;
 
 #[path = "v15_tests.rs"]
 mod v15;
+#[path = "v16_tests.rs"]
+mod v16;

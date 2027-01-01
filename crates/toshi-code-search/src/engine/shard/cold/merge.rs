@@ -142,14 +142,17 @@ pub(super) fn trigrams(
     let mut pending = Vec::new();
     let mut splits = Vec::new();
     let mut written = 0;
+    let mut selection = super::super::trigram::Selection::default();
     while let Some(&(key, _)) = rows.peek() {
         ids.clear();
         while let Some(&(_, doc)) = rows.peek().filter(|r| r.0 == key) {
             ids.push(doc);
             rows.advance()?;
         }
-        let meta = stream.emit(adaptive::List::Docs(&ids), docs, &mut buf)?;
-        pending.push((key, meta));
+        if selection.keep(key, ids.len()) {
+            let meta = stream.emit(adaptive::List::Docs(&ids), docs, &mut buf)?;
+            pending.push((key, meta));
+        }
         if pending.len() == splits::STEP || rows.peek().is_none() {
             let dir = splits::Directory::new(stream.count as usize, docs);
             for (key, meta) in pending.drain(..) {

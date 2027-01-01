@@ -313,7 +313,8 @@ impl ImmutableShard {
         let (doc_count, ranges) = Self::parse_header_directory(data, Some(body_len))?;
         let [paths, docs, syms, content, terms, fields, graph, trigrams, edges, mentions] = ranges;
         let mentions = mentions::Directory::open(data, mentions, doc_count)?;
-        if mentions::seal(data, mentions.payload.clone()) != digest { return None; }
+        let graph = ShardGraph::open(data, graph.0, graph.1, doc_count)?;
+        if blocks::seal(data, [graph.payload(), mentions.frames.payload.clone()]) != digest { return None; }
 
         let paths_buf = paths.0.checked_add(doc_count.checked_add(1)?.checked_mul(4)?)?;
         let paths = Strings::open(data, doc_count, paths.0, paths_buf, (paths.0 + paths.1).checked_sub(paths_buf)?)?;
@@ -349,7 +350,7 @@ impl ImmutableShard {
             external: None,
             terms,
             fields: Self::open_fields(data, fields, doc_count, terms.count())?,
-            graph: ShardGraph::open(data, graph.0, graph.1, doc_count)?,
+            graph,
             trigrams,
             mentions,
             compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
@@ -730,7 +731,7 @@ impl ImmutableShard {
     }
 
     pub(crate) fn graph<'a>(&'a self, names: &'a TextSlots) -> GraphView<'a> {
-        self.graph.view(self.data(), names)
+        self.graph.view(self.data(), names, self.open_id)
     }
 
     /// Field `field`'s total tokens and the docs with any token in it.
