@@ -1416,7 +1416,7 @@ fn search(
         &is_cancelled,
     );
     drop(seed_guard);
-    freshness.capture_if_stale(&search, &base, policy);
+    freshness.capture_if_stale_with_disk(&search, &base, &checked.disk, policy);
     let result = match outcome {
         Ok(done) => rendered(done),
         Err(Failure::Host(error)) if error.kind == FsErrorKind::Cancelled => {

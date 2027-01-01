@@ -4,7 +4,7 @@
 //! When nothing changed on disk outside the racy-timestamp window, sync performs zero file reads,
 //! zero directory listings, zero parses, and zero write locks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use toshi_code_search::engine::is_denied_secret_path;
 use crate::disk::DiskFs;
 use crate::disk::freshness_watch::{WatchDelta, WorkspaceWatcher};
 use crate::workspace::code_search::WorkspaceCodeSearch;
-use crate::workspace::pack::fs::Fs;
+use crate::workspace::pack::fs::{DigestStatus, Fs};
 use crate::workspace::pack::sandbox_fs;
 use crate::workspace::{FsErrorKind, ReadPolicy};
 
@@ -372,8 +372,13 @@ impl DiskFreshnessStore {
                 SnapshotLookup::Matched(snap) => snap,
                 SnapshotLookup::Absent if attempt == 0 => {
                     // No snapshot yet (e.g. background prewarm finished before the first search):
-                    // capture one now so all subsequent searches stay fresh.
-                    self.capture(search, real_root, policy);
+                    // capture one with digest & untracked-file checks, and immediately reconcile
+                    // if any pre-watch drift was detected.
+                    if self.capture(search, real_root, Some(disk), policy)
+                        == CaptureOutcome::HasPending
+                    {
+                        continue;
+                    }
                     return;
                 }
                 SnapshotLookup::Absent | SnapshotLookup::StaleForced => {
@@ -384,7 +389,11 @@ impl DiskFreshnessStore {
                     return;
                 }
                 SnapshotLookup::Stale if attempt == 0 => {
-                    self.capture(search, real_root, policy);
+                    if self.capture(search, real_root, Some(disk), policy)
+                        == CaptureOutcome::HasPending
+                    {
+                        continue;
+                    }
                     return;
                 }
                 SnapshotLookup::Stale => {
@@ -575,7 +584,27 @@ impl DiskFreshnessStore {
         if !indexed || self.get_matching(search, generation).is_some() {
             return;
         }
-        self.capture(search, real_root, policy);
+        let _ = self.capture(search, real_root, None, policy);
+    }
+
+    /// Capture an initial snapshot with fast parallel digest verification against `disk`.
+    /// When all indexed digests match and no untracked source files exist on disk, the snapshot
+    /// is immediately marked baseline-verified so the very next warm search uses the O(1) watch
+    /// clean fast path.
+    pub(crate) fn capture_if_stale_with_disk(
+        &self,
+        search: &Arc<RwLock<WorkspaceCodeSearch>>,
+        real_root: &Path,
+        disk: &DiskFs,
+        policy: Option<&ReadPolicy>,
+    ) {
+        let Some((generation, indexed)) = index_state(search) else {
+            return;
+        };
+        if !indexed || self.get_matching(search, generation).is_some() {
+            return;
+        }
+        let _ = self.capture(search, real_root, Some(disk), policy);
     }
 
     fn new_watcher(&self, real_root: &Path) -> Option<WorkspaceWatcher> {
@@ -611,25 +640,34 @@ impl DiskFreshnessStore {
         &self,
         search: &Arc<RwLock<WorkspaceCodeSearch>>,
         real_root: &Path,
+        disk: Option<&DiskFs>,
         policy: Option<&ReadPolicy>,
-    ) {
+    ) -> CaptureOutcome {
         let captured_at_ns = now_ns();
-        let (generation, indexed, indexed_files) = {
+        let (generation, indexed, max_file_bytes, indexed_files) = {
             let index = search.read().unwrap_or_else(PoisonError::into_inner);
             if !index.is_workspace_indexed() {
-                return;
+                return CaptureOutcome::Skipped;
             }
-            (index.generation(), true, index.indexed_paths(|_| true))
+            let entries: Vec<(String, Option<String>)> = index
+                .indexed_paths(|_| true)
+                .into_iter()
+                .map(|rel| {
+                    let sha = index.file_sha256(&rel).map(str::to_owned);
+                    (rel, sha)
+                })
+                .collect();
+            (index.generation(), true, index.max_file_bytes(), entries)
         };
         if !indexed {
-            return;
+            return CaptureOutcome::Skipped;
         }
 
         // Release dead/stale watcher slots before attempting to open a new inotify fd.
         self.prune_before_capture(search, generation);
 
         // Phase 1: Collect candidate directories and arm `inotify` watches BEFORE stat'ing
-        // files, dirs, or meta files so any concurrent write queues an event in the kernel buffer.
+        // files, dirs, meta files, or verifying digests so any concurrent write queues an event.
         let mut watcher = self.new_watcher(real_root);
         let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
 
@@ -639,13 +677,14 @@ impl DiskFreshnessStore {
             candidate_dirs.insert(String::new());
         }
 
+        let mut indexed_set = HashSet::with_capacity(indexed_files.len());
         let mut allowed_files = Vec::with_capacity(indexed_files.len());
-        for rel in indexed_files {
+        for (rel, sha) in indexed_files {
+            indexed_set.insert(rel.clone());
             let abs = real_root.join(&rel);
             if !allowed(policy, &abs.to_string_lossy()) {
                 continue;
             }
-            allowed_files.push(rel.clone());
             let mut parent = Path::new(&rel).parent();
             while let Some(dir) = parent {
                 let dir_rel = dir.to_string_lossy().into_owned();
@@ -662,15 +701,17 @@ impl DiskFreshnessStore {
                 }
                 parent = dir.parent();
             }
+            allowed_files.push((rel, sha));
         }
 
         // Record subdirectories (including previously empty ones nested under populated parents)
         // without holding the index lock, arming each directory's watch BEFORE `stat_dir` and
-        // `read_dir` so any concurrent subdir or file creation is observed either by `read_dir`
-        // or by the armed watcher + dir-mtime check.
+        // `read_dir`. While listing each directory, also record any untracked regular source file
+        // into `pending_paths` so pre-watch creations older than `RACY_WINDOW_NS` are reconciled.
         let mut seen_dirs: BTreeSet<String> = candidate_dirs.clone();
         let mut queue: Vec<String> = candidate_dirs.into_iter().collect();
         let mut dirs: BTreeMap<String, FileSig> = BTreeMap::new();
+        let mut pending_paths: BTreeSet<String> = BTreeSet::new();
         while let Some(dir_rel) = queue.pop() {
             let dir_abs = if dir_rel.is_empty() {
                 real_root.to_path_buf()
@@ -700,23 +741,52 @@ impl DiskFreshnessStore {
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                if !ft.is_dir() || ft.is_symlink() {
+                if ft.is_symlink() {
                     continue;
                 }
                 let child_rel = join_rel(&dir_rel, &name_str);
-                let ignored = search
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_ignored_path(&child_rel, true);
-                if ignored {
-                    continue;
-                }
-                let child_abs = real_root.join(&child_rel);
-                if !allowed(policy, &child_abs.to_string_lossy()) {
-                    continue;
-                }
-                if seen_dirs.insert(child_rel.clone()) {
-                    queue.push(child_rel);
+                if ft.is_dir() {
+                    if is_junk_dir(&name_str) {
+                        continue;
+                    }
+                    let ignored = search
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_ignored_path(&child_rel, true);
+                    if ignored {
+                        continue;
+                    }
+                    let child_abs = real_root.join(&child_rel);
+                    if !allowed(policy, &child_abs.to_string_lossy()) {
+                        continue;
+                    }
+                    if seen_dirs.insert(child_rel.clone()) {
+                        queue.push(child_rel);
+                    }
+                } else if ft.is_file()
+                    && !indexed_set.contains(&child_rel)
+                    && name_str != ".gitignore"
+                    && !is_denied_secret_path(&child_rel)
+                    && !is_obvious_binary_ext(&child_rel)
+                    && pending_paths.len() <= MAX_FRESHNESS_CHANGES
+                {
+                    let child_abs = real_root.join(&child_rel);
+                    if !allowed(policy, &child_abs.to_string_lossy()) {
+                        continue;
+                    }
+                    if entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() > max_file_bytes as u64)
+                    {
+                        continue;
+                    }
+                    let ignored = search
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_ignored_path(&child_rel, false);
+                    if !ignored {
+                        pending_paths.insert(child_rel);
+                    }
                 }
             }
         }
@@ -734,15 +804,50 @@ impl DiskFreshnessStore {
         }
 
         // Phase 2: Stat tracked files and meta files AFTER all directory watches are armed.
-        // Any already-indexed file that disappeared between `index_workspace` and `capture` is
-        // recorded in `pending_paths` so the baseline verification pass deletes it cleanly.
-        let files = stat_files_parallel(real_root, &allowed_files);
-        let mut pending_paths = BTreeSet::new();
-        for rel in &allowed_files {
+        // Record any already-indexed file that disappeared or drifted before capture into
+        // `pending_paths` so pre-watch edits/deletes older than `RACY_WINDOW_NS` are reconciled.
+        let file_rels: Vec<String> = allowed_files.iter().map(|(rel, _)| rel.clone()).collect();
+        let files = stat_files_parallel(real_root, &file_rels);
+        for (rel, _) in &allowed_files {
             if !files.contains_key(rel) {
                 pending_paths.insert(rel.clone());
             }
         }
+
+        let digest_verified = if let Some(disk) = disk {
+            let mut checks: Vec<(&str, String, &str)> = Vec::with_capacity(allowed_files.len());
+            for (rel, sha) in &allowed_files {
+                if !files.contains_key(rel) {
+                    continue;
+                }
+                match sha.as_deref() {
+                    Some(expected) if !expected.is_empty() => {
+                        checks.push((
+                            rel.as_str(),
+                            real_root.join(rel).to_string_lossy().into_owned(),
+                            expected,
+                        ));
+                    }
+                    _ => {
+                        pending_paths.insert(rel.clone());
+                    }
+                }
+            }
+            if !checks.is_empty() {
+                let check_refs: Vec<(&str, &str)> = checks
+                    .iter()
+                    .map(|(_, abs, expected)| (abs.as_str(), *expected))
+                    .collect();
+                for ((rel, _, _), status) in checks.iter().zip(disk.verify_digests(&check_refs)) {
+                    if status != DigestStatus::Same {
+                        pending_paths.insert((*rel).to_owned());
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
 
         let mut meta_files = BTreeMap::new();
         for meta_rel in [".gitignore", ".git/HEAD", ".git/index"] {
@@ -759,6 +864,7 @@ impl DiskFreshnessStore {
             meta_files.insert(meta_rel, read_meta_sig(&abs, policy, true));
         }
 
+        let has_pending = !pending_paths.is_empty();
         // Verify the generation did not advance while we walked stats outside the lock.
         if index_state(search).is_some_and(|(gen_now, idx_now)| idx_now && gen_now == generation) {
             let watch_state = watcher.map(|w| Arc::new(Mutex::new(WatchState::new(w))));
@@ -770,9 +876,7 @@ impl DiskFreshnessStore {
                     snapshot_seq: 0,
                     captured_at_ns,
                     captured_policy: policy.cloned(),
-                    // First sync after initial capture reconciles any drift between `index_workspace`
-                    // and arming `inotify` before enabling the zero-stat clean fast path.
-                    baseline_verified: false,
+                    baseline_verified: digest_verified && !has_pending,
                     files,
                     dirs,
                     meta_files,
@@ -782,6 +886,13 @@ impl DiskFreshnessStore {
                     watcher: watch_state,
                 },
             );
+            if has_pending {
+                CaptureOutcome::HasPending
+            } else {
+                CaptureOutcome::VerifiedClean
+            }
+        } else {
+            CaptureOutcome::Skipped
         }
     }
 
@@ -850,11 +961,13 @@ impl DiskFreshnessStore {
             watcher_degraded = guard.watcher.is_none();
         }
         let needs_baseline_flip = verify_baseline && !snap.baseline_verified;
+        let has_pending_to_clear = verify_baseline && !snap.pending_paths.is_empty();
         if consumed_events
             || was_force_sync
             || policy_changed
             || watcher_degraded
             || needs_baseline_flip
+            || has_pending_to_clear
         {
             let snap_mut = Arc::make_mut(snap);
             if was_force_sync && snap_mut.force_sync_seq == seen_seq {
@@ -864,6 +977,7 @@ impl DiskFreshnessStore {
             snap_mut.captured_policy = policy.cloned();
             if verify_baseline {
                 snap_mut.baseline_verified = true;
+                snap_mut.pending_paths.clear();
             }
             if watcher_degraded {
                 snap_mut.watcher = None;
@@ -1045,6 +1159,13 @@ impl DiskFreshnessStore {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|k, (weak, _)| *k != key && weak.strong_count() > 0);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureOutcome {
+    VerifiedClean,
+    HasPending,
+    Skipped,
 }
 
 enum SnapshotLookup {
@@ -1242,12 +1363,73 @@ fn check_changes(
         snap.captured_at_ns,
     );
 
+    // If this snapshot was captured without disk digest verification (i.e. `baseline_verified` is
+    // still false), verify indexed digests once via `disk.verify_digests` so delayed pre-watch
+    // edits older than `RACY_WINDOW_NS` are caught even when stat signatures match.
+    if !snap.baseline_verified {
+        let deleted_set: HashSet<&str> = deletes.iter().map(String::as_str).collect();
+        let checks: Vec<(String, String, String)> = {
+            let index = search.read().unwrap_or_else(PoisonError::into_inner);
+            snap.files
+                .keys()
+                .filter(|rel| !deleted_set.contains(rel.as_str()) && !dirty_files.contains(*rel))
+                .filter_map(|rel| {
+                    let expected = index.file_sha256(rel)?;
+                    if expected.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        rel.clone(),
+                        real_root.join(rel).to_string_lossy().into_owned(),
+                        expected.to_owned(),
+                    ))
+                })
+                .collect()
+        };
+        if !checks.is_empty() {
+            let check_refs: Vec<(&str, &str)> = checks
+                .iter()
+                .map(|(_, abs, expected)| (abs.as_str(), expected.as_str()))
+                .collect();
+            for ((rel, _, _), status) in checks.iter().zip(disk.verify_digests(&check_refs)) {
+                match status {
+                    DigestStatus::Same => {}
+                    DigestStatus::Missing | DigestStatus::Denied => deletes.push(rel.clone()),
+                    DigestStatus::Drifted => {
+                        dirty_files.insert(rel.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut discovered_files: BTreeMap<String, FileSig> = BTreeMap::new();
     for rel in &snap.pending_paths {
         let abs = real_root.join(rel);
-        if file_allowed(policy, &abs.to_string_lossy()) && stat_file(&abs).is_some() {
-            dirty_files.insert(rel.clone());
-        } else {
-            deletes.push(rel.clone());
+        let abs_str = abs.to_string_lossy();
+        let is_tracked = snap.files.contains_key(rel)
+            || search
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .file_sha256(rel)
+                .is_some();
+        if is_tracked {
+            if file_allowed(policy, &abs_str) && stat_file(&abs).is_some() {
+                dirty_files.insert(rel.clone());
+            } else {
+                deletes.push(rel.clone());
+            }
+        } else if file_allowed(policy, &abs_str)
+            && !is_obvious_binary_ext(rel)
+            && let Some(sig) = stat_file(&abs)
+        {
+            let ignored = search
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_ignored_path(rel, false);
+            if !ignored {
+                discovered_files.insert(rel.clone(), sig);
+            }
         }
     }
 
@@ -1266,7 +1448,6 @@ fn check_changes(
         scan_all_dirs,
     );
 
-    let mut discovered_files: BTreeMap<String, FileSig> = BTreeMap::new();
     let mut scan_queue = dirs_to_scan;
     let mut scanned = BTreeSet::new();
     while let Some(dir_rel) = scan_queue.pop() {
@@ -1308,6 +1489,9 @@ fn check_changes(
                 continue;
             }
             if ft.is_dir() {
+                if is_junk_dir(&name_str) {
+                    continue;
+                }
                 let ignored = search
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1611,6 +1795,70 @@ fn check_tracked_dirs(
         all_to_scan.extend(to_scan);
     }
     (all_removed, all_changed, all_to_scan)
+}
+
+/// Dependency/build/cache directory names skipped by workspace walks.
+const JUNK_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".tox",
+    ".gradle",
+    "bazel-out",
+    "bazel-bin",
+    ".bazel",
+    "dist",
+    "build",
+    "coverage",
+];
+
+fn is_junk_dir(name: &str) -> bool {
+    JUNK_DIRS.contains(&name)
+}
+
+fn is_obvious_binary_ext(rel: &str) -> bool {
+    let Some(ext) = rel
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "binpb"
+            | "wasm"
+            | "woff2"
+            | "woff"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "ico"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "exe"
+            | "o"
+            | "a"
+    )
 }
 
 fn index_state(search: &Arc<RwLock<WorkspaceCodeSearch>>) -> Option<(u64, bool)> {
@@ -2334,5 +2582,103 @@ mod tests {
         store.sync_if_indexed(&search, &scratch.0, &disk, None);
         #[cfg(target_os = "linux")]
         assert_eq!(store.watch_clean_hits(), clean_before + 1);
+    }
+
+    #[test]
+    fn delayed_pre_watch_edit_and_creation_older_than_racy_window_are_reconciled() {
+        use std::time::Duration;
+
+        use crate::disk::freshness_watch::{MAX_WATCH_DIRS, MAX_WATCHED_WORKSPACES};
+
+        let scratch = Scratch::new("delayed-pre-watch");
+        let root_str = scratch.0.to_str().unwrap().to_owned();
+        let file_a = scratch.0.join("a.rs");
+        fs::write(&file_a, "pub fn birch_first_one() -> i32 { 1 }\n").unwrap();
+
+        let disk = DiskFs::open(&root_str).unwrap();
+        let mut idx = WorkspaceCodeSearch::new(&root_str).unwrap();
+        idx.index_workspace(&disk, None).unwrap();
+        let search = Arc::new(RwLock::new(idx));
+
+        // 1. Edit an indexed file (same length) and create a new file BEFORE capture, then
+        // backdate mtimes by 10s (strictly older than RACY_WINDOW_NS = 2s).
+        let edited = "pub fn cedar_omega_two() -> i32 { 2 }\n";
+        assert_eq!(
+            edited.len(),
+            "pub fn birch_first_one() -> i32 { 1 }\n".len()
+        );
+        fs::write(&file_a, edited).unwrap();
+        let file_b = scratch.0.join("delayed.rs");
+        fs::write(&file_b, "pub fn quartz_spawned_fn() {}\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&file_a)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file_b)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        // Subcase A: `capture_if_stale` without disk + `captured_at_ns` well past RACY_WINDOW_NS
+        // (so neither mtime nor ctime is racy!). First `sync_if_indexed` must still reconcile both
+        // the edited file (via digest verification) and the newly created file (via read_dir).
+        let store_a =
+            DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
+        store_a.capture_if_stale(&search, &scratch.0, None);
+        {
+            let key = Arc::as_ptr(&search) as usize;
+            let mut entries = store_a.entries.lock().unwrap();
+            Arc::make_mut(&mut entries.get_mut(&key).unwrap().1).captured_at_ns +=
+                RACY_WINDOW_NS + 10_000_000_000;
+        }
+        store_a.sync_if_indexed(&search, &scratch.0, &disk, None);
+        {
+            let guard = search.read().unwrap();
+            assert!(!guard.search("cedar_omega_two", 10).is_empty());
+            assert!(guard.search("birch_first_one", 10).is_empty());
+            assert!(!guard.search("quartz_spawned_fn", 10).is_empty());
+        }
+        store_a.sync_if_indexed(&search, &scratch.0, &disk, None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(store_a.watch_clean_hits(), 1);
+
+        // Subcase B: Brand-new freshness store (`SnapshotLookup::Absent`, e.g. delayed background
+        // prewarm) with another backdated edit + new file: the VERY FIRST `sync_if_indexed` call
+        // must detect and reconcile both immediately before returning.
+        let edited_v3 = "pub fn maple_gamma_thr() -> i32 { 3 }\n";
+        assert_eq!(edited_v3.len(), edited.len());
+        fs::write(&file_a, edited_v3).unwrap();
+        let file_c = scratch.0.join("delayed_second.rs");
+        fs::write(&file_c, "pub fn topaz_created_sym() {}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file_a)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file_c)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let store_b =
+            DiskFreshnessStore::with_isolated_watch_budget(MAX_WATCHED_WORKSPACES, MAX_WATCH_DIRS);
+        store_b.sync_if_indexed(&search, &scratch.0, &disk, None);
+        {
+            let guard = search.read().unwrap();
+            assert!(!guard.search("maple_gamma_thr", 10).is_empty());
+            assert!(guard.search("cedar_omega_two", 10).is_empty());
+            assert!(!guard.search("topaz_created_sym", 10).is_empty());
+        }
+        store_b.sync_if_indexed(&search, &scratch.0, &disk, None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(store_b.watch_clean_hits(), 1);
     }
 }
