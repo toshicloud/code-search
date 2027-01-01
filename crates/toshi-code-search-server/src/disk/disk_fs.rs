@@ -1,8 +1,6 @@
 //! Read-only disk [`Fs`] for code-search pre-warm walks, confined to a pinned workspace root via `O_NOFOLLOW`.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
@@ -11,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::workspace::code_search::DEFAULT_MAX_FILE_BYTES;
@@ -32,20 +30,9 @@ enum PoolPriority {
     Background,
 }
 
-fn fg_pool_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .clamp(4, 16)
-}
-
-fn bg_pool_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .div_ceil(4)
-        .clamp(2, 4)
-}
+use pool::{IN_BATCH, pool_for};
+#[cfg(test)]
+use pool::{bg_pool_threads, fg_pool_threads};
 
 /// How [`DiskFs`] opens a folder on the way to a file: the folder itself, never a link there.
 pub(crate) const OPEN_FOLDER: libc::c_int = toshi_dirfd::DIR_FLAGS;
@@ -236,89 +223,9 @@ mod idle;
 pub(crate) use idle::{clear_idle_caches, prune_stale_root_fds};
 mod pinned;
 use pinned::fstat_fd;
+mod pool;
 mod snapshot_cache;
 pub(super) use snapshot_cache::SnapshotCache;
-
-thread_local! {
-    static IN_BATCH: Cell<bool> = const { Cell::new(false) };
-}
-
-struct BatchTask {
-    run: &'static (dyn Fn() + Sync),
-    done: mpsc::Sender<Infallible>,
-}
-
-struct BatchPool {
-    send: mpsc::Sender<BatchTask>,
-    threads: usize,
-}
-
-/// No messages are ever sent: disconnection means every thread has released its borrow.
-struct JoinBatch(mpsc::Receiver<Infallible>);
-
-impl Drop for JoinBatch {
-    fn drop(&mut self) {
-        let _ = self.0.recv();
-    }
-}
-
-impl BatchPool {
-    fn new(name_prefix: &str, threads: usize) -> Self {
-        let threads = threads.max(1);
-        let (send, receive) = mpsc::channel::<BatchTask>();
-        let queue = Arc::new(Mutex::new(receive));
-        for idx in 0..threads {
-            let queue = Arc::clone(&queue);
-            std::thread::Builder::new()
-                .name(format!("{name_prefix}-{idx}"))
-                .spawn(move || {
-                    IN_BATCH.set(true);
-                    loop {
-                        let task = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                        let Ok(task) = task else { break };
-                        (task.run)();
-                        drop(task.done);
-                    }
-                })
-                .expect("spawn batch pool worker");
-        }
-        Self { send, threads }
-    }
-
-    fn run(&self, count: usize, run: &(dyn Fn() + Sync)) {
-        let (sender, receiver) = mpsc::channel();
-        let join = JoinBatch(receiver);
-        // Move the original sender after the guard so unwinding drops it before joining.
-        let done = sender;
-        // SAFETY: the queue holds a borrow only until each task finishes. Even on a partial
-        // enqueue or unwind, join waits for every task's sender to drop before run can return.
-        let run =
-            unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(run) };
-        for _ in 0..count {
-            self.send
-                .send(BatchTask {
-                    run,
-                    done: done.clone(),
-                })
-                .expect("batch pool available");
-        }
-        drop(done);
-        drop(join);
-    }
-}
-
-fn pool_for(priority: PoolPriority) -> &'static BatchPool {
-    static FG_POOL: OnceLock<BatchPool> = OnceLock::new();
-    static BG_POOL: OnceLock<BatchPool> = OnceLock::new();
-    match priority {
-        PoolPriority::Foreground => {
-            FG_POOL.get_or_init(|| BatchPool::new("disk-fs-fg", fg_pool_threads()))
-        }
-        PoolPriority::Background => {
-            BG_POOL.get_or_init(|| BatchPool::new("disk-fs-bg", bg_pool_threads()))
-        }
-    }
-}
 
 /// Maximum entries retained in the process-local racy-safe stat-to-SHA-256 cache.
 const STAT_DIGEST_MAX_ENTRIES: usize = 16_384;
@@ -505,7 +412,7 @@ fn par_map_indexed_with_state<I: Sync, S, T: Send>(
             .collect();
     }
     let pool = pool_for(priority);
-    let threads = pool.threads.min(items.len());
+    let threads = pool.max_threads().min(items.len());
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(threads));
     pool.run(threads, &|| {

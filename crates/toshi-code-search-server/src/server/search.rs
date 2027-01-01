@@ -503,10 +503,12 @@ pub(super) fn search(
         real_root: base_str.to_owned(),
         search_root: &real_root,
     };
-    freshness.sync_if_indexed(&search, &base, &checked.disk, policy);
+    let verified_clean_generation =
+        freshness.sync_if_indexed_verified(&search, &base, &checked.disk, policy);
     let fs = CancellableFs::new(&checked, &is_cancelled);
     let outcome = run_code_search_with_cancel(
-        CodeSearchServices::indexes(&search, cache),
+        CodeSearchServices::indexes(&search, cache)
+            .with_verified_clean_generation(verified_clean_generation),
         &args,
         &fs,
         &params.session_id,

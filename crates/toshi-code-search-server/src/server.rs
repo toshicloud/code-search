@@ -295,6 +295,8 @@ impl Server {
                 sink,
             } = queue.pending.pop_front().unwrap();
             drop(queue);
+            let started = Instant::now();
+            let is_trace = matches!(&work, Work::Search(params) if is_trace_search_request(params));
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cancelled.load(Ordering::Relaxed) {
                     return Response::error(id, "cancelled", "search cancelled");
@@ -315,6 +317,7 @@ impl Server {
                 }
             }))
             .unwrap_or_else(|_| Response::error(id, "internal", "search failed"));
+            let elapsed = started.elapsed();
             toshi_code_search::engine::ast::clear_thread_parsers();
             let mut queue = self
                 .queue
@@ -330,6 +333,10 @@ impl Server {
             } else {
                 response
             });
+            crate::notify_worker_thread_idle();
+            if is_trace && elapsed > Duration::from_millis(20) {
+                crate::disk::code_search_prewarm::release_allocator_memory();
+            }
             self.touch();
             self.in_flight.fetch_sub(1, Ordering::Release);
             self.ready.notify_all();
@@ -707,6 +714,18 @@ mod socket_clients;
 use socket_clients::serve_socket_until;
 
 mod search;
+
+fn is_trace_search_request(params: &SearchParams) -> bool {
+    match params.args.get("mode").and_then(serde_json::Value::as_str) {
+        Some("trace") => true,
+        Some("auto") | None => params
+            .args
+            .get("to")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|to| !to.trim().is_empty()),
+        Some(_) => false,
+    }
+}
 #[cfg(test)]
 use search::{SandboxCheckedFs, needs_cold_full_index};
 use search::{invalidate, search};

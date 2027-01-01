@@ -560,3 +560,74 @@ fn a_diff_follows_the_callers_of_what_it_changes_alone() {
         done.text
     );
 }
+
+#[test]
+fn verified_clean_generation_skips_verify_digests_only_at_matching_generation() {
+    use crate::FsError;
+    use crate::pack::code_search::Scope;
+    use crate::pack::fs::{Contents, DigestStatus, Fs, Stat};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DigestSpyFs {
+        inner: MemFs,
+        calls: AtomicUsize,
+    }
+    impl Fs for DigestSpyFs {
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            self.inner.stat(path)
+        }
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            self.inner.read(path)
+        }
+        fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+            self.inner.read_batch(paths)
+        }
+        fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+            self.inner.list(path)
+        }
+        fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+            self.calls.fetch_add(checks.len(), Ordering::Relaxed);
+            self.inner.verify_digests(checks)
+        }
+        fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+            self.inner.write(path, bytes, if_digest)
+        }
+        fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+            self.inner.delete(path, if_digest)
+        }
+    }
+
+    let files = [
+        ("/w/app/core.py", "def target():\n    return 1\n"),
+        (
+            "/w/app/caller.py",
+            "from app.core import target\n\ndef run():\n    return target()\n",
+        ),
+    ];
+    let mut index = WorkspaceCodeSearch::new("/w").unwrap();
+    index.index_workspace(&MemFs::new(&files), None).unwrap();
+    let verified_gen = index.generation();
+
+    // Matching generation skips verify_digests while still marking indexed files verified.
+    let spy_clean = DigestSpyFs {
+        inner: MemFs::new(&files),
+        calls: AtomicUsize::new(0),
+    };
+    let clean_scope = Scope::new(None, &[], None, &spy_clean)
+        .with_verified_clean_generation(Some(verified_gen));
+    clean_scope.confirm(&index, ["app/core.py", "app/caller.py", "app/missing.py"]);
+    assert_eq!(spy_clean.calls.load(Ordering::Relaxed), 0);
+    assert!(clean_scope.read_back_ok("app/core.py"));
+    assert!(clean_scope.read_back_ok("app/caller.py"));
+    assert!(!clean_scope.read_back_ok("app/missing.py"));
+
+    // Mismatched generation falls back to verify_digests.
+    let spy_stale = DigestSpyFs {
+        inner: MemFs::new(&files),
+        calls: AtomicUsize::new(0),
+    };
+    let stale_scope = Scope::new(None, &[], None, &spy_stale)
+        .with_verified_clean_generation(Some(verified_gen.wrapping_add(1)));
+    stale_scope.confirm(&index, ["app/core.py", "app/caller.py"]);
+    assert_eq!(spy_stale.calls.load(Ordering::Relaxed), 2);
+}

@@ -84,6 +84,8 @@ pub struct CodeSearchCache {
     shard_store: Option<Arc<dyn IndexShardStore>>,
     git_history: Option<Arc<dyn GitHistoryProvider>>,
     prewarm: Option<Arc<dyn PrewarmCoordinator>>,
+    /// Short-lived candidate file lists shared across repeated cold Lazy-AST queries while prewarm runs.
+    cold_discovery: Arc<Mutex<super::cold_discovery::ColdDiscoveryCache>>,
     /// The cold walks under way, by session, policy, root and folder.
     flights: Arc<Mutex<Flights>>,
     /// Notified each time a cold walk ends, however it ends.
@@ -100,8 +102,12 @@ struct CacheEntry {
     last_used: Instant,
 }
 
-/// The entries and flights of one live [`CodeSearchCache`], held weakly so a dropped cache leaves the registry.
-type WeakCache = (Weak<Mutex<VecDeque<CacheEntry>>>, Weak<Mutex<Flights>>);
+/// The entries, flights, and cold-discovery cache of one live [`CodeSearchCache`], held weakly.
+type WeakCache = (
+    Weak<Mutex<VecDeque<CacheEntry>>>,
+    Weak<Mutex<Flights>>,
+    Weak<Mutex<super::cold_discovery::ColdDiscoveryCache>>,
+);
 
 /// Every live [`CodeSearchCache`], for [`CodeSearchCache::evict_all_idle`].
 static LIVE_CACHES: OnceLock<Mutex<Vec<WeakCache>>> = OnceLock::new();
@@ -255,9 +261,18 @@ impl CodeSearchCache {
     pub fn with_capacity(capacity: usize) -> Self {
         let entries = Arc::new(Mutex::new(VecDeque::new()));
         let flights = Arc::new(Mutex::new(Flights::default()));
+        let cold_discovery = Arc::new(Mutex::new(
+            super::cold_discovery::ColdDiscoveryCache::default(),
+        ));
         let mut live = live_caches();
-        live.retain(|(entries, flights)| entries.strong_count() > 0 && flights.strong_count() > 0);
-        live.push((Arc::downgrade(&entries), Arc::downgrade(&flights)));
+        live.retain(|(entries, flights, cold)| {
+            entries.strong_count() > 0 && flights.strong_count() > 0 && cold.strong_count() > 0
+        });
+        live.push((
+            Arc::downgrade(&entries),
+            Arc::downgrade(&flights),
+            Arc::downgrade(&cold_discovery),
+        ));
         drop(live);
         CodeSearchCache {
             capacity: capacity.max(1),
@@ -267,6 +282,7 @@ impl CodeSearchCache {
             shard_store: None,
             git_history: None,
             prewarm: None,
+            cold_discovery,
             flights,
             landed: Condvar::new(),
         }
@@ -317,16 +333,95 @@ impl CodeSearchCache {
     pub fn evict_all_idle(ttl: Duration) -> usize {
         let live: Vec<_> = {
             let mut live = live_caches();
-            live.retain(|(entries, flights)| {
-                entries.strong_count() > 0 && flights.strong_count() > 0
+            live.retain(|(entries, flights, cold)| {
+                entries.strong_count() > 0
+                    && flights.strong_count() > 0
+                    && cold.strong_count() > 0
             });
             live.iter()
-                .filter_map(|(entries, flights)| Some((entries.upgrade()?, flights.upgrade()?)))
+                .filter_map(|(entries, flights, _)| Some((entries.upgrade()?, flights.upgrade()?)))
                 .collect()
         };
         live.iter()
             .map(|(entries, flights)| evict_idle_in(entries, flights, ttl))
             .sum()
+    }
+
+    /// Look up a fresh cached cold-discovery file list for `(root, policy, max_files)`.
+    pub(crate) fn get_cold_discovery(
+        &self,
+        root: &str,
+        policy: Option<&ReadPolicy>,
+        max_files: usize,
+    ) -> Option<Arc<Vec<(String, String)>>> {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(root, policy, max_files)
+    }
+
+    /// Store a discovered cold-query file list for `(root, policy, max_files)`.
+    pub(crate) fn put_cold_discovery(
+        &self,
+        root: &str,
+        policy: Option<&ReadPolicy>,
+        max_files: usize,
+        files: Arc<Vec<(String, String)>>,
+    ) {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(root, policy, max_files, files);
+    }
+
+    /// Drop any cached cold-discovery entries for `root` (for example once the workspace is warm).
+    pub fn invalidate_cold_discovery(&self, root: &str) {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_root(root);
+    }
+
+    /// Clear all cached cold-discovery entries held by this cache.
+    pub fn clear_cold_discovery(&self) {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Clear all cached cold-discovery entries across every live [`CodeSearchCache`].
+    pub fn clear_all_cold_discovery_caches() {
+        let live: Vec<_> = {
+            let mut live = live_caches();
+            live.retain(|(entries, flights, cold)| {
+                entries.strong_count() > 0
+                    && flights.strong_count() > 0
+                    && cold.strong_count() > 0
+            });
+            live.iter().filter_map(|(_, _, cold)| cold.upgrade()).collect()
+        };
+        for cold in live {
+            cold.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+    }
+
+    /// Number of live cold-discovery entries currently retained (for tests).
+    #[cfg(test)]
+    pub(crate) fn cold_discovery_len(&self) -> usize {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Backdate all cold-discovery entries by `by` (for TTL unit tests).
+    #[cfg(test)]
+    pub(crate) fn backdate_cold_discovery(&self, by: Duration) {
+        self.cold_discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backdate(by);
     }
 
     /// Where the entries live, to tell whether a cache is still registered.
@@ -340,7 +435,7 @@ impl CodeSearchCache {
     pub(crate) fn is_registered(registry_id: usize) -> bool {
         live_caches()
             .iter()
-            .any(|(entries, _)| entries.as_ptr() as *const () as usize == registry_id)
+            .any(|(entries, _, _)| entries.as_ptr() as *const () as usize == registry_id)
     }
 
     /// Make every entry look `by` older than it is.

@@ -15,6 +15,10 @@ mod socket;
 pub use server::ServeConfig;
 
 static ALLOCATOR_PURGE: std::sync::RwLock<Option<fn()>> = std::sync::RwLock::new(None);
+static THREAD_IDLE_HOOK: std::sync::RwLock<Option<fn()>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+pub(crate) static THREAD_IDLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Replace the platform allocator trim with a host-provided purge routine.
 /// The hook may be called concurrently from walk workers and the idle reaper.
@@ -22,6 +26,24 @@ pub fn set_allocator_purge_hook(hook: fn()) {
     *ALLOCATOR_PURGE
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
+/// Register a host-provided per-thread idle flush hook (for example jemalloc `thread.idle`).
+/// Worker threads invoke it when transitioning from busy to idle and before retiring.
+pub fn set_thread_idle_hook(hook: fn()) {
+    *THREAD_IDLE_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
+/// Notify the host that the calling worker thread has transitioned to idle.
+pub(crate) fn notify_worker_thread_idle() {
+    let hook = *THREAD_IDLE_HOOK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(flush) = hook {
+        flush();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

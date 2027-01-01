@@ -41,6 +41,7 @@ use crate::parse_cache::{MerkleManifest, ParseBlobStore, content_hash_hex};
 
 mod cache;
 mod cochange;
+mod cold_discovery;
 pub use cochange::clear_cochange_cache;
 mod denied_cache;
 mod query;

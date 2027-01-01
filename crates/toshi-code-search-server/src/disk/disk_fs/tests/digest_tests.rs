@@ -1,6 +1,7 @@
 //! Digest verification, pinned root reuse and pool isolation tests.
 
 use super::*;
+use std::sync::mpsc;
 
 #[test]
 fn verify_digests_stat_cache_hits_for_older_files_and_detects_drift_missing_and_denied() {

@@ -296,6 +296,7 @@ impl WalkRunner {
         }
         drop(seed);
         toshi_code_search::engine::ast::clear_thread_parsers();
+        crate::notify_worker_thread_idle();
         release_allocator_memory();
     }
 }
