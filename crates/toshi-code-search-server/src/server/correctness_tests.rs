@@ -537,3 +537,190 @@ fn invalidate_empty_paths_detects_creation_inside_previously_empty_nested_direct
         "creation inside previously empty nested directory must be discovered: {found:?}"
     );
 }
+
+#[test]
+fn warm_server_search_uses_watch_fast_path_and_detects_nested_and_gitignore_changes() {
+    let _pool_lock = disk::shared_pool_test_lock();
+    let repo = TempRepo::new("watch-e2e");
+    repo.write("src/lib.rs", "pub fn watch_alpha() -> i32 { 1 }\n");
+    fs::create_dir_all(repo.path().join("src/empty")).expect("create empty subdir");
+
+    let cache = new_server_cache();
+    let freshness = disk::freshness::DiskFreshnessStore::with_isolated_watch_budget(
+        disk::freshness_watch::MAX_WATCHED_WORKSPACES,
+        disk::freshness_watch::MAX_WATCH_DIRS,
+    );
+
+    // Cold trace indexes the workspace and captures the initial snapshot + watcher.
+    let first = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "watch_alpha", "mode": "trace"}),
+        None,
+    );
+    assert!(!first.is_error, "{first:?}");
+    assert!(first.text.contains("src/lib.rs"), "{first:?}");
+
+    // Cold trace captured with digest verification (`baseline_verified = true`), so the very
+    // first repeat warm search takes the O(1) watch clean fast path on Linux.
+    let second = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "watch_alpha", "mode": "trace"}),
+        None,
+    );
+    assert!(!second.is_error, "{second:?}");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(freshness.full_scans(), 0);
+        assert_eq!(freshness.watch_clean_hits(), 1);
+    }
+
+    // Creating a file inside a previously empty nested dir is caught immediately.
+    repo.write("src/empty/added.rs", "pub fn birch_nested_born() {}\n");
+    let nested = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "birch_nested_born"}),
+        None,
+    );
+    assert!(!nested.is_error, "{nested:?}");
+    assert!(nested.text.contains("src/empty/added.rs"), "{nested:?}");
+
+    // Editing `.gitignore` resets and drops newly ignored files immediately.
+    repo.write(".gitignore", "src/empty/\n");
+    let ignored = run_search(
+        &cache,
+        &freshness,
+        repo.path(),
+        json!({"query": "birch_nested_born"}),
+        None,
+    );
+    assert!(!ignored.is_error, "{ignored:?}");
+    assert!(
+        ignored.text.contains("No indexed file matches"),
+        "ignored nested file must disappear after .gitignore update: {ignored:?}"
+    );
+}
+
+#[test]
+fn cold_full_index_classification_never_blocks_lazy_or_skeleton_fast_paths() {
+    let parse = |raw: Value| {
+        let call = ToolCall {
+            name: CODE_SEARCH.into(),
+            arguments: raw.to_string(),
+        };
+        code_search_args(Some(&call)).expect("valid args").1
+    };
+
+    // Cold fast paths MUST NOT engage the full-index cold-seed gate.
+    assert!(!needs_cold_full_index(&parse(json!({"query": "needle"}))));
+    assert!(!needs_cold_full_index(&parse(
+        json!({"query": "needle", "mode": "search"})
+    )));
+    assert!(!needs_cold_full_index(&parse(
+        json!({"query": "needle", "mode": "skeleton"})
+    )));
+
+    // Full-index modes and diffs DO engage the cold-seed gate.
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "needle", "mode": "trace"})
+    )));
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "", "diff": "working"})
+    )));
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "a", "to": "b"})
+    )));
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "", "mode": "atlas"})
+    )));
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "needle", "mode": "slice"})
+    )));
+    assert!(needs_cold_full_index(&parse(
+        json!({"query": "", "mode": "skeleton", "diff": "working"})
+    )));
+}
+
+#[test]
+fn concurrent_cold_trace_across_linked_worktrees_seeds_and_shares_repo_shard() {
+    use crate::workspace::shard_store::IndexShardStore;
+
+    let repo = TempRepo::new("seed-wt-main");
+    for i in 0..70 {
+        repo.write(
+            &format!("src/mod_{i:02}.rs"),
+            &format!("pub fn shared_seed_fn_{i:02}() -> usize {{ shared_seed_root() + {i} }}\n"),
+        );
+    }
+    repo.write("src/root.rs", "pub fn shared_seed_root() -> usize { 42 }\n");
+    repo.init_git();
+
+    let wt_holder = TempRepo::new("seed-wt-linked");
+    let wt_path = wt_holder.path().join("wt2");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "wt2-branch",
+        wt_path.to_str().unwrap(),
+    ]);
+    let wt_real = wt_path
+        .canonicalize()
+        .expect("canonicalize linked worktree");
+
+    let shard_dir = TempRepo::new("seed-shards");
+    let store: Arc<dyn IndexShardStore> = Arc::new(disk::shard_store::DiskShardStore::with_limits(
+        shard_dir.path().to_path_buf(),
+        8,
+        64 * 1024 * 1024,
+    ));
+    let main_repo_id =
+        disk::git_index::repo_id_for_workspace(repo.path().to_str().unwrap()).expect("repo_id");
+    assert_eq!(
+        disk::git_index::repo_id_for_workspace(wt_real.to_str().unwrap()).as_deref(),
+        Some(main_repo_id.as_str())
+    );
+    assert!(store.repo_shards(&main_repo_id).is_empty());
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = [("s1", repo.path().to_path_buf()), ("s2", wt_real.clone())]
+        .into_iter()
+        .map(|(session_id, cwd)| {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let cache = new_server_cache().with_shard_store(store);
+                let freshness = disk::freshness::DiskFreshnessStore::with_isolated_watch_budget(
+                    disk::freshness_watch::MAX_WATCHED_WORKSPACES,
+                    disk::freshness_watch::MAX_WATCH_DIRS,
+                );
+                barrier.wait();
+                let params = SearchParams {
+                    args: json!({"query": "shared_seed_root", "mode": "trace"}),
+                    cwd: Some(cwd.to_str().unwrap().to_owned()),
+                    session_id: session_id.into(),
+                    sandbox: None,
+                };
+                let reply = search(&cache, &freshness, 1, params, &AtomicBool::new(false));
+                assert!(reply.error.is_none(), "unexpected RPC error: {reply:?}");
+                serde_json::from_value::<SearchResult>(reply.result).expect("decode SearchResult")
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        let res = handle.join().unwrap();
+        assert!(!res.is_error, "{res:?}");
+        assert!(res.text.contains("src/root.rs"), "{res:?}");
+    }
+    assert!(
+        !store.repo_shards(&main_repo_id).is_empty(),
+        "cold-seed leader must seal a shared repository shard for peer worktrees"
+    );
+}

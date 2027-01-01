@@ -5,11 +5,13 @@
 pub mod code_search_prewarm;
 pub mod disk_fs;
 pub mod freshness;
+pub(crate) mod freshness_watch;
 pub mod git_history;
 pub mod git_index;
 pub mod git_snapshot;
 pub mod parse_cache;
 pub(crate) mod read_policy;
+pub(crate) mod repo_seed;
 mod safe_fs;
 mod shard_lineage;
 pub mod shard_store;
