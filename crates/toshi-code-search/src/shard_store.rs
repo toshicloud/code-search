@@ -28,6 +28,15 @@ pub trait ContentBacking: Send + Sync {
 
 /// Keeps the immutable base shards of code search indexes, by key.
 pub trait IndexShardStore: Send + Sync {
+    /// Independent writer and reader for one private, already unlinked run.
+    /// Stores without scratch space keep the live-index build path.
+    fn create_scratch_file(&self) -> Option<(std::fs::File, std::fs::File)> {
+        None
+    }
+
+    /// Best-effort page-cache hint after flushing a sequential scratch run.
+    fn advise_scratch_dontneed(&self, _file: &std::fs::File) {}
+
     /// The shard kept under `key`, where there is one.
     fn load_shard(&self, key: &str) -> Option<ShardBytes>;
 

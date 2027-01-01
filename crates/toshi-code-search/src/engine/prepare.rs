@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::sha256::sha256_bytes;
 
 use super::compress::{self, CompressedContent, count_terms, field_terms};
-use super::shard::trigram::extract_doc_trigrams;
+use super::shard::trigram::{extract_doc_trigrams, extract_worker_trigrams};
 use super::ast_arena::CompactAstAnalysis;
 use super::{DocClass, IndexedDoc, PrecomputedTrigrams, SymbolDef, SymbolKind, ast, graph, ingest_guard, scoring};
 
@@ -156,7 +156,8 @@ fn prepare_doc_inner(
         },
         None => Some(sha256_bytes(content.as_bytes())),
     };
-    let trigrams = match extract_doc_trigrams(content.as_bytes(), body_truncated) {
+    let extract = if drop_content { extract_worker_trigrams } else { extract_doc_trigrams };
+    let trigrams = match extract(content.as_bytes(), body_truncated) {
         Some(keys) => PrecomputedTrigrams::Ready(keys),
         None => PrecomputedTrigrams::Unindexed,
     };

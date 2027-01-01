@@ -3,7 +3,7 @@
 //! 15 bits of df, two codec bits and 31 bits of offset/inline id.
 use super::*;
 
-const STEP: usize = 512;
+pub(super) const STEP: usize = 512;
 
 #[derive(Clone, Copy)]
 pub(super) struct Directory {
@@ -39,13 +39,25 @@ impl Directory {
         self.splits * 4 + i * self.width
     }
     pub(super) fn put(self, data: &mut [u8], i: usize, key: u32, meta: u64) {
-        if self.splits != 0 && i.is_multiple_of(STEP) {
+        if self.split_at(i) {
             let off = i / STEP * 4;
             data[off..off + 4].copy_from_slice(&key.to_le_bytes());
         }
         let at = self.at(i);
+        let bytes = self.packed(key, meta);
+        data[at..at + self.width].copy_from_slice(&bytes[..self.width]);
+    }
+
+    pub(super) fn split_at(self, i: usize) -> bool {
+        self.splits != 0 && i.is_multiple_of(STEP)
+    }
+
+    pub(super) fn width(self) -> usize { self.width }
+
+    pub(super) fn packed(self, key: u32, meta: u64) -> [u8; ENTRY_LEN] {
+        let mut data = [0; ENTRY_LEN];
         let n = if self.splits == 0 { 4 } else { 3 };
-        data[at..at + n].copy_from_slice(&key.to_le_bytes()[..n]);
+        data[..n].copy_from_slice(&key.to_le_bytes()[..n]);
         let value = if self.width == 9 {
             let codec = if meta & META_INLINE != 0 {
                 3
@@ -56,7 +68,8 @@ impl Directory {
         } else {
             meta
         };
-        data[at + n..at + self.width].copy_from_slice(&value.to_le_bytes()[..self.width - n]);
+        data[n..self.width].copy_from_slice(&value.to_le_bytes()[..self.width - n]);
+        data
     }
     fn key(self, data: &[u8], i: usize) -> Option<u32> {
         let raw = u32_at(data, self.at(i))?;

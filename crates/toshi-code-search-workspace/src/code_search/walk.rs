@@ -28,9 +28,10 @@ pub(super) const READ_CHUNK: usize = 32;
 const LIST_BATCH: usize = 32;
 /// How many entries are stated in one batch.
 const STAT_CHUNK: usize = 64;
+mod batches;
 mod discover;
 mod parse;
-use parse::{ParseInput, ParsePool, ReadableFile, prepare_all};
+use parse::{ParsePool, ReadableFile};
 
 pub(super) const GITIGNORE: &str = ".gitignore";
 pub(super) const IGNORE: &str = ".ignore";
@@ -155,8 +156,11 @@ struct WalkState<'a> {
     parse_pool: Option<ParsePool>,
     /// A parse ran past its time limit, so some file's symbols are missing and that parse is not cached.
     parse_timed_out: bool,
-    /// Candidate shard partial-reopen accumulator while stat digests are available; `None` streams reads directly.
+    /// Candidate shard partial-reopen accumulator while stat digests are available.
     reopen: Option<ReopenPlan>,
+    cold: Option<super::engine::ColdShardBuilder>,
+    /// Defer reads for a possible external build only while below both caps.
+    queued_bytes: Option<u64>,
     /// Cooperative cancellation predicate checked between walk waves.
     is_cancelled: &'a dyn Fn() -> bool,
 }
@@ -175,6 +179,7 @@ impl Drop for WalkState<'_> {
     /// However the walk ends, the pool drops after this and joins its threads; the parsers here go now.
     fn drop(&mut self) {
         clear_thread_parsers();
+        super::engine::clear_trigram_scratch();
     }
 }
 
@@ -370,6 +375,8 @@ impl WorkspaceCodeSearch {
             stats,
             parse_pool: None,
             parse_timed_out: false,
+            cold: None,
+            queued_bytes: (reopen && self.index.has_external_content()).then_some(0),
             reopen: if reopen {
                 self.start_reopen_plan()
             } else {
@@ -390,7 +397,7 @@ impl WorkspaceCodeSearch {
                 walk.indexed_bytes = walk.indexed_bytes.saturating_add(base_bytes);
             }
             // Files queued within the limits before the walk stopped (or delta files after partial reopen) are read.
-            self.flush_files(&mut walk, true)?;
+            self.finish_files(&mut walk)?;
             walk.check_cancelled()
         })();
         if let Err(error) = outcome {
@@ -615,81 +622,21 @@ impl WorkspaceCodeSearch {
                 .reopen
                 .as_mut()
                 .is_some_and(|r| r.record(&rel, &stat.digest, stat.size, self.max_indexed_bytes));
+            walk.queued_bytes = walk.queued_bytes
+                .map(|bytes| bytes.saturating_add(stat.size))
+                .filter(|&bytes| bytes < self.max_indexed_bytes as u64
+                    && walk.files.len() + 1 < self.max_indexed_files);
             walk.files.push((rel, at));
             if !waits {
-                // Backend omits digests or walk exceeds reopen budget: stream queued reads now.
+                // A digest-less backend can still build from the full sorted path list.
                 walk.reopen = None;
-                self.flush_files(walk, false)?;
+                if walk.queued_bytes.is_none() {
+                    self.flush_files(walk, false)?;
+                }
             }
             return Ok(!walk.stats.capped);
         }
         Ok(true)
-    }
-
-    /// Read the queued files in batches of [`READ_CHUNK`], or fewer where fewer may still be indexed; with `all`,
-    /// the last, shorter batch too.
-    fn flush_files(&mut self, walk: &mut WalkState<'_>, all: bool) -> Result<(), String> {
-        while walk.files.len() >= READ_CHUNK || (all && !walk.files.is_empty()) {
-            walk.check_cancelled()?;
-            if walk.indexed_bytes >= self.max_indexed_bytes {
-                walk.stats.capped = true;
-                walk.files.clear();
-                break;
-            }
-            let room = self
-                .max_indexed_files
-                .saturating_sub(self.index.len())
-                .max(1);
-            let take = READ_CHUNK.min(room).min(walk.files.len());
-            let chunk = walk.files.drain(..take).collect();
-            self.flush_read_chunk(walk, chunk)?;
-        }
-        Ok(())
-    }
-
-    /// Read the files of `chunk` in one batch, parse them on several threads, and index them in `chunk`'s order,
-    /// until one would pass a limit: that one and the rest are left out, the queue is dropped and the walk is capped.
-    fn flush_read_chunk(
-        &mut self,
-        walk: &mut WalkState<'_>,
-        chunk: Vec<(String, String)>,
-    ) -> Result<(), String> {
-        walk.check_cancelled()?;
-        let paths: Vec<&str> = chunk.iter().map(|(_, at)| at.as_str()).collect();
-        let results = answered(walk.fs.read_batch(&paths), paths.len())?;
-        let mut to_parse: Vec<ParseInput> = Vec::with_capacity(chunk.len());
-        for ((rel, _), result) in chunk.into_iter().zip(results) {
-            if let Some((text, sha)) = self.readable_text(result, &mut walk.stats)? {
-                to_parse.push((rel, Arc::from(text), sha));
-            }
-        }
-        walk.check_cancelled()?;
-        let lens: Vec<usize> = to_parse.iter().map(|(_, text, _)| text.len()).collect();
-        let prepared = prepare_all(
-            &mut walk.parse_pool,
-            self.parse_cache.as_ref(),
-            self.max_file_bytes,
-            self.index.has_external_content(),
-            &to_parse,
-            &mut walk.parse_timed_out,
-        )?;
-        walk.check_cancelled()?;
-        for (prepared, text_len) in prepared.into_iter().zip(lens) {
-            if self.index.len() >= self.max_indexed_files
-                || walk.indexed_bytes.saturating_add(text_len) > self.max_indexed_bytes
-            {
-                walk.stats.capped = true;
-                walk.files.clear();
-                break;
-            }
-            if self.insert_walk_prepared(prepared, &mut walk.stats) {
-                walk.indexed_bytes += text_len;
-            } else {
-                // Bytes that aren't UTF-8 can grow past the limit once replaced.
-                walk.stats.skipped_oversized += 1;
-            }
-        }
-        Ok(())
     }
 
     /// The text (and validated precomputed SHA-256 bytes, when UTF-8 and valid) one read gave, or none once why it

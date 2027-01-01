@@ -1,6 +1,7 @@
 //! [`encode_shard`]: a [`ShardInput`] laid out as one `TSHCS001` shard, its docs ranked by path.
 
 use std::collections::HashMap;
+use std::io::{self, Read};
 
 use crate::shard_store::{IndexShardStore, ShardBytes};
 use sha2::{Digest, Sha256};
@@ -124,6 +125,12 @@ pub(crate) fn encode_shard<'a>(
     let terms = terms_section(&canon_terms)?;
     let paths = paths_section(&order)?;
     let (docs, symbols, content) = doc_sections(&order, external_content)?;
+    let mentions = mentions_section(&order, facts)?;
+    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges, mentions];
+    Ok(EncodedShard::new(order.len() as u32, sections.map(Section::from)))
+}
+
+pub(super) fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> &'a [u8]) -> Result<Vec<u8>, &'static str> {
     let mut mentions = vec![0; (order.len() + 1) * 4];
     let start = mentions.len();
     for (i, doc) in order.iter().enumerate() {
@@ -136,20 +143,71 @@ pub(crate) fn encode_shard<'a>(
         let end = to_u32(mentions.len() - start, "mentions past u32")?;
         mentions[i*4+4..i*4+8].copy_from_slice(&end.to_le_bytes());
     }
-    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges, mentions];
-    Ok(EncodedShard::new(order.len() as u32, sections))
+    Ok(mentions)
+}
+
+/// A body may interleave small directories and scratch-backed posting streams.
+pub(super) enum Part {
+    Bytes(Vec<u8>),
+    Scratch(std::fs::File, usize),
+}
+
+#[derive(Default)]
+pub(super) struct Section {
+    parts: Vec<Part>,
+    len: usize,
+}
+
+impl From<Vec<u8>> for Section {
+    fn from(bytes: Vec<u8>) -> Self {
+        let mut section = Self::default();
+        section.push(Part::Bytes(bytes));
+        section
+    }
+}
+
+impl Section {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn push(&mut self, part: Part) {
+        self.len += match &part {
+            Part::Bytes(bytes) => bytes.len(),
+            Part::Scratch(_, len) => *len,
+        };
+        self.parts.push(part);
+    }
+
+    fn emit(self, mut send: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        for part in self.parts {
+            match part {
+                Part::Bytes(data) => send(&data)?,
+                Part::Scratch(mut file, mut left) => {
+                    let mut buf = vec![0; 64 * 1024];
+                    while left != 0 {
+                        let chunk = left.min(buf.len());
+                        file.read_exact(&mut buf[..chunk])?;
+                        send(&buf[..chunk])?;
+                        left -= chunk;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// v13 places the directory first. Stage only the encoded bodies, then emit
 /// each once in directory order, hashing the exact padding and bytes written.
 pub(crate) struct EncodedShard {
     header: [u8; HEADER_LEN],
-    sections: [Vec<u8>; SECTIONS.len()],
+    sections: [Section; SECTIONS.len()],
     total_len: usize,
 }
 
 impl EncodedShard {
-    fn new(count: u32, sections: [Vec<u8>; SECTIONS.len()]) -> Self {
+    pub(super) fn new(count: u32, sections: [Section; SECTIONS.len()]) -> Self {
         let mut header = [0; HEADER_LEN];
         header[..8].copy_from_slice(MAGIC);
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -176,10 +234,12 @@ impl EncodedShard {
             let padding = end.next_multiple_of(SECTION_ALIGN) - end;
             let zeros = &[0; SECTION_ALIGN][..padding];
             out.write_all(zeros)?;
-            out.write_all(&body)?;
             hash.update(zeros);
-            hash.update(&body);
             end += padding + body.len();
+            body.emit(|chunk| {
+                hash.update(chunk);
+                out.write_all(chunk)
+            })?;
         }
         out.write_all(&hash.finalize())
     }
@@ -242,24 +302,45 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
     }
     let mut entries: Vec<_> = lists.into_iter().collect();
     entries.sort_unstable_by_key(|&(key, _)| key);
-    let dir = splits::Directory::new(entries.len(), order.len());
+    let entries_len = entries.len();
+    let dir = splits::Directory::new(entries_len, order.len());
     let postings = TRIGRAM_HEADER_LEN + dir.len();
     let mut out = vec![0; postings];
-    out[..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(unindexed.len() as u32).to_le_bytes());
-    out[8..16].copy_from_slice(&(TRIGRAM_HEADER_LEN as u64).to_le_bytes());
-    out[16..24].copy_from_slice(&(postings as u64).to_le_bytes());
     for (i, (key, docs)) in entries.into_iter().enumerate() {
-        let meta = adaptive::encode(adaptive::List::Docs(&docs), order.len(), &mut out, postings)?;
+        let off = out.len() - postings;
+        let meta = adaptive::encode(adaptive::List::Docs(&docs), order.len(), &mut out, off)?;
         dir.put(&mut out[TRIGRAM_HEADER_LEN..postings], i, key, meta);
     }
-    let bits = out.len();
-    out[24..32].copy_from_slice(&((bits - postings) as u64).to_le_bytes());
-    out[32..40].copy_from_slice(&(bits as u64).to_le_bytes());
+    let header = trigram_header(entries_len, unindexed.len(), postings, out.len() - postings);
+    out[..TRIGRAM_HEADER_LEN].copy_from_slice(&header);
     for word in unindexed {
         out.extend_from_slice(&word.to_le_bytes());
     }
     Ok(out)
+}
+
+pub(super) fn trigram_header(count: usize, words: usize, postings: usize, len: usize) -> [u8; TRIGRAM_HEADER_LEN] {
+    let mut out = [0; TRIGRAM_HEADER_LEN];
+    out[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(words as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&(TRIGRAM_HEADER_LEN as u64).to_le_bytes());
+    out[16..24].copy_from_slice(&(postings as u64).to_le_bytes());
+    let bits = postings + len;
+    out[24..32].copy_from_slice(&((bits - postings) as u64).to_le_bytes());
+    out[32..40].copy_from_slice(&(bits as u64).to_le_bytes());
+    out
+}
+
+pub(super) fn field_header(total_tokens: usize, doc_count: usize, entry_count: u32, entries_off: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+    let postings_off = entries_off + u64::from(entry_count) * ENTRY_LEN as u64;
+    let mut head = Vec::with_capacity(FIELD_HEADER_LEN);
+    head.extend_from_slice(&(total_tokens as u64).to_le_bytes());
+    head.extend_from_slice(&to_u32(doc_count, "field doc count past u32")?.to_le_bytes());
+    head.extend_from_slice(&entry_count.to_le_bytes());
+    head.extend_from_slice(&entries_off.to_le_bytes());
+    head.extend_from_slice(&postings_off.to_le_bytes());
+    head.extend_from_slice(&(len as u64).to_le_bytes());
+    Ok(head)
 }
 
 /// `offsets: [u32; N + 1]` then the strings, back to back.
@@ -276,7 +357,7 @@ fn strings_section<'a>(strings: impl ExactSizeIterator<Item = &'a str>, prefix: 
     Ok([offsets, buf].concat())
 }
 
-fn paths_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn paths_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static str> {
     strings_section(order.iter().map(|doc| doc.path), &[])
 }
 
@@ -284,7 +365,7 @@ fn paths_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static str> 
 type DocSections = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// [`SEC_DOCS`], [`SEC_FALLBACK_SYMS`] and [`SEC_CONTENT`], over the docs in base id order.
-fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool) -> Result<DocSections, &'static str> {
+pub(super) fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool) -> Result<DocSections, &'static str> {
     let mut docs = Vec::with_capacity(order.len() * DOC_RECORD_LEN);
     let mut custom_hashes = Vec::new();
     let mut records = Vec::new();
@@ -393,7 +474,8 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
                 return Err("duplicate doc in a posting");
             }
             if pairs.is_empty() { continue; }
-            let meta = adaptive::encode(adaptive::List::Field(&pairs), input.docs.len(), &mut postings, 0)?;
+            let off = postings.len();
+            let meta = adaptive::encode(adaptive::List::Field(&pairs), input.docs.len(), &mut postings, off)?;
             entries.extend_from_slice(&term.to_le_bytes());
             entries.extend_from_slice(&meta.to_le_bytes());
             entry_count += 1;
@@ -401,16 +483,9 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
         out.resize(out.len().next_multiple_of(SECTION_ALIGN), 0);
         let entries_off = out.len() as u64;
         out.extend_from_slice(&entries);
-        let postings_off = out.len() as u64;
         out.extend_from_slice(&postings);
         let header = at * FIELD_HEADER_LEN;
-        let mut head = Vec::with_capacity(FIELD_HEADER_LEN);
-        head.extend_from_slice(&(field.total_tokens as u64).to_le_bytes());
-        head.extend_from_slice(&to_u32(field.doc_count, "field doc count past u32")?.to_le_bytes());
-        head.extend_from_slice(&entry_count.to_le_bytes());
-        head.extend_from_slice(&entries_off.to_le_bytes());
-        head.extend_from_slice(&postings_off.to_le_bytes());
-        head.extend_from_slice(&(postings.len() as u64).to_le_bytes());
+        let head = field_header(field.total_tokens, field.doc_count, entry_count, entries_off, postings.len())?;
         out[header..header + FIELD_HEADER_LEN].copy_from_slice(&head);
     }
     Ok(out)

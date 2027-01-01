@@ -32,6 +32,8 @@ mod intern;
 mod overlay;
 mod graph_queries;
 mod prepare;
+pub use shard::cold::ColdShardBuilder;
+pub use shard::trigram::clear_trigram_scratch;
 pub mod scip_import;
 pub mod sfc;
 pub mod shaping;
@@ -240,6 +242,23 @@ pub(crate) enum PrecomputedTrigrams {
     Uncomputed,
     Unindexed,
     Ready(Box<[u32]>),
+}
+
+impl IndexedDoc {
+    fn attach_graph(&mut self, graph: &mut graph::CallGraph, analysis: Option<CompactAstAnalysis>) {
+        if let Some(analysis) = analysis {
+            graph.upsert_compact_file(&self.path, &analysis);
+            self.mentions = analysis.mentions;
+            self.fallback_symbols = Box::default();
+            self.fallback_symbol_is_test = Box::default();
+        } else {
+            if graph::is_ts_config_candidate(&self.path) {
+                let text = (self.content.raw_len() <= graph::MAX_TS_CONFIG_BYTES).then(|| self.content.as_cow());
+                graph.upsert_ts_config(&self.path, text.as_deref());
+            }
+            self.fallback_symbol_is_test = vec![self.is_test_file; self.fallback_symbols.len()].into_boxed_slice();
+        }
+    }
 }
 
 impl PrecomputedTrigrams {
@@ -485,21 +504,11 @@ impl CodeSearchIndex {
             return false;
         }
         // One parse feeds both the call graph and the symbol field; Protobuf keeps its line parser.
-        if let Some(analysis) = analysis {
-            self.graph.upsert_compact_file(&doc.path, &analysis);
-            doc.mentions = analysis.mentions;
-            doc.fallback_symbols = Box::default();
-            doc.fallback_symbol_is_test = Box::default();
-        } else {
-            if graph::is_ts_config_candidate(&doc.path) {
-                let text = (doc.content.raw_len() <= graph::MAX_TS_CONFIG_BYTES).then(|| doc.content.as_cow());
-                self.graph.upsert_ts_config(&doc.path, text.as_deref());
-                // Drop config RAM copy once parsed if external backing can serve verified reads.
-                if self.delta_external.is_some() && doc.sha256.is_some() {
-                    doc.content = CompressedContent::External { raw_len: doc.content.raw_len() };
-                }
-            }
-            doc.fallback_symbol_is_test = vec![doc.is_test_file; doc.fallback_symbols.len()].into_boxed_slice();
+        let external_config = analysis.is_none() && self.delta_external.is_some()
+            && doc.sha256.is_some() && graph::is_ts_config_candidate(&doc.path);
+        doc.attach_graph(&mut self.graph, analysis);
+        if external_config {
+            doc.content = CompressedContent::External { raw_len: doc.content.raw_len() };
         }
 
         self.next_doc_id = next_doc_id;
