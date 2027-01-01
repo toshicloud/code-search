@@ -56,6 +56,7 @@ mod lazy;
 pub mod lock;
 #[path = "code_search_skeleton.rs"]
 mod skeleton;
+pub use skeleton::clear_skeleton_file_cache;
 #[path = "code_search_stacktrace.rs"]
 mod stacktrace;
 #[path = "code_search_trace.rs"]
@@ -80,6 +81,20 @@ pub struct CodeSearchServices<'a> {
 }
 
 impl<'a> CodeSearchServices<'a> {
+    fn walk_foreground(
+        &self,
+        index: &mut WorkspaceCodeSearch,
+        fs: &dyn Fs,
+        policy: Option<&ReadPolicy>,
+        subtree: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::code_search::IndexStats, String> {
+        match self.cache.prewarm_coordinator() {
+            Some(coord) => coord.walk_foreground(index, fs, policy, subtree, cancel),
+            None => index.walk_cold(fs, policy, subtree, cancel),
+        }
+    }
+
     /// The services of `search` and `cache` alone: no test reports or call-edge enrichment.
     pub fn indexes(search: &'a RwLock<WorkspaceCodeSearch>, cache: &'a CodeSearchCache) -> Self {
         CodeSearchServices {
@@ -524,7 +539,9 @@ fn walked_alone(
     if let Some(store) = services.cache.parse_cache() {
         scoped = scoped.with_parse_cache(store);
     }
-    if let Err(error) = scoped.index_subtree_with_cancel(fs, policy, folder, is_cancelled) {
+    if let Err(error) =
+        services.walk_foreground(&mut scoped, fs, policy, Some(folder), is_cancelled)
+    {
         return unindexed(error);
     }
     if is_cancelled() {

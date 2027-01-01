@@ -49,6 +49,19 @@ pub trait PrewarmCoordinator: Send + Sync {
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<RwLock<WorkspaceCodeSearch>>>;
 
+    /// Run an actual foreground walk after all prewarm joins and lazy fast paths.
+    /// Hosts may coalesce full walks across sibling roots and reclaim scratch memory.
+    fn walk_foreground(
+        &self,
+        index: &mut WorkspaceCodeSearch,
+        fs: &dyn crate::pack::fs::Fs,
+        policy: Option<&ReadPolicy>,
+        subtree: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<super::IndexStats, String> {
+        index.walk_cold(fs, policy, subtree, cancel)
+    }
+
     /// Trigger a best-effort asynchronous background prewarm of `canonical_root` under `policy`
     /// without blocking the caller. Defaults to a no-op.
     fn start_background_prewarm(&self, _canonical_root: &str, _policy: Option<&ReadPolicy>) {}
