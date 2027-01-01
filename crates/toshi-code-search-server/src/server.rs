@@ -28,9 +28,10 @@ use crate::workspace::{ReadPolicy, ToolCall};
 use crate::workspace::{
     code_search::CodeSearchCache,
     pack::{
-        CODE_SEARCH, CodeSearchServices, Done, Failure,
+        CODE_SEARCH, CodeSearchArgs, CodeSearchServices, Done, Failure,
         code_search::{
-            CancellableFs, code_search_args, resolve_search_folder, run_code_search_with_cancel,
+            CancellableFs, SearchMode, code_search_args, resolve_search_folder,
+            run_code_search_with_cancel,
         },
         fs::{Contents, DigestStatus, Fs, Stat, is_denied, is_not_found},
         provenance::Provenance,
@@ -1232,6 +1233,19 @@ impl Fs for SandboxCheckedFs<'_> {
     }
 }
 
+/// Whether a cold workspace request requires a full index walk rather than a cold fast path
+/// (Lazy-AST `auto`/`search` or indexless `skeleton`).
+fn needs_cold_full_index(args: &CodeSearchArgs) -> bool {
+    if args.diff_kind().ok().flatten().is_some() {
+        return true;
+    }
+    match args.mode() {
+        Ok(SearchMode::Trace | SearchMode::Atlas | SearchMode::Slice) => true,
+        Ok(SearchMode::Auto) => args.to.as_deref().is_some_and(|to| !to.trim().is_empty()),
+        Ok(SearchMode::Search | SearchMode::Skeleton) | Err(_) => false,
+    }
+}
+
 fn search(
     cache: &CodeSearchCache,
     freshness: &disk::freshness::DiskFreshnessStore,
@@ -1317,14 +1331,63 @@ fn search(
     // may read everything, so it starts no background walk, joins none, and leaves nothing on disk for others.
     // A subtree prefix query reuses an already-warm shared index of the workspace (never starting an unleased walk).
     // Keep references workspace-relative even when only a subtree is walked.
-    let shared = policy.and_then(|policy| {
-        if root == workspace && root == real_root_str {
-            disk::shared_code_search(path, policy, || true)
-        } else if root != workspace && workspace == base_str {
+    let existing_shared = policy.and_then(|policy| {
+        if (root == workspace && root == real_root_str)
+            || (root != workspace && workspace == base_str)
+        {
             disk::existing_indexed_shared_code_search(&base, policy)
         } else {
             None
         }
+    });
+    let already_warm = existing_shared.is_some()
+        || cache
+            .warm_covering(&params.session_id, policy, workspace)
+            .is_some_and(|idx| {
+                idx.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_workspace_indexed()
+            });
+    let active_shard_store = if policy.is_some() && root == workspace && root == real_root_str {
+        disk::shared_shard_store()
+    } else {
+        cache.shard_store()
+    };
+    let seed_guard = if root == workspace
+        && !already_warm
+        && needs_cold_full_index(&args)
+        && let Some(store) = active_shard_store
+        && let Some(repo_id) = disk::git_index::repo_id_for_workspace(base_str)
+    {
+        let partition = sandbox_fs::policy_partition(policy);
+        let partitioned_repo_id = crate::workspace::code_search::partitioned_lineage(
+            repo_id.clone(),
+            partition.as_deref(),
+        );
+        let has_existing_shard = !store.repo_shards(&partitioned_repo_id).is_empty();
+        match disk::repo_seed::shared_repo_seed_gate().acquire_or_wait(
+            repo_id,
+            partition,
+            has_existing_shard,
+            &is_cancelled,
+        ) {
+            disk::repo_seed::SeedRole::Leader(guard) => Some(guard),
+            disk::repo_seed::SeedRole::Proceed => None,
+            disk::repo_seed::SeedRole::Cancelled => {
+                return Response::error(id, "cancelled", "search cancelled");
+            }
+        }
+    } else {
+        None
+    };
+    let shared = existing_shared.or_else(|| {
+        policy.and_then(|policy| {
+            if root == workspace && root == real_root_str {
+                disk::shared_code_search(path, policy, || true)
+            } else {
+                None
+            }
+        })
     });
     let search = match shared {
         Some(index) => Ok(index),
@@ -1352,6 +1415,7 @@ fn search(
         cwd,
         &is_cancelled,
     );
+    drop(seed_guard);
     freshness.capture_if_stale(&search, &base, policy);
     let result = match outcome {
         Ok(done) => rendered(done),
