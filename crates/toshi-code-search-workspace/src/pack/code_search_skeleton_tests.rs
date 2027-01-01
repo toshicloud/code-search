@@ -904,4 +904,397 @@ mod indexless_fast_path_tests {
         );
         assert!(!out_big.text.contains("oversized_symbol"));
     }
+
+    #[test]
+    fn indexless_skeleton_cache_hits_via_verify_digests_and_invalidates_on_edit() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::pack::code_search::skeleton::skeleton_cache_counters;
+
+        /// `Fs` that supports zero-read `verify_digests` (and optional `stat.digest`) while
+        /// counting `read` / `read_batch` and `verify_digests` calls.
+        struct DigestVerifyingFs {
+            inner: MemFs,
+            emit_stat_digest: AtomicBool,
+            reads: AtomicUsize,
+            verifies: AtomicUsize,
+        }
+
+        impl DigestVerifyingFs {
+            fn new(inner: MemFs, emit_stat_digest: bool) -> Self {
+                Self {
+                    inner,
+                    emit_stat_digest: AtomicBool::new(emit_stat_digest),
+                    reads: AtomicUsize::new(0),
+                    verifies: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl Fs for DigestVerifyingFs {
+            fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+                let mut stat = self.inner.stat(path)?;
+                if self.emit_stat_digest.load(Ordering::Relaxed)
+                    && let Some(entry) = &mut stat
+                    && !entry.dir
+                    && entry.path == path
+                    && let Some(text) = self.inner.text(path)
+                {
+                    entry.digest = toshi_code_search::sha256::sha256_prefixed(text.as_bytes());
+                }
+                Ok(stat)
+            }
+            fn read(&self, path: &str) -> Result<Contents, FsError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let mut contents = self.inner.read(path)?;
+                contents.digest = toshi_code_search::sha256::sha256_prefixed(&contents.bytes);
+                Ok(contents)
+            }
+            fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+                paths.iter().map(|p| self.read(p)).collect()
+            }
+            fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+                self.verifies.fetch_add(1, Ordering::Relaxed);
+                checks
+                    .iter()
+                    .map(|&(path, expected)| match self.inner.text(path) {
+                        Some(text) => {
+                            let actual =
+                                toshi_code_search::sha256::sha256_prefixed(text.as_bytes());
+                            if actual == expected {
+                                DigestStatus::Same
+                            } else {
+                                DigestStatus::Drifted
+                            }
+                        }
+                        None => DigestStatus::Missing,
+                    })
+                    .collect()
+            }
+            fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+                self.inner.list(path)
+            }
+            fn write(&self, path: &str, bytes: &[u8], if_digest: &str) -> Result<String, FsError> {
+                self.inner.write(path, bytes, if_digest)
+            }
+            fn delete(&self, path: &str, if_digest: &str) -> Result<(), FsError> {
+                self.inner.delete(path, if_digest)
+            }
+        }
+
+        let ws_root = "/ws_skel_cache_verify";
+        let v1 = "pub struct Engine;\npub fn boot_v1(port: u16) -> u16 {\n    port\n}\n";
+        let v2_same_len = "pub struct Engine;\npub fn boot_v2(port: u16) -> u16 {\n    port\n}\n";
+        assert_eq!(v1.len(), v2_same_len.len());
+
+        let fs = DigestVerifyingFs::new(
+            MemFs::new(&[("/ws_skel_cache_verify/src/engine.rs", v1)]),
+            false,
+        );
+        let warm = RwLock::new(WorkspaceCodeSearch::new(ws_root).unwrap());
+        warm.write()
+            .unwrap()
+            .index_workspace(&fs.inner, None)
+            .unwrap();
+
+        let args = CodeSearchArgs {
+            mode: Some("skeleton".into()),
+            query: "src/engine.rs".into(),
+            ..Default::default()
+        };
+
+        // Call 1 (cold): reads and parses once.
+        let (hits0, parses0) = skeleton_cache_counters();
+        let cold = RwLock::new(WorkspaceCodeSearch::new(ws_root).unwrap());
+        let first = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("cold call succeeds");
+        let warm_done = run_code_search(
+            &warm,
+            &CodeSearchCache::default(),
+            &args,
+            &fs.inner,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("warm call succeeds");
+        assert_eq!(first.text, warm_done.text);
+        assert_eq!(first.blocks, warm_done.blocks);
+        assert_eq!(first.truncated, warm_done.truncated);
+        let (hits1, parses1) = skeleton_cache_counters();
+        assert_eq!(hits1, hits0, "cold call should miss skeleton cache");
+        assert_eq!(parses1, parses0 + 1, "cold call should parse once");
+        let reads_after_first = fs.reads.load(Ordering::Relaxed);
+        assert_eq!(reads_after_first, 1);
+
+        // Call 2 (repeat, empty stat.digest): verify_digests confirms Same with ZERO reads and ZERO parses.
+        let second = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("cached verify_digests call succeeds");
+        assert_eq!(second.text, first.text);
+        assert_eq!(second.blocks, first.blocks);
+        assert_eq!(second.truncated, first.truncated);
+        let (hits2, parses2) = skeleton_cache_counters();
+        assert_eq!(hits2, hits1 + 1, "repeat call must hit skeleton cache");
+        assert_eq!(
+            parses2, parses1,
+            "repeat call must skip tree-sitter parsing"
+        );
+        assert_eq!(
+            fs.reads.load(Ordering::Relaxed),
+            reads_after_first,
+            "verify_digests hit must perform zero file reads"
+        );
+        assert_eq!(fs.verifies.load(Ordering::Relaxed), 1);
+
+        // Call 3 (repeat with stat.digest populated): hits cache directly from stat_batch with ZERO verify_digests and ZERO reads.
+        fs.emit_stat_digest.store(true, Ordering::Relaxed);
+        let third = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("stat-digest cache hit succeeds");
+        assert_eq!(third.text, first.text);
+        assert_eq!(third.blocks, first.blocks);
+        let (hits3, parses3) = skeleton_cache_counters();
+        assert_eq!(hits3, hits2 + 1);
+        assert_eq!(parses3, parses2);
+        assert_eq!(fs.reads.load(Ordering::Relaxed), reads_after_first);
+        assert_eq!(fs.verifies.load(Ordering::Relaxed), 1);
+
+        // Edit file with identical byte length: immediately invalidates cache and renders boot_v2.
+        fs.emit_stat_digest.store(false, Ordering::Relaxed);
+        fs.inner
+            .put("/ws_skel_cache_verify/src/engine.rs", v2_same_len);
+        let edited = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("post-edit skeleton succeeds");
+        assert!(edited.text.contains("boot_v2"), "{}", edited.text);
+        assert!(!edited.text.contains("boot_v1"), "{}", edited.text);
+        let (_, parses4) = skeleton_cache_counters();
+        assert_eq!(parses4, parses3 + 1, "edited file must re-parse");
+
+        // Policy deny, .gitignore addition, and lowered max_file_bytes still reject the cached file.
+        let deny_policy = ReadPolicy {
+            read_denies: vec![format!("{ws_root}/src/**")],
+            ..Default::default()
+        };
+        let denied_out = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            Some(&deny_policy),
+            Some(ws_root),
+        )
+        .expect("policy-denied call returns no-match");
+        assert!(
+            denied_out
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            denied_out.text
+        );
+        assert!(!denied_out.text.contains("boot_v2"));
+
+        fs.inner
+            .put("/ws_skel_cache_verify/.gitignore", "src/engine.rs\n");
+        let ignored_out = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("gitignored call returns no-match");
+        assert!(
+            ignored_out
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            ignored_out.text
+        );
+        assert!(!ignored_out.text.contains("boot_v2"));
+
+        // Lower max_file_bytes rejects the cached file even when not ignored.
+        fs.inner.put("/ws_skel_cache_verify/.gitignore", "");
+        let tiny_cold = RwLock::new(WorkspaceCodeSearch::with_max_file_bytes(ws_root, 16).unwrap());
+        let tiny_out = run_code_search(
+            &tiny_cold,
+            &CodeSearchCache::default(),
+            &args,
+            &fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .expect("oversized cap call returns no-match");
+        assert!(
+            tiny_out
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            tiny_out.text
+        );
+        assert!(!tiny_out.text.contains("boot_v2"));
+    }
+
+    #[test]
+    fn cached_indexless_skeleton_respects_varying_budgets_and_symlink_swap() {
+        let ws_root = "/ws_skel_cache_budget";
+        let alpha_body = "pub struct Alpha;\npub fn alpha_one() {}\npub fn alpha_two() {}\n";
+        let beta_body = "pub fn beta_one() {}\npub fn beta_two() {}\n";
+        let files = [
+            ("/ws_skel_cache_budget/src/alpha.rs", alpha_body),
+            ("/ws_skel_cache_budget/src/beta.rs", beta_body),
+        ];
+        let mem = MemFs::new(&files);
+        let warm = RwLock::new(WorkspaceCodeSearch::new(ws_root).unwrap());
+        warm.write().unwrap().index_workspace(&mem, None).unwrap();
+
+        let cold = RwLock::new(WorkspaceCodeSearch::new(ws_root).unwrap());
+        // Populate cache with full outline, then query with tight limit and max_bytes budgets.
+        for args in [
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs src/beta.rs".into(),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs src/beta.rs".into(),
+                limit: Some(1),
+                ..Default::default()
+            },
+            CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs src/beta.rs".into(),
+                max_bytes: Some(120),
+                ..Default::default()
+            },
+        ] {
+            let cold_done = run_code_search(
+                &cold,
+                &CodeSearchCache::default(),
+                &args,
+                &mem,
+                "s1",
+                None,
+                Some(ws_root),
+            )
+            .unwrap();
+            let warm_done = run_code_search(
+                &warm,
+                &CodeSearchCache::default(),
+                &args,
+                &mem,
+                "s1",
+                None,
+                Some(ws_root),
+            )
+            .unwrap();
+            assert_eq!(cold_done.text, warm_done.text, "text mismatch for {args:?}");
+            assert_eq!(
+                cold_done.blocks, warm_done.blocks,
+                "blocks mismatch for {args:?}"
+            );
+            assert_eq!(
+                cold_done.truncated, warm_done.truncated,
+                "truncated mismatch for {args:?}"
+            );
+        }
+
+        // Swapping the previously cached path for a symlink escape must still reject it.
+        let escaped_fs = MemFs::new(&files)
+            .with_links(&[("/ws_skel_cache_budget/src/alpha.rs", "/outside/escaped.rs")]);
+        let escaped_out = run_code_search(
+            &cold,
+            &CodeSearchCache::default(),
+            &CodeSearchArgs {
+                mode: Some("skeleton".into()),
+                query: "src/alpha.rs".into(),
+                ..Default::default()
+            },
+            &escaped_fs,
+            "s1",
+            None,
+            Some(ws_root),
+        )
+        .unwrap();
+        assert!(
+            escaped_out
+                .text
+                .starts_with("No matching readable files found for skeleton."),
+            "{}",
+            escaped_out.text
+        );
+        assert!(!escaped_out.text.contains("alpha_one"));
+    }
+
+    #[test]
+    fn skeleton_file_cache_enforces_entry_and_byte_lru_bounds() {
+        use super::super::skeleton::{CachedFileOutline, SkeletonFileCache};
+
+        let make = |lines: usize, approx_bytes: usize| {
+            Arc::new(CachedFileOutline {
+                raw_len: approx_bytes,
+                text_len: approx_bytes,
+                total_lines: lines,
+                symbol_lines: vec![format!("  L1 fn f{lines}: fn f{lines}() {{}}")],
+                approx_bytes,
+            })
+        };
+
+        // Entry cap evicts least-recently-used key.
+        let mut cache = SkeletonFileCache::new(2, 1024, 2);
+        cache.insert_outline("a.rs".into(), [1u8; 32], make(1, 100));
+        cache.insert_outline("b.rs".into(), [2u8; 32], make(2, 100));
+        assert!(cache.get_outline("a.rs", &[1u8; 32]).is_some());
+        cache.insert_outline("c.rs".into(), [3u8; 32], make(3, 100));
+        assert!(cache.get_outline("a.rs", &[1u8; 32]).is_some());
+        assert!(cache.get_outline("b.rs", &[2u8; 32]).is_none());
+        assert!(cache.get_outline("c.rs", &[3u8; 32]).is_some());
+
+        // Byte cap evicts older entries until new entry fits, and skips oversized single entries.
+        let mut byte_cache = SkeletonFileCache::new(16, 250, 16);
+        byte_cache.insert_outline("x.rs".into(), [10u8; 32], make(1, 100));
+        byte_cache.insert_outline("y.rs".into(), [11u8; 32], make(2, 100));
+        byte_cache.insert_outline("z.rs".into(), [12u8; 32], make(3, 120));
+        assert!(byte_cache.get_outline("x.rs", &[10u8; 32]).is_none());
+        assert!(byte_cache.get_outline("y.rs", &[11u8; 32]).is_some());
+        assert!(byte_cache.get_outline("z.rs", &[12u8; 32]).is_some());
+        byte_cache.insert_outline("huge.rs".into(), [13u8; 32], make(4, 300));
+        assert!(byte_cache.get_outline("huge.rs", &[13u8; 32]).is_none());
+        assert!(byte_cache.get_outline("y.rs", &[11u8; 32]).is_some());
+    }
 }

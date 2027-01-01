@@ -1115,6 +1115,39 @@ impl Fs for SandboxCheckedFs<'_> {
             .collect()
     }
 
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Option<Result<Option<Vec<u8>>, FsError>>> =
+            (0..paths.len()).map(|_| None).collect();
+        let mut allowed = Vec::with_capacity(paths.len());
+        for (idx, &path) in paths.iter().enumerate() {
+            match self.file_path(path) {
+                Ok(real) => allowed.push((idx, real)),
+                Err(error) => out[idx] = Some(Err(error)),
+            }
+        }
+        if !allowed.is_empty() {
+            let orig_indices: Vec<usize> = allowed.iter().map(|(idx, _)| *idx).collect();
+            let real_paths: Vec<&str> = allowed.iter().map(|(_, real)| real.as_ref()).collect();
+            let mapped =
+                |allowed_idx: usize, bytes: &[u8]| predicate(orig_indices[allowed_idx], bytes);
+            let results = self.disk.scan_raw_batch(&real_paths, max_bytes, &mapped);
+            for ((idx, _), res) in allowed.into_iter().zip(results) {
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|slot| slot.expect("every path answered"))
+            .collect()
+    }
+
     fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
         let real = self.dir_path(path)?;
         let mut entries = self.disk.list(&real)?;

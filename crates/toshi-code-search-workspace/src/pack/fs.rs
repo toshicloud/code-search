@@ -50,6 +50,35 @@ pub trait Fs {
     fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
         paths.iter().map(|path| self.read(path)).collect()
     }
+    /// Stream raw bytes of `paths` (up to `max_bytes` each) through `predicate(index, bytes)`.
+    /// Returns `Ok(Some(bytes))` for paths where `predicate` returns `true`, `Ok(None)` when
+    /// `predicate` returns `false` or the file exceeds `max_bytes`, and `Err` on I/O or policy errors.
+    /// Implementations may reuse per-thread scratch buffers and skip content hashing for non-matching files.
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.read_batch(paths)
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let contents = result?;
+                if contents.bytes.len() > max_bytes {
+                    return Ok(None);
+                }
+                if predicate(index, &contents.bytes) {
+                    Ok(Some(contents.bytes))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect()
+    }
     /// Stat each path in `paths`, returning results in the same order as `paths`.
     fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
         paths.iter().map(|path| self.stat(path)).collect()
@@ -207,6 +236,32 @@ mod tests {
         let fs = TableFs::default();
         assert!(fs.verify_digests(&[]).is_empty());
         assert!(fs.batches.borrow().is_empty());
+    }
+
+    #[test]
+    fn default_scan_raw_batch_filters_enforces_max_bytes_and_preserves_errors() {
+        let fs = TableFs::default();
+        assert!(fs.scan_raw_batch(&[], 64, &|_, _| true).is_empty());
+        assert!(fs.batches.borrow().is_empty());
+
+        let paths = ["/w/bytes", "/w/digest", "/w/gone", "/w/secret"];
+        let results = fs.scan_raw_batch(&paths, 5, &|idx, bytes| {
+            // /w/digest is 7 bytes (> max_bytes=5), so predicate must only see index 0 ("hello").
+            assert_eq!(idx, 0);
+            bytes == b"hello"
+        });
+        assert_eq!(fs.batches.borrow().len(), 1);
+        assert_eq!(results.len(), 4);
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(results[1].as_ref().unwrap(), &None);
+        assert_eq!(results[2].as_ref().unwrap_err().kind, FsErrorKind::NotFound);
+        assert_eq!(
+            results[3].as_ref().unwrap_err().kind,
+            FsErrorKind::PolicyDenied
+        );
     }
 }
 

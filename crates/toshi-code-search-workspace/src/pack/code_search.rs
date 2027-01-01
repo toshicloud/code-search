@@ -149,6 +149,38 @@ impl<F: Fs> Fs for CancellableFs<'_, F> {
         self.inner.read_batch(paths)
     }
 
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        const CANCEL_CHECK_CHUNK: usize = 1024;
+        if (self.is_cancelled)() {
+            return paths.iter().map(|_| Err(FsError::cancelled())).collect();
+        }
+        if paths.len() <= CANCEL_CHECK_CHUNK {
+            let out = self.inner.scan_raw_batch(paths, max_bytes, predicate);
+            if (self.is_cancelled)() {
+                return paths.iter().map(|_| Err(FsError::cancelled())).collect();
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for (chunk_idx, chunk) in paths.chunks(CANCEL_CHECK_CHUNK).enumerate() {
+            if (self.is_cancelled)() {
+                return paths.iter().map(|_| Err(FsError::cancelled())).collect();
+            }
+            let base = chunk_idx * CANCEL_CHECK_CHUNK;
+            let mapped = |local_idx: usize, bytes: &[u8]| predicate(base + local_idx, bytes);
+            out.extend(self.inner.scan_raw_batch(chunk, max_bytes, &mapped));
+            if (self.is_cancelled)() {
+                return paths.iter().map(|_| Err(FsError::cancelled())).collect();
+            }
+        }
+        out
+    }
+
     fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
         if (self.is_cancelled)() {
             return vec![DigestStatus::Drifted; checks.len()];

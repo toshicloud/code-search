@@ -5,8 +5,9 @@
 //! 1. Discovers candidate file paths via `fs.list_batch` using the exact same `.gitignore`,
 //!    `.ignore`, `.git/info/exclude`, junk-directory, secret-path, and `ReadPolicy` filters as
 //!    [`WorkspaceCodeSearch::index_workspace`].
-//! 2. Reads candidate files in bounded parallel chunks via `fs.read_batch` and prefilters in memory
-//!    without running tree-sitter, selecting at most [`LAZY_MAX_MATCHED_FILES`] files.
+//! 2. Streams candidate files in parallel waves via `fs.scan_raw_batch` and prefilters raw bytes
+//!    in memory without running tree-sitter or hashing non-matching files, selecting at most
+//!    [`LAZY_MAX_MATCHED_FILES`] files.
 //! 3. Verifies matched files via `fs.stat_batch` (symlink / size guard), parses ONLY those matched
 //!    files in parallel into an ephemeral partial [`WorkspaceCodeSearch`], and renders through the
 //!    standard `Mode::Search` ranking, formatting, and provenance pipeline (never certifying
@@ -31,7 +32,6 @@ use super::trace::{self, Scope};
 use super::{CodeSearchArgs, CodeSearchServices, Outcome, done, lock};
 use crate::code_search::{
     AstLang, DEFAULT_MAX_INDEXED_FILES, WorkspaceCodeSearch, is_test_path, is_walk_cancelled,
-    parse_sha256_digest,
 };
 use toshi_code_search::engine::{SearchHit, tokenize_code};
 
@@ -42,8 +42,8 @@ pub(crate) const LAZY_COLD_MIN_FILES: usize = 512;
 /// Maximum matched files passed into on-demand tree-sitter indexing during a cold Lazy-AST query.
 pub(crate) const LAZY_MAX_MATCHED_FILES: usize = 256;
 
-/// Files read per `fs.read_batch` wave during Lazy-AST prefiltering.
-const LAZY_READ_CHUNK: usize = 64;
+/// Files scanned per `fs.scan_raw_batch` wave during Lazy-AST prefiltering.
+const LAZY_SCAN_CHUNK: usize = 1024;
 
 /// Maximum compiled NFA/DFA size for Lazy-AST prefilter regular expressions.
 const LAZY_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
@@ -134,6 +134,15 @@ impl Fs for ReplayListFs<'_> {
 
     fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
         self.inner.read_batch(paths)
+    }
+
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        self.inner.scan_raw_batch(paths, max_bytes, predicate)
     }
 
     fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
@@ -307,7 +316,7 @@ pub(super) fn try_lazy_search(
         let indexed_rels: Vec<String> = verified.iter().map(|m| m.rel.clone()).collect();
         let parse_inputs = verified
             .into_iter()
-            .map(|m| (m.rel, m.text, m.sha256))
+            .map(|m| (m.rel, m.text, None))
             .collect();
         if let Err(err) = ephemeral.index_prepared_files_with_cancel(parse_inputs, is_cancelled) {
             if is_walk_cancelled(&err) {
@@ -377,7 +386,6 @@ struct MatchedFile {
     rel: String,
     abs: String,
     text: Arc<str>,
-    sha256: Option<[u8; 32]>,
 }
 
 fn scan_and_prefilter(
@@ -389,28 +397,45 @@ fn scan_and_prefilter(
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<MatchedFile>, ()> {
     let mut matched: Vec<MatchedFile> = Vec::new();
-    for chunk in candidates.chunks(LAZY_READ_CHUNK) {
+    for chunk in candidates.chunks(LAZY_SCAN_CHUNK) {
         if is_cancelled() {
             return Err(());
         }
         let paths: Vec<&str> = chunk.iter().map(|(_, abs)| abs.as_str()).collect();
-        let reads = fs.read_batch(&paths);
+        let predicate = |local_idx: usize, bytes: &[u8]| -> bool {
+            if bytes.len() > max_file_bytes || bytes.contains(&0) {
+                return false;
+            }
+            let rel = chunk[local_idx].0.as_str();
+            if prefilter.matches_path(rel) {
+                return true;
+            }
+            match std::str::from_utf8(bytes) {
+                Ok(text) => prefilter.matches_text(text),
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(bytes);
+                    lossy.len() <= max_file_bytes && prefilter.matches_text(&lossy)
+                }
+            }
+        };
+        let scans = fs.scan_raw_batch(&paths, max_file_bytes, &predicate);
         if is_cancelled() {
             return Err(());
         }
-        for ((rel, abs), read_res) in chunk.iter().zip(reads) {
-            let contents = match read_res {
-                Ok(contents) => contents,
+        for ((rel, abs), scan_res) in chunk.iter().zip(scans) {
+            let Some(bytes) = (match scan_res {
+                Ok(maybe_bytes) => maybe_bytes,
                 Err(err) if err.kind == FsErrorKind::Cancelled => return Err(()),
                 Err(_) => continue,
+            }) else {
+                continue;
             };
-            if contents.bytes.len() > max_file_bytes || contents.bytes.contains(&0) {
+            if bytes.len() > max_file_bytes || bytes.contains(&0) {
                 continue;
             }
-            let sha256 = parse_sha256_digest(&contents.digest);
-            let (text, sha256) = match String::from_utf8(contents.bytes) {
-                Ok(text) => (text, sha256),
-                Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), None),
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
             };
             if text.len() > max_file_bytes {
                 continue;
@@ -421,7 +446,6 @@ fn scan_and_prefilter(
                     rel: rel.clone(),
                     abs: abs.clone(),
                     text: Arc::from(text),
-                    sha256,
                 });
             }
         }
@@ -490,6 +514,9 @@ struct QueryPrefilter {
     exact_count: usize,
     term_count: usize,
     def_start: usize,
+    /// Pure literal/stem set without definition regexes so raw byte streaming stays on the SIMD
+    /// multi-literal fast path across non-matching files.
+    literal_set: Option<RegexSet>,
     set: Option<RegexSet>,
     fallback_terms: Vec<String>,
     regex: Option<Regex>,
@@ -569,6 +596,17 @@ impl QueryPrefilter {
             ));
         }
 
+        let literal_set = if def_start == 0 {
+            None
+        } else {
+            RegexSetBuilder::new(&patterns[..def_start])
+                .case_insensitive(true)
+                .size_limit(LAZY_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
+                .build()
+                .ok()
+        };
+
         let set = if patterns.is_empty() {
             None
         } else {
@@ -591,10 +629,40 @@ impl QueryPrefilter {
             exact_count,
             term_count,
             def_start,
+            literal_set,
             set,
             fallback_terms,
             regex,
         }
+    }
+
+    fn matches_path(&self, rel: &str) -> bool {
+        if let Some(set) = &self.literal_set {
+            set.is_match(rel)
+        } else {
+            let lower = rel.to_ascii_lowercase();
+            self.fallback_terms.iter().any(|term| lower.contains(term))
+        }
+    }
+
+    fn matches_text(&self, text: &str) -> bool {
+        if let Some(set) = &self.literal_set
+            && set.is_match(text)
+        {
+            return true;
+        }
+        if let Some(re) = &self.regex
+            && re.is_match(text)
+        {
+            return true;
+        }
+        if self.literal_set.is_none() {
+            let lower = text.to_ascii_lowercase();
+            if self.fallback_terms.iter().any(|term| lower.contains(term)) {
+                return true;
+            }
+        }
+        false
     }
 
     fn score_file(&self, rel: &str, text: &str, wants_tests: bool) -> Option<MatchRank> {

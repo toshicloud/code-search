@@ -615,8 +615,9 @@ impl WalkRunner {
                 .map(|id| partitioned_lineage(id, Some(key.partition())))
                 .is_some_and(|id| !store.repo_shards(&id).is_empty())
         });
-        let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir, Some(&policy));
-        let disk = disk.with_skip_cold_stat_digest(!reopen);
+        let disk = crate::disk::DiskFs::from_pinned(root, real.clone(), dir, Some(&policy))
+            .with_skip_cold_stat_digest(!reopen)
+            .with_background_priority();
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let mut built = built.with_index_limits(self.max_files, max_bytes);
         self.dirty.store(true, Ordering::Release);
