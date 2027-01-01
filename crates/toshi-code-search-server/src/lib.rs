@@ -14,6 +14,16 @@ mod socket;
 
 pub use server::ServeConfig;
 
+static ALLOCATOR_PURGE: std::sync::RwLock<Option<fn()>> = std::sync::RwLock::new(None);
+
+/// Replace the platform allocator trim with a host-provided purge routine.
+/// The hook may be called concurrently from walk workers and the idle reaper.
+pub fn set_allocator_purge_hook(hook: fn()) {
+    *ALLOCATOR_PURGE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve(ServeConfig),

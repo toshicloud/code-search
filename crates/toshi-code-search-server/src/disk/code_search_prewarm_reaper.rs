@@ -127,24 +127,36 @@ pub(super) fn reap_once_with(
         if evicted.1 > 0 || session_reaped {
             prewarmer.clear_recent();
         }
-        release_allocator_memory();
     }
     let ready = |w: ReapWindow| w.in_flight == 0 && w.idle >= idle_advise_threshold(w.ttl);
-    let advised = if !ready(window) || !ready(current) {
-        prewarmer.idle_advised.store(false, Ordering::Release);
-        0
-    } else if let Some(store) = shard_store
-        && !prewarmer.idle_advised.swap(true, Ordering::AcqRel)
-    {
-        store.advise_idle()
+    let idle = ready(window) && ready(current);
+    let first_idle = !prewarmer.idle_advised.swap(idle, Ordering::AcqRel) && idle;
+    let advised = if first_idle {
+        shard_store.map_or(0, IndexShardStore::advise_idle)
     } else {
         0
     };
+    if first_idle || evicted.0 > 0 || evicted.1 > 0 || session_reaped {
+        toshi_code_search::clear_caller_parse_cache();
+        toshi_code_search::clear_shared_content_cache();
+        crate::disk::disk_fs::clear_idle_caches();
+        crate::workspace::pack::code_search::clear_skeleton_file_cache();
+        release_allocator_memory();
+    } else {
+        crate::disk::disk_fs::prune_stale_root_fds();
+    }
     (evicted.0, evicted.1, session_reaped, advised)
 }
 
 /// Return free allocator pages to the OS after pre-warm bursts or idle cache reclamation.
 pub(super) fn release_allocator_memory() {
+    let hook = *crate::ALLOCATOR_PURGE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(purge) = hook {
+        purge();
+        return;
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free heap pages to the OS.
     unsafe {
@@ -163,6 +175,15 @@ pub(super) fn release_allocator_memory() {
             malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+}
+
+#[test]
+fn allocator_hook_runs_on_the_calling_worker() {
+    thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    crate::set_allocator_purge_hook(|| CALLS.set(CALLS.get() + 1));
+    release_allocator_memory();
+    *crate::ALLOCATOR_PURGE.write().unwrap() = None;
+    assert_eq!(CALLS.get(), 1);
 }
 
 #[cfg(test)]

@@ -79,7 +79,54 @@ pub(crate) fn shared_repo_seed_gate() -> &'static Arc<RepoSeedGate> {
     GATE.get_or_init(|| Arc::new(RepoSeedGate::default()))
 }
 
+/// Check the actual store attached to the walk. After a failed or capped leader,
+/// elect just one replacement; a notification alone does not mean a shard exists.
+pub(crate) fn enter_walk(
+    index: &crate::workspace::code_search::WorkspaceCodeSearch,
+    partition: Option<String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<SeedRole> {
+    let store = index.shard_store()?;
+    let repo = store.repo_lineage_id(index.workspace_root())?;
+    let lineage =
+        crate::workspace::code_search::partitioned_lineage(repo.clone(), partition.as_deref());
+    let seeded = || !store.repo_shards(&lineage).is_empty();
+    loop {
+        if cancelled() {
+            return Some(SeedRole::Cancelled);
+        }
+        if seeded() {
+            return Some(SeedRole::Proceed);
+        }
+        match shared_repo_seed_gate().acquire_or_wait(
+            repo.clone(),
+            partition.clone(),
+            false,
+            cancelled,
+        ) {
+            SeedRole::Proceed => continue,
+            // A leader might have finished between the store lookup and registration.
+            SeedRole::Leader(_) if seeded() => return Some(SeedRole::Proceed),
+            role => return Some(role),
+        }
+    }
+}
+
 impl RepoSeedGate {
+    #[cfg(test)]
+    pub(crate) fn has_waiter(&self, repo: &str, partition: &Option<String>) -> bool {
+        let key = SeedKey {
+            repo_id: repo.into(),
+            policy_partition: partition.clone(),
+        };
+        // One owner in the active map, one in the guard, plus any waiters.
+        self.active
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|slot| Arc::strong_count(slot) > 2)
+    }
+
     /// Either become the cold-seed leader for `(repo_id, policy_partition)`, wait cooperatively
     /// for an in-flight leader to finish, or proceed immediately when a shard already exists.
     pub(crate) fn acquire_or_wait(

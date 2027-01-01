@@ -7,10 +7,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub(super) struct TempRepo(PathBuf);
+pub(crate) struct TempRepo(PathBuf);
 
 impl TempRepo {
-    pub(super) fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "toshi-cs-fix-{label}-{}-{}",
@@ -22,11 +22,11 @@ impl TempRepo {
         Self(dir.canonicalize().expect("canonicalize temp dir"))
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 
-    pub(super) fn write(&self, rel: &str, contents: &str) {
+    pub(crate) fn write(&self, rel: &str, contents: &str) {
         let target = self.0.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
@@ -34,7 +34,7 @@ impl TempRepo {
         fs::write(target, contents).expect("write file");
     }
 
-    pub(super) fn git(&self, args: &[&str]) {
+    pub(crate) fn git(&self, args: &[&str]) {
         let out = Command::new("git")
             .args(args)
             .current_dir(&self.0)
@@ -48,7 +48,7 @@ impl TempRepo {
         );
     }
 
-    pub(super) fn init_git(&self) {
+    pub(crate) fn init_git(&self) {
         self.git(&["init", "-q"]);
         self.git(&["config", "user.email", "test@example.invalid"]);
         self.git(&["config", "user.name", "test"]);

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use crate::disk::repo_seed::{self, SeedRole};
 use crate::protocol::SandboxReadPolicyWire;
 use crate::workspace::code_search::{PrewarmCoordinator, WorkspaceCodeSearch};
 use crate::workspace::{ReadPolicy, policy_partition};
@@ -274,6 +275,33 @@ impl PrewarmCoordinator for BundlePrewarmCoordinator {
         // Also closes the race where publication finished between the fast path
         // and our first acquisition of the flight mutex.
         runner.pool.lookup_ready(key)
+    }
+
+    fn walk_foreground(
+        &self,
+        index: &mut WorkspaceCodeSearch,
+        fs: &dyn crate::workspace::pack::fs::Fs,
+        policy: Option<&ReadPolicy>,
+        subtree: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::workspace::code_search::IndexStats, String> {
+        // Never hold the repository gate while joining a prewarm of this root.
+        let guard = if subtree.is_none() {
+            match repo_seed::enter_walk(index, policy_partition(policy), cancel) {
+                Some(SeedRole::Leader(guard)) => Some(guard),
+                Some(SeedRole::Proceed) | None => None,
+                Some(SeedRole::Cancelled) => {
+                    return Err(crate::workspace::code_search::WALK_CANCELLED.into());
+                }
+            }
+        } else {
+            None
+        };
+        let result = index.walk_cold(fs, policy, subtree, cancel);
+        drop(guard);
+        toshi_code_search::engine::ast::clear_thread_parsers();
+        super::release_allocator_memory();
+        result
     }
 
     fn start_background_prewarm(&self, canonical_root: &str, policy: Option<&ReadPolicy>) {

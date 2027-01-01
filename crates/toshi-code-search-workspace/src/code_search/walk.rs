@@ -223,8 +223,12 @@ impl WorkspaceCodeSearch {
                 .as_ref()
                 .and_then(|s| self.lineage_id(s.as_ref()))
                 .is_some();
+            // A successful seal drops the live index; compact only a retained index.
             if self.files.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
                 self.seal_base_shard();
+            }
+            if !self.index.is_sealed() {
+                self.index.shrink_to_fit();
             }
         }
         Ok(stats)
@@ -242,6 +246,20 @@ impl WorkspaceCodeSearch {
         target: &str,
     ) -> Result<IndexStats, String> {
         self.index_subtree_with_cancel(fs, policy, target, &|| false)
+    }
+
+    /// Walk the full workspace or just the requested subtree, without joining a prewarm.
+    pub fn walk_cold(
+        &mut self,
+        fs: &dyn Fs,
+        policy: Option<&ReadPolicy>,
+        subtree: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<IndexStats, String> {
+        match subtree {
+            Some(target) => self.index_subtree_with_cancel(fs, policy, target, cancel),
+            None => self.index_workspace_with_cancel(fs, policy, cancel),
+        }
     }
 
     /// [`Self::index_subtree`] with a cooperative cancellation check polled between walk waves.

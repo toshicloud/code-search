@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::workspace::parse_cache::is_valid_hex64;
 use crate::workspace::shard_store::{ContentBacking, IndexShardStore, ShardBytes};
+use toshi_code_search::ImmutableShard;
 
 use crate::disk::parse_cache::{CacheRoot, resolve_cache_root_from};
 use crate::disk::safe_fs::{
@@ -84,6 +85,69 @@ pub struct DiskShardStore {
 }
 
 impl DiskShardStore {
+    // The engine supplies the opener; never cache a workspace-bound content reader.
+    pub(crate) fn load_opened_shard_cached(
+        &self,
+        key: &str,
+        open: impl FnOnce(ShardBytes) -> Option<ImmutableShard>,
+    ) -> Option<Arc<ImmutableShard>> {
+        self.open_cached(key, self.load_shard(key)?, open)
+    }
+
+    pub(crate) fn store_opened_shard_cached(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        open: impl FnOnce(ShardBytes) -> Option<ImmutableShard>,
+    ) -> Option<Arc<ImmutableShard>> {
+        self.open_cached(key, self.store_shard(key, bytes)?, open)
+    }
+
+    /// Pin a freshly opened shard only on the exact snapshot it was opened from.
+    #[cfg(unix)]
+    pub(crate) fn cache_opened_shard_if(
+        &self,
+        key: &str,
+        opened: &Arc<ImmutableShard>,
+        matches: impl FnOnce(&ShardBytes) -> bool,
+    ) {
+        if let Some(snapshot) = self.live_shard(key)
+            && matches(&(snapshot.clone() as ShardBytes))
+        {
+            *snapshot
+                .opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(opened);
+        }
+    }
+
+    fn open_cached(
+        &self,
+        key: &str,
+        bytes: ShardBytes,
+        open: impl FnOnce(ShardBytes) -> Option<ImmutableShard>,
+    ) -> Option<Arc<ImmutableShard>> {
+        // load_shard validates device, inode and length. A replacement racing this
+        // lookup must never populate the new snapshot's slot with the old bytes.
+        #[cfg(unix)]
+        if let Some(snapshot) = self.live_shard(key)
+            && Arc::ptr_eq(&bytes, &(snapshot.clone() as ShardBytes))
+        {
+            // Serialize inflation for just this snapshot, not the entire store.
+            let mut slot = snapshot
+                .opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = slot.upgrade() {
+                return Some(hit);
+            }
+            let shard = Arc::new(open(bytes)?);
+            *slot = Arc::downgrade(&shard);
+            return Some(shard);
+        }
+        open(bytes).map(Arc::new)
+    }
+
     /// The store under the parse cache's folder, resolving `$HOME` without creating directories until the first write.
     pub fn from_env() -> Option<Self> {
         Self::from_env_vars(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
@@ -472,6 +536,18 @@ impl IndexShardStore for DiskShardStore {
         Some(self.share_stored(key, map_shard(&dir, &name)?))
     }
 
+    fn load_opened_shard(&self, key: &str) -> Option<Arc<ImmutableShard>> {
+        self.load_opened_shard_cached(key, ImmutableShard::open)
+    }
+
+    fn store_opened_shard(&self, key: &str, bytes: &[u8]) -> Option<Arc<ImmutableShard>> {
+        self.store_opened_shard_cached(key, bytes, ImmutableShard::open_fresh)
+    }
+
+    fn cache_opened_shard(&self, key: &str, shard: &Arc<ImmutableShard>) {
+        self.cache_opened_shard_if(key, shard, |live| shard.backs_bytes(live));
+    }
+
     fn repo_lineage_id(&self, workspace_root: &str) -> Option<String> {
         crate::disk::git_index::repo_id_for_workspace(workspace_root)
     }
@@ -630,6 +706,7 @@ fn read_shard(file: File, meta: Metadata) -> Option<Snapshot> {
     Some(Arc::new(LoadedShard {
         bytes,
         file_id: Mutex::new((meta.dev(), meta.ino())),
+        opened: Mutex::default(),
     }))
 }
 
@@ -647,6 +724,8 @@ fn read_shard(file: File, meta: Metadata) -> Option<Snapshot> {
 struct LoadedShard {
     bytes: Vec<u8>,
     file_id: Mutex<(u64, u64)>,
+    // The opened shard owns these bytes. A weak link avoids a retention cycle.
+    opened: Mutex<Weak<ImmutableShard>>,
 }
 
 #[cfg(unix)]
@@ -670,3 +749,7 @@ impl AsRef<[u8]> for LoadedShard {
 #[cfg(test)]
 #[path = "shard_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "opened_shard_tests.rs"]
+mod opened_shard_tests;
