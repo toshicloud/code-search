@@ -347,16 +347,28 @@ impl CodeSearchIndex {
         asked: DocClass,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<SearchHit> {
+        self.search_with_intent(query, limit, scoring::SearchIntent { asked, ..Default::default() }, allow_path)
+    }
+
+    /// Like [Self::search_scoped], including explicit test and path preferences.
+    pub fn search_with_intent(
+        &self, query: &str, limit: usize, intent: scoring::SearchIntent<'_>, allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<SearchHit> {
         if limit == 0 || self.is_empty() {
             return Vec::new();
         }
-        let plan = scoring::plan_query(query);
+        let mut plan = scoring::plan_query(query);
         if plan.terms.is_empty() {
             return Vec::new();
         }
-        let wants_tests = scoring::query_wants_tests(query);
+        let wants_tests = intent.wants_tests || scoring::query_wants_tests(query);
+        self.search_definitions(&mut plan, query, &allow_path, wants_tests);
         let (mut scores, masks) = match &self.base {
             None => self.delta_scores(&plan, wants_tests),
+            // Coverage uses the union of live postings, and preferred paths may
+            // beat any lexical score. Neither can use a BM25-only skip bound.
+            Some(base) if plan.conceptual() || !intent.preferred.is_empty() =>
+                self.overlay_scores(base, &plan, wants_tests),
             Some(base) => self.block_max_scores(base, &plan, wants_tests, limit, &allow_path)
                 .unwrap_or_else(|| self.overlay_scores(base, &plan, wants_tests)),
         };
@@ -365,7 +377,8 @@ impl CodeSearchIndex {
         });
         let names = Default::default();
         let view = self.graph_view(&names);
-        let asked = asked.or(DocClass::asked_by_query(query, wants_tests));
+        let asked = intent.asked.or(DocClass::asked_by_query(query, wants_tests));
+        let coverage = plan.coverage_weights(masks.values().copied(), self.len());
         // The symbols the query names whole that hand-written code defines, and the lower-ranked docs defining any.
         let mut handwritten: HashSet<String> = HashSet::new();
         let mut copies: Vec<(DocKey, f64, HashSet<String>)> = Vec::new();
@@ -379,7 +392,11 @@ impl CodeSearchIndex {
                         scoring::exact_def_multiplier(&symbols, &tests, doc.is_test_file(), named, wants_tests)
                     }
                 };
-                *score *= exact * plan.score_coverage_multiplier(masks.get(key).copied().unwrap_or(0));
+                let mask = masks.get(key).copied().unwrap_or(0);
+                *score *= exact * plan.score_coverage_multiplier(mask);
+                if let Some(weights) = &coverage {
+                    *score *= plan.relevance(doc.path(), mask, weights, exact);
+                }
                 let class = doc.class();
                 let weight = class.weight(asked);
                 let exact_names = || self.exact_names(doc, named);
@@ -399,6 +416,7 @@ impl CodeSearchIndex {
                 demoted.insert(key);
             }
         }
+        self.promote_definitions(&mut scores, &plan, &demoted, intent.preferred);
         let mut ranked: Vec<(DocKey, f64)> = scores.into_iter().collect();
         ranked.sort_by(|&(key_a, score_a), &(key_b, score_b)| {
             score_b.total_cmp(&score_a).then_with(|| {

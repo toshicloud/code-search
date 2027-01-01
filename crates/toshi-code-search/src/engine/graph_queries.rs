@@ -9,6 +9,13 @@ pub fn clear_shared_caller_check_cache() {
     *SHARED_CALLER_CHECK_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Default::default();
 }
 
+impl GraphEdge {
+    /// Whether this edge is in a standalone test file rather than an inline test block.
+    pub fn in_test_file(&self) -> bool {
+        ast::is_test_file_path(&self.path)
+    }
+}
+
 impl CodeSearchIndex {
     /// The call graph across the live base docs, where there is a base, and the delta.
     pub(super) fn graph_view<'a>(&'a self, names: &'a shard::scratch::TextSlots) -> graph::GraphView<'a> {
@@ -26,8 +33,28 @@ impl CodeSearchIndex {
     ) -> SymbolGraph {
         let names = Default::default();
         let view = self.graph_view(&names);
-        let mut graph = view.symbol_graph(path, symbol, caps, &allow_path);
-        view.merge_compiler_edges_into_symbol_graph(&self.compiler_edges(), path, symbol, caps, &allow_path, &mut graph);
+        // Keep inline test evidence through compiler-edge merging, which uses it to
+        // classify incoming sites. Only then apply the display cap to each source.
+        let gather = GraphCaps { tests: usize::MAX, ..caps };
+        let mut graph = view.symbol_graph(path, symbol, gather, &allow_path);
+        view.merge_compiler_edges_into_symbol_graph(&self.compiler_edges(), path, symbol, gather, &allow_path, &mut graph);
+        let tests = &mut graph.tests;
+        // Retain only the first cap dedicated edges and the first cap inline
+        // edges in file-diverse order before sorting this small shortlist.
+        let mut taken = [0usize; 2];
+        tests.retain(|edge| {
+            let count = &mut taken[usize::from(edge.in_test_file())];
+            *count += 1;
+            *count <= caps.tests
+        });
+        tests.sort_by_cached_key(|edge| !edge.in_test_file());
+        if caps.tests > 1 && tests.len() > caps.tests
+            && let Some(inline) = tests.iter().position(|edge| !edge.in_test_file())
+            && inline >= caps.tests
+        {
+            tests.swap(caps.tests - 1, inline);
+        }
+        tests.truncate(caps.tests);
         graph
     }
 
@@ -81,7 +108,19 @@ impl CodeSearchIndex {
     /// The definitions `query` names (`parse`, `Foo::parse` or `Foo.parse`) in paths `allow_path` admits,
     /// production code first.
     pub fn find_defs(&self, query: &str, allow_path: impl Fn(&str) -> bool) -> Vec<SymbolLocation> {
-        self.graph_view(&Default::default()).find_defs(query, allow_path)
+        self.ranked_defs(query, allow_path).into_iter().map(|(_, loc)| loc).collect()
+    }
+
+    pub(super) fn ranked_defs(
+        &self, query: &str, allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<(graph::DefinitionRank, SymbolLocation)> {
+        self.graph_view(&Default::default()).ranked_defs(query, allow_path, |path, line| {
+            self.file_content(path).is_some_and(|text| {
+                let Some(line) = text.lines().nth(line.saturating_sub(1)) else { return false };
+                let head = line.trim_start();
+                head.starts_with("pub ") || head.starts_with("export ") || head.starts_with("public ")
+            })
+        })
     }
 
     /// The lexical census of `symbol`, defined in `path`: complete when every mention of its name (or an import

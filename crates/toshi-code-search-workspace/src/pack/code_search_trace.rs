@@ -187,6 +187,11 @@ impl<'a> Scope<'a> {
         self.recorder.close()
     }
 
+    pub(super) fn wants_tests(&self, query: &str) -> bool {
+        SearchHit::query_wants_tests(query)
+            || self.glob.is_some_and(|glob| super::glob::targets_tests(&glob.cache_key()))
+    }
+
     pub(crate) fn with_glob(mut self, glob: Option<&'a CompiledGlobFilter>) -> Self {
         self.glob = glob;
         self

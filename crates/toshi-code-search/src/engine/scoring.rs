@@ -7,6 +7,20 @@ use super::intern::DocId;
 use super::symbols::{SymbolDef, SymbolKind};
 use super::tokenize_code;
 
+mod definitions;
+mod relevance;
+#[cfg(test)]
+mod tests;
+
+/// Ranking preferences from the caller's scope. These never admit a path.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchIntent<'a> {
+    pub asked: super::DocClass,
+    pub wants_tests: bool,
+    /// Literal paths that explicitly override an earlier exclusion.
+    pub preferred: &'a [&'a str],
+}
+
 /// What a test file's or test symbol's field weight is multiplied by, once, unless the query asks for tests.
 pub(super) const TEST_ATTENUATION: f64 = 0.2;
 /// Most symbols one hit names as matched.
@@ -296,6 +310,8 @@ pub(super) struct PlannedTerm {
 /// What a query is scored on, made once per search by [`plan_query`].
 #[derive(Debug, Default)]
 pub(super) struct QueryPlan {
+    content_mask: u64,
+    pub(super) definitions: std::collections::BTreeMap<super::overlay::DocKey, super::graph::DefinitionRank>,
     /// The query's concepts, deduplicated by stem.
     pub(super) concepts: Vec<QueryConcept>,
     pub(super) terms: Vec<PlannedTerm>,
@@ -313,6 +329,9 @@ impl QueryPlan {
     /// [`coverage_multiplier`] for the concepts `mask` covers, attenuated when the query is one compound
     /// identifier and `mask` matches some but not all of its sub-tokens without the compound itself.
     pub(super) fn score_coverage_multiplier(&self, mask: u64) -> f64 {
+        let mask = if self.conceptual() && self.concepts.len() <= 32 {
+            (mask | (mask >> 32)) & u64::from(u32::MAX)
+        } else { mask };
         let base = coverage_multiplier(mask, self.concepts.len());
         let Some(compound) = self.compound else {
             return base;
@@ -402,6 +421,7 @@ pub(super) fn plan_query(query: &str) -> QueryPlan {
             plan.terms.push(PlannedTerm { key: stem, weight: STEM_WEIGHT, concept });
         }
     }
+    plan.expand_concepts(&words);
     plan
 }
 
@@ -503,7 +523,7 @@ pub(super) fn find_matched_symbols_iter<'a>(
             });
         }
     }
-    scored.sort_by_key(|s| (s.test_first, s.is_stub, s.not_exact, s.matched, s.start_line, s.idx));
+    scored.sort_by_key(|s| (s.test_first, s.is_stub, s.not_exact, s.kind == SymbolKind::Impl, s.matched, s.start_line, s.idx));
     scored
         .into_iter()
         .take(MAX_MATCHED_SYMBOLS)
