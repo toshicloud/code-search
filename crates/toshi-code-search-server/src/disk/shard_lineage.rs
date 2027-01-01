@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::workspace::parse_cache::is_valid_hex64;
 use serde_json::{Map, Value};
 
+use crate::disk::disk_fs::SnapshotCache;
 use crate::disk::parse_cache::CacheRoot;
 use crate::disk::safe_fs::{
     FILE_MODE, TMP_PREFIX, is_regular, list_dir, mtime_of, stat_at, sub_dir, write_atomic_capped,
@@ -425,23 +426,37 @@ fn parse_lineage_keys(bytes: &[u8], limit: usize) -> Vec<String> {
 
 /// Bounded in-memory view of `<cache>/shards/lineage/oid-map-<repo_id>.json` mapping `(git_blob_oid, size)` to
 /// lowercase 64-char hex content SHA-256. Loaded lazily (zero disk writes) and flushed only when dirty.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct OidShaMap {
     entries: HashMap<String, String>,
     fifo: VecDeque<String>,
     dirty: HashSet<String>,
 }
 
+static OID_MAPS: SnapshotCache<String, OidShaMap> = SnapshotCache::new();
+
+pub(super) fn clear_oid_cache() {
+    OID_MAPS.clear();
+}
+
 impl OidShaMap {
     /// Load any persisted entries for `repo_id` without creating any directories on disk.
-    pub(crate) fn load(root: &CacheRoot, repo_id: &str) -> Self {
+    pub(crate) fn load(root: &CacheRoot, repo_id: &str) -> Arc<Self> {
         if !is_valid_hex64(repo_id) {
-            return Self::default();
+            return Arc::default();
         }
         let Some(dir) = open_lineage_dir(root, false) else {
-            return Self::default();
+            return Arc::default();
         };
-        load_oid_map_in(&dir, repo_id)
+        let name = format!("oid-map-{repo_id}.json");
+        let Ok(fd) = open_at(dir.as_raw_fd(), OsStr::new(&name), OPEN_FILE) else {
+            return Arc::default();
+        };
+        OID_MAPS
+            .load(name, File::from(fd), MAX_LINEAGE_FILE_BYTES, |bytes, _| {
+                parse_oid_map(bytes)
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn lookup(&self, oid_hex: &str, size: u64) -> Option<&str> {
@@ -484,7 +499,9 @@ impl OidShaMap {
         let Some(dir) = open_lineage_dir(root, true) else {
             return;
         };
-        let mut merged = load_oid_map_in(&dir, repo_id);
+        let mut merged = read_capped(&dir, &format!("oid-map-{repo_id}.json"))
+            .and_then(|bytes| parse_oid_map(&bytes))
+            .unwrap_or_default();
         // Replay only local changes: a stale snapshot must not reinsert entries a peer evicted.
         for key in self.fifo.iter().filter(|k| self.dirty.contains(*k)) {
             merged.put(key.clone(), self.entries[key].clone());
@@ -515,13 +532,10 @@ impl OidShaMap {
     }
 }
 
-fn load_oid_map_in(dir: &OwnedFd, repo_id: &str) -> OidShaMap {
+fn parse_oid_map(bytes: &[u8]) -> Option<OidShaMap> {
     let mut out = OidShaMap::default();
-    let Some(bytes) = read_capped(dir, &format!("oid-map-{repo_id}.json")) else {
-        return out;
-    };
-    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return out;
+    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(bytes) else {
+        return None;
     };
     let order = map.remove("_fifo").unwrap_or(Value::Null);
     let mut items = Vec::new();
@@ -537,7 +551,7 @@ fn load_oid_map_in(dir: &OwnedFd, repo_id: &str) -> OidShaMap {
     for (_, key, sha) in items {
         out.put(key, sha);
     }
-    out
+    Some(out)
 }
 
 fn oid_key(oid_hex: &str, size: u64) -> String {
@@ -641,7 +655,7 @@ mod tests {
             map.insert(&oid, size, &sha);
         }
         map.flush(&root, &repo);
-        let mut peer = OidShaMap::load(&root, &repo);
+        let mut peer = Arc::unwrap_or_clone(OidShaMap::load(&root, &repo));
         map.insert(&oid, 0, &sha);
         assert!(map.lookup(&oid, cap).is_none());
         assert_eq!(map.lookup(&oid, 0), Some(sha.as_str()));
@@ -662,7 +676,7 @@ mod tests {
         let root = CacheRoot::HomeFallback(home.0.clone());
         let repo = "1".repeat(64);
         assert!(load_repo_shards(&root, &repo).is_empty());
-        let mut map = OidShaMap::load(&root, &repo);
+        let mut map = Arc::unwrap_or_clone(OidShaMap::load(&root, &repo));
         map.flush(&root, &repo);
         assert!(
             !home.0.join(".cache").exists(),

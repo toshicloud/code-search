@@ -38,6 +38,42 @@ pub(crate) fn write_atomic(dir: &OwnedFd, name: &CStr, bytes: &[u8]) -> Option<(
     write_atomic_capped(dir, name, bytes, u64::MAX)
 }
 
+/// Publish only closed, read-only inodes for the shard mapper. Other cache
+/// files keep the ordinary private writable mode.
+#[cfg(unix)]
+pub(crate) fn write_shard_atomic(dir: &OwnedFd, name: &CStr, bytes: &[u8]) -> Option<()> {
+    use std::fs::{File, Permissions};
+    use std::hash::{BuildHasher, RandomState};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    match stat_at(dir, name) {
+        Ok(stat) if is_regular(&stat) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let dest = OsStr::new(name.to_str().ok()?);
+    let dir = DirFd::from_owned_fd(dir.try_clone().ok()?);
+    let nonce = RandomState::new().hash_one(name);
+    let tmp = format!("{TMP_PREFIX}{}.{nonce:016x}", std::process::id());
+    let tmp = OsStr::new(&tmp);
+    let mut file = File::from(dir.create_excl_nofollow(tmp, FILE_MODE).ok()?);
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.set_permissions(Permissions::from_mode(0o444))?;
+        drop(file);
+        dir.rename_at(tmp, &dir, dest)
+    })();
+    if result.is_err() {
+        let _ = dir.unlink_file(tmp);
+    }
+    result.ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) use write_atomic as write_shard_atomic;
+
 /// `bytes` written to `name` in `dir` by rename from a fresh private file in `dir`, where `name` is missing or a
 /// regular file and `bytes.len() <= max_bytes`; nothing is left behind on failure.
 pub(crate) fn write_atomic_capped(

@@ -30,10 +30,16 @@ use toshi_code_search::ImmutableShard;
 
 use crate::disk::parse_cache::{CacheRoot, resolve_cache_root_from};
 use crate::disk::safe_fs::{
-    TMP_PREFIX, is_regular, list_dir, mtime_of, size_of, stat_at, sub_dir, write_atomic,
+    TMP_PREFIX, is_regular, list_dir, mtime_of, size_of, stat_at, sub_dir, write_shard_atomic,
 };
 use crate::disk::shard_lineage::LineageLock;
 use crate::disk::{OPEN_FILE, open_at};
+
+#[cfg(unix)]
+#[path = "mmap_shard.rs"]
+mod mmap_shard;
+#[cfg(unix)]
+use mmap_shard::MmapShard;
 
 /// How many shards the store keeps before it drops the least recently used.
 pub const DEFAULT_MAX_SHARDS: usize = 32;
@@ -195,15 +201,20 @@ impl DiskShardStore {
         }
     }
 
-    /// Drop expired weak entries and count snapshots still held by readers. Those are owned heap buffers, so nothing of
-    /// them is released here: a buffer is freed when its last reader drops it, and its pages go back to the OS when the
-    /// idle reaper then trims the allocator (`malloc_trim(0)`, or `malloc_zone_pressure_relief` on macOS).
+    /// Drop expired weak entries and release resident file pages only on idle.
     pub(crate) fn advise_idle_shards(&self) -> usize {
         #[cfg(unix)]
         {
             let mut live = self.live_map();
             forget_dead(&mut live);
-            live.len()
+            let held: Vec<_> = live.values().filter_map(Weak::upgrade).collect();
+            drop(live);
+            for shard in &held {
+                if let ShardBacking::Mmap(mapping) = &shard.bytes {
+                    mapping.advise_dontneed();
+                }
+            }
+            held.len()
         }
         #[cfg(not(unix))]
         {
@@ -232,7 +243,7 @@ impl DiskShardStore {
     fn share_loaded(&self, key: &str, loaded: Arc<LoadedShard>) -> ShardBytes {
         let mut live = self.live_map();
         if let Some(raced) = live.get(key).and_then(Weak::upgrade)
-            && raced.matches(loaded.identity(), loaded.bytes.len() as u64)
+            && raced.matches(loaded.identity(), loaded.bytes.as_ref().len() as u64)
         {
             return raced;
         }
@@ -246,7 +257,9 @@ impl DiskShardStore {
         loop {
             let held = self.live_shard(key);
             // Comparing an entire shard must not block readers of unrelated keys.
-            let same = held.as_ref().is_some_and(|old| old.bytes == loaded.bytes);
+            let same = held
+                .as_ref()
+                .is_some_and(|old| old.bytes.as_ref() == loaded.bytes.as_ref());
             let mut live = self.live_map();
             if live
                 .get(key)
@@ -521,7 +534,7 @@ impl IndexShardStore for DiskShardStore {
         }
         let name = shard_name(key)?;
         let dir = self.shards_dir(true)?;
-        write_atomic(&dir, &name, bytes)?;
+        write_shard_atomic(&dir, &name, bytes)?;
         self.prune(&dir, &name);
         // A deferred retry needs the same exclusion as an immediate unlink.
         let deferred = !self
@@ -701,8 +714,15 @@ fn read_shard_prefix(mut file: File, meta: Metadata) -> Option<ShardBytes> {
 /// An owned snapshot survives even an external truncate. A short pread is a clean miss.
 #[cfg(unix)]
 fn read_shard(file: File, meta: Metadata) -> Option<Snapshot> {
-    let mut bytes = vec![0; usize::try_from(meta.len()).ok()?];
-    file.read_exact_at(&mut bytes, 0).ok()?;
+    let len = usize::try_from(meta.len()).ok()?;
+    let bytes = match MmapShard::map(&file, len) {
+        Some(mapping) => ShardBacking::Mmap(mapping),
+        None => {
+            let mut bytes = vec![0; len];
+            file.read_exact_at(&mut bytes, 0).ok()?;
+            ShardBacking::Heap(bytes)
+        }
+    };
     Some(Arc::new(LoadedShard {
         bytes,
         file_id: Mutex::new((meta.dev(), meta.ino())),
@@ -721,8 +741,24 @@ fn read_shard(file: File, meta: Metadata) -> Option<Snapshot> {
 }
 
 #[cfg(unix)]
+enum ShardBacking {
+    Mmap(MmapShard),
+    Heap(Vec<u8>),
+}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for ShardBacking {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Mmap(mapping) => mapping.as_ref(),
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(unix)]
 struct LoadedShard {
-    bytes: Vec<u8>,
+    bytes: ShardBacking,
     file_id: Mutex<(u64, u64)>,
     // The opened shard owns these bytes. A weak link avoids a retention cycle.
     opened: Mutex<Weak<ImmutableShard>>,
@@ -735,14 +771,14 @@ impl LoadedShard {
     }
 
     fn matches(&self, file_id: (u64, u64), len: u64) -> bool {
-        self.identity() == file_id && self.bytes.len() as u64 == len
+        self.identity() == file_id && self.bytes.as_ref().len() as u64 == len
     }
 }
 
 #[cfg(unix)]
 impl AsRef<[u8]> for LoadedShard {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
