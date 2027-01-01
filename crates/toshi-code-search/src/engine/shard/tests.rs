@@ -18,9 +18,17 @@ fn open(bytes: Vec<u8>) -> Option<ImmutableShard> {
 }
 
 /// Seals `bytes` again after a change, so only the change itself can make open refuse them.
-fn reseal(bytes: &mut [u8]) {
+pub(super) fn reseal(bytes: &mut [u8]) {
     let body = bytes.len() - DIGEST_LEN;
-    let digest = sha256_bytes(&bytes[..body]);
+    let entry = HEADER_FIXED_LEN + (SECTIONS.len() - 1) * DIR_ENTRY_LEN;
+    let at = usize_at(bytes, entry + 4).unwrap_or(0);
+    let payload = usize_at(bytes, at.saturating_add(24)).and_then(|n| at.checked_add(n));
+    let end = usize_at(bytes, at.saturating_add(32)).and_then(|n| at.checked_add(n));
+    let range = match (payload, end) {
+        (Some(a), Some(b)) if a <= b && b <= body => a..b,
+        _ => 0..0,
+    };
+    let digest = mentions::seal(&bytes[..body], range);
     bytes[body..].copy_from_slice(&digest);
 }
 
@@ -617,11 +625,11 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v13_and_unknown_shards_at_v14() {
-    assert_eq!(VERSION, 14);
+fn shard_open_rejects_v6_through_v14_and_unknown_shards_at_v15() {
+    assert_eq!(VERSION, 15);
     let current = sample_with(graph_input());
     assert!(open(current.clone()).unwrap().compiler_edges().is_empty());
-    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 99] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 99] {
         refuses(&current, "old shard header", |b| put_u32(b, 8, version));
     }
 }
@@ -726,8 +734,9 @@ fn v8_fixed_records_store_only_raw_hashes_with_a_checked_custom_tail() {
 fn mention_directory_rejects_bad_bounds() {
     let bytes = sample();
     let (at, _) = section(&bytes, SEC_MENTIONS);
-    for i in 0..=3 {
-        refuses(&bytes, "mention offset", |b| put_u32(b, at + i * 4, u32::MAX));
+    let offsets = usize_at(&bytes, at + 16).unwrap();
+    for i in [0, 4, 8, 16, 24, 32, 40, offsets, offsets + 4] {
+        refuses(&bytes, "mention offset", |b| put_u32(b, at + i, u32::MAX));
     }
 }
 
@@ -764,3 +773,6 @@ mod mapped;
 
 #[path = "v14_tests.rs"]
 mod v14;
+
+#[path = "v15_tests.rs"]
+mod v15;

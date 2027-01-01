@@ -90,9 +90,7 @@ fn refuses_invalid_external_records_even_with_a_valid_seal() {
             bytes[doc..doc + 32].fill(0);
         }
         bytes[offset] ^= mask as u8;
-        let body = bytes.len() - DIGEST_LEN;
-        let digest = sha256_bytes(&bytes[..body]);
-        bytes[body..].copy_from_slice(&digest);
+        super::tests::reseal(&mut bytes);
         assert!(ImmutableShard::open(Arc::new(bytes)).is_none(), "offset {offset}, mask {mask}");
     }
 }

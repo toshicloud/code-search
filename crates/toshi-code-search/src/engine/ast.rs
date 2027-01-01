@@ -220,7 +220,15 @@ pub fn is_parseable_path(path: &str) -> bool {
 
 /// Parses `content` as the language `path`'s extension names and extracts its symbols, imports and references.
 pub fn analyze_file(path: &str, content: &str) -> AstFileAnalysis {
-    let (analysis, timed_out) = analyze_file_checked(path, content);
+    analyze_file_with_mentions(path, content, true)
+}
+
+/// v8 parse-cache marker: complete AST, omitted caller pass.
+pub const OMITTED_MENTIONS: u8 = 0;
+
+/// Skip shard-only facts for ephemeral graphs.
+pub fn analyze_file_with_mentions(path: &str, content: &str, extract_mentions: bool) -> AstFileAnalysis {
+    let (analysis, timed_out) = analyze_file_checked(path, content, extract_mentions);
     LAST_PARSE_TIMED_OUT.with(|flag| flag.set(timed_out));
     analysis
 }
@@ -232,7 +240,7 @@ pub fn last_parse_timed_out() -> bool {
 }
 
 /// [`analyze_file`], with whether the parse ran past its time limit.
-fn analyze_file_checked(path: &str, content: &str) -> (AstFileAnalysis, bool) {
+fn analyze_file_checked(path: &str, content: &str, extract_mentions: bool) -> (AstFileAnalysis, bool) {
     if content.trim().is_empty()
         || content.len() > MAX_AST_BYTES
         || content.as_bytes().contains(&0)
@@ -260,8 +268,12 @@ fn analyze_file_checked(path: &str, content: &str) -> (AstFileAnalysis, bool) {
     };
     let file_test = is_test_path(lang, path);
     let mut analysis = Walker::new(file_test).run(&ctx, tree.root_node());
-    let ctx = Ctx { header: path.to_ascii_lowercase().ends_with(".h"), ..ctx };
-    analysis.mentions = super::caller_check::facts::extract(&ctx, &tree, &analysis.symbols, file_test);
+    if extract_mentions {
+        let ctx = Ctx { header: path.to_ascii_lowercase().ends_with(".h"), ..ctx };
+        analysis.mentions = super::caller_check::facts::extract(&ctx, &tree);
+    } else {
+        analysis.mentions.push(OMITTED_MENTIONS);
+    }
     (analysis, false)
 }
 

@@ -17,7 +17,6 @@ fn next_open_id() -> Option<u64> {
     }
 }
 
-use crate::sha256::sha256_bytes;
 
 use super::super::compiler_edges::CompilerEdgeStore;
 use super::super::compress::inflate_bytes_bounded;
@@ -105,8 +104,7 @@ pub struct ImmutableShard {
     fields: [Field; FIELD_COUNT],
     graph: ShardGraph,
     trigrams: ShardTrigrams,
-    mentions: (usize, usize),
-    mention_names: StringTable,
+    mentions: mentions::Directory,
     compiler_edges: Arc<CompilerEdgeStore>,
 }
 
@@ -307,12 +305,15 @@ impl ImmutableShard {
     pub fn open(bytes: ShardBytes) -> Option<Self> {
         let data: &[u8] = AsRef::<[u8]>::as_ref(&*bytes);
         let body_len = data.len().checked_sub(DIGEST_LEN)?;
-        if body_len < HEADER_LEN || sha256_bytes(&data[..body_len])[..] != data[body_len..] {
+        let digest = &data[body_len..];
+        if body_len < HEADER_LEN {
             return None;
         }
         let data = &data[..body_len];
         let (doc_count, ranges) = Self::parse_header_directory(data, Some(body_len))?;
         let [paths, docs, syms, content, terms, fields, graph, trigrams, edges, mentions] = ranges;
+        let mentions = mentions::Directory::open(data, mentions, doc_count)?;
+        if mentions::seal(data, mentions.payload.clone()) != digest { return None; }
 
         let paths_buf = paths.0.checked_add(doc_count.checked_add(1)?.checked_mul(4)?)?;
         let paths = Strings::open(data, doc_count, paths.0, paths_buf, (paths.0 + paths.1).checked_sub(paths_buf)?)?;
@@ -329,11 +330,6 @@ impl ImmutableShard {
         if records_len > docs.1 {
             return None;
         }
-        let directory = doc_count.checked_add(1)?.checked_mul(4)?;
-        if mentions.1 < directory || u32_at(data, mentions.0)? != 0 { return None; }
-        let split = directory.checked_add(u32_at(data, mentions.0 + doc_count * 4)? as usize)?;
-        let mention_names = StringTable::open(data, mentions.0 + split, mentions.1.checked_sub(split)?)?;
-        let lengths = mention_names.lengths(data)?;
         let mut shard = Self {
             open_id: next_open_id()?,
             doc_count,
@@ -355,15 +351,14 @@ impl ImmutableShard {
             fields: Self::open_fields(data, fields, doc_count, terms.count())?,
             graph: ShardGraph::open(data, graph.0, graph.1, doc_count)?,
             trigrams,
-            mentions: (mentions.0, split),
-            mention_names,
+            mentions,
             compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
             bytes: bytes.clone(),
         };
         let mut tail_len = 0;
         (shard.check_symbols()
             && (1..doc_count as u32).all(|id| shard.path(id - 1) < shard.path(id))
-            && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len, &lengths))
+            && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len))
             && tail_len == shard.custom_hashes.len())
         .then_some(shard)
     }
@@ -481,7 +476,7 @@ impl ImmutableShard {
 
     /// The doc's record: known flags, its content inside [`SEC_CONTENT`] (UTF-8 where raw), its symbols in range,
     /// its custom hash text packed in record order, without gaps or overlaps.
-    fn check_doc(&mut self, doc: usize, tail_len: &mut usize, names: &[usize]) -> bool {
+    fn check_doc(&mut self, doc: usize, tail_len: &mut usize) -> bool {
         let Some(record) = self.doc(doc as u32) else {
             return false;
         };
@@ -491,9 +486,6 @@ impl ImmutableShard {
             }
             *tail_len += text.len();
         }
-        if !self.mentions(doc as u32).is_some_and(|bytes| {
-            super::super::caller_check::facts::valid(bytes, record.raw_len, record.total_lines, names)
-        }) { return false; }
         let copy = !record.class.is_handwritten();
         let lengths = record.field_lens;
         if record.sym_start.checked_add(record.sym_count).is_none_or(|end| end > self.sym_count) {
@@ -653,6 +645,12 @@ impl ImmutableShard {
         }
     }
 
+    pub(crate) fn uncached_content(&self, id: u32) -> Option<Cow<'_, str>> {
+        let record = self.doc(id)?;
+        if !record.content_external { return self.content(id); }
+        self.external.as_ref()?.read_direct(self.path(id)?, &record.sha256?).map(Cow::Owned)
+    }
+
     pub(crate) fn content_arc(&self, doc: u32) -> Option<Arc<str>> {
         if self.doc(doc)?.content_external {
             return self.external.as_ref()?.get(self, doc);
@@ -696,21 +694,39 @@ impl ImmutableShard {
         self.terms.lookup(self.data(), term)
     }
 
-    /// The file's caller census, including ambiguity flags, borrowed in place.
+    /// One-based graph IDs followed by the sorted mention-only names.
     pub(crate) fn mention_name(&self, id: u32) -> Option<Cow<'_, str>> {
-        self.mention_names.get(self.data(), id.checked_sub(1)?)
+        let key = id.checked_sub(1)?;
+        if key < self.graph.pool.count() as u32 {
+            self.graph.pool.get(self.data(), key)
+        } else {
+            self.mentions.names.get(self.data(), key - self.graph.pool.count() as u32)
+        }
     }
 
     pub(crate) fn mention_id(&self, name: &str) -> Option<u32> {
-        self.mention_names.lookup(self.data(), name)?.checked_add(1)
+        if let Some(key) = self.graph.pool.lookup(self.data(), name) {
+            return key.checked_add(1);
+        }
+        self.mentions.names.lookup(self.data(), name)?
+            .checked_add(self.graph.pool.count() as u32)?.checked_add(1)
     }
 
-    pub(crate) fn mentions(&self, id: u32) -> Option<&[u8]> {
-        if id as usize >= self.doc_count { return None; }
-        let bytes = slice_at(self.data(), self.mentions.0, self.mentions.1)?;
-        let at = id as usize * 4;
-        let payload = bytes.get((self.doc_count + 1) * 4..)?;
-        payload.get(u32_at(bytes, at)? as usize..u32_at(bytes, at + 4)? as usize)
+    pub(crate) fn mention_bloom_may_contain(&self, id: u32, ids: &[u32]) -> Option<bool> {
+        self.mentions.may_contain(self.data(), id, ids)
+    }
+
+    pub(in crate::engine) fn mentions_cached<'a>(&self, id: u32, cache: &'a mut mentions::Cache) -> Option<&'a [u8]> {
+        let doc = self.doc(id)?;
+        let bytes = self.mentions.get(self.data(), id, cache)?;
+        super::super::caller_check::facts::valid(
+            bytes, doc.raw_len, doc.total_lines, self.mentions.names.count() + self.graph.pool.count(),
+        ).then_some(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mentions(&self, id: u32) -> Option<Vec<u8>> {
+        self.mentions_cached(id, &mut Default::default()).map(<[u8]>::to_vec)
     }
 
     pub(crate) fn graph<'a>(&'a self, names: &'a TextSlots) -> GraphView<'a> {

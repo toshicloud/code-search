@@ -8,6 +8,8 @@ use std::sync::Arc;
 use crate::FsError;
 use crate::ReadPolicy;
 
+use super::denied_cache::{WalkMode, prepare_walk_file_with_sha256_mode};
+#[cfg(test)]
 use super::denied_cache::prepare_walk_file_with_sha256;
 use super::engine::ast::clear_thread_parsers;
 use super::engine::{CodeSearchConfig, CodeSearchIndex, is_denied_secret_path};
@@ -152,6 +154,7 @@ struct WalkState<'a> {
     /// The bytes of text the walk has indexed so far.
     indexed_bytes: usize,
     stats: IndexStats,
+    mode: WalkMode,
     /// The threads that parse the walk's batches, joined with their parsers when the walk ends.
     parse_pool: Option<ParsePool>,
     /// A parse ran past its time limit, so some file's symbols are missing and that parse is not cached.
@@ -373,6 +376,13 @@ impl WorkspaceCodeSearch {
             files: Vec::new(),
             indexed_bytes: 0,
             stats,
+            mode: if !reopen {
+                WalkMode::Ephemeral
+            } else if self.index.has_external_content() {
+                WalkMode::External
+            } else {
+                WalkMode::Full
+            },
             parse_pool: None,
             parse_timed_out: false,
             cold: None,
@@ -677,12 +687,13 @@ impl WorkspaceCodeSearch {
         if text.len() > self.max_indexed_bytes {
             stats.capped = true;
         } else {
-            let prepared = prepare_walk_file_with_sha256(
+            let prepared = prepare_walk_file_with_sha256_mode(
                 self.parse_cache.as_ref(),
                 self.max_file_bytes,
                 rel.to_owned(),
                 Arc::from(text),
                 sha,
+                WalkMode::Ephemeral,
             );
             if !self.insert_walk_prepared(prepared, stats) {
                 // Bytes that aren't UTF-8 can grow past the limit once replaced.

@@ -1,4 +1,4 @@
-//! v14 differential: exercise tiered runs independently of the walk threshold.
+//! v15 differential: exercise tiered runs independently of the walk threshold.
 use super::*;
 use crate::engine::{GraphCaps, prepare_doc_with_sha256_compact};
 use crate::extract_trigram_query;
@@ -184,7 +184,7 @@ fn tiny_runs_match_live_seal_byte_for_byte_and_query_for_query() {
     let expected = store.load_shard("live").unwrap();
     assert!(
         expected.as_ref().as_ref() == bytes.as_ref().as_ref(),
-        "v14 bytes differ"
+        "v15 bytes differ"
     );
     for query in [
         "dispatch_order",

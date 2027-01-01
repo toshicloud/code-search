@@ -15,8 +15,8 @@ use crate::code_search::{
 use toshi_code_search::engine::ast_arena::CompactAstBuilder;
 
 /// The version of what a parse holds and how it is keyed; a blob of another version is never read.
-/// v7 preserves macro context in self-contained caller facts.
-pub const PARSE_SCHEMA_VERSION: u32 = 7;
+/// v8 uses compact caller records and reserves a zero tag for AST-only parses.
+pub const PARSE_SCHEMA_VERSION: u32 = 8;
 
 /// What one parse is stored under. The parse reads two things of the path besides the bytes (whether the file is
 /// test code, and whether a C file is a header), so those are part of the key: the same bytes at `src/a.rs` and

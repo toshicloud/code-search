@@ -81,15 +81,6 @@ impl StringTable {
         Some(u32_at(bytes, 4 + 4 * block)? as usize)
     }
 
-    pub(super) fn lengths(&self, data: &[u8]) -> Option<Vec<usize>> {
-        let bytes = slice_at(data, self.start, self.len)?;
-        let mut pos = 4 + 4 * self.count.div_ceil(RESTART);
-        (0..self.count).map(|id| {
-            let (prefix, tail) = entry(bytes, &mut pos, id)?;
-            Some(prefix + tail.len())
-        }).collect()
-    }
-
     pub(super) fn count(&self) -> usize {
         self.count
     }

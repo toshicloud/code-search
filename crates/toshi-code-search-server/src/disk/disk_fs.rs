@@ -221,6 +221,7 @@ impl DiskFs {
 
 mod idle;
 pub(crate) use idle::{clear_idle_caches, prune_stale_root_fds};
+mod parents;
 mod pinned;
 use pinned::fstat_fd;
 mod pool;
@@ -629,17 +630,7 @@ impl ContentBacking for DiskContentBacking {
         }
         let (leaf, parents) = parts.split_last()?;
         let root_fd = open_cached_root(workspace_root)?;
-        let mut sub_dir: Option<OwnedFd> = None;
-        for part in parents {
-            let at = sub_dir
-                .as_ref()
-                .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-            sub_dir = Some(open_at(at, part, OPEN_FOLDER).ok()?);
-        }
-        let leaf_dir = sub_dir
-            .as_ref()
-            .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-        let file = std::fs::File::from(open_at(leaf_dir, leaf, OPEN_FILE).ok()?);
+        let file = std::fs::File::from(parents::open(&root_fd, parents, leaf)?);
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > DEFAULT_MAX_FILE_BYTES as u64 {
             return None;

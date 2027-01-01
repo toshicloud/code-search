@@ -16,7 +16,7 @@ use super::*;
 /// [`SEC_GRAPH`]'s parts, each `(offset, len)` absolute, and the symbol pool.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ShardGraph {
-    pool: StringTable,
+    pub(super) pool: StringTable,
     doc_count: usize,
     parts: [(usize, usize); GRAPH_PARTS],
 }

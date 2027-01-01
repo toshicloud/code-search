@@ -155,6 +155,21 @@ fn stat_digest_cache_enforces_capacity_and_second_chance_eviction() {
 }
 
 #[test]
+fn cached_ancestor_replaced_with_link_is_refused_even_for_identical_content() {
+    let scratch = Folder::new();
+    let ws = scratch.0.join("workspace");
+    std::fs::create_dir_all(ws.join("src/nested")).unwrap();
+    let text = "fn sibling() {}";
+    let digest = content_hash(text.as_bytes());
+    std::fs::write(ws.join("src/nested/file.rs"), text).unwrap();
+    let read = || DiskContentBacking.read_verified(ws.to_str().unwrap(), "src/nested/file.rs", &digest);
+    assert_eq!(read().as_deref(), Some(text));
+    std::fs::rename(ws.join("src"), scratch.0.join("old")).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("old"), ws.join("src")).unwrap();
+    assert_eq!(read(), None);
+}
+
+#[test]
 fn disk_content_backing_caches_root_fd_and_refreshes_when_root_changes() {
     let scratch = Folder::new();
     let ws = scratch.0.join("ws_cached_root");

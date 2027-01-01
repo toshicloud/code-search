@@ -115,7 +115,7 @@ impl CodeSearchIndex {
             if id < offset {
                 (&self.docs[&id].mentions[..], None)
             } else {
-                base.map(|b| (b.shard.mentions(id - offset).unwrap_or_default(), Some(&b.shard))).unwrap_or_default()
+                (&[], base.map(|b| (&b.shard, id - offset)))
             }
         }).ok()
     }

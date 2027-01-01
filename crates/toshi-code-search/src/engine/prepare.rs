@@ -143,6 +143,12 @@ fn prepare_doc_inner(
         compress::body_terms(&clean_content)
     };
 
+    // The fallback's ASCII word boundaries can split a Unicode token,
+    // a normalized token or an overlong hyphenated chunk omitted by tokenization.
+    let body_truncated = body_truncated || (compress::text_only(&path)
+        && (clean_content.len() != content.len() || content
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .any(|chunk| chunk.len() > super::MAX_TOKEN_BYTES || !chunk.is_ascii())));
     let class = DocClass::of(&path, &content);
     let total_lines = content.lines().count();
     let sha256_str = std::sync::OnceLock::new();
@@ -157,7 +163,7 @@ fn prepare_doc_inner(
         None => Some(sha256_bytes(content.as_bytes())),
     };
     let extract = if drop_content { extract_worker_trigrams } else { extract_doc_trigrams };
-    let trigrams = match extract(content.as_bytes(), body_truncated) {
+    let trigrams = match extract(content.as_bytes(), body_truncated && !compress::text_only(&path)) {
         Some(keys) => PrecomputedTrigrams::Ready(keys),
         None => PrecomputedTrigrams::Unindexed,
     };

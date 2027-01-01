@@ -248,6 +248,10 @@ impl ExternalContent {
         }))
     }
 
+    pub(crate) fn read_direct(&self, path: &str, digest: &[u8; 32]) -> Option<String> {
+        self.backing.read_verified(&self.workspace_root, path, digest)
+    }
+
     pub(crate) fn get(&self, shard: &ImmutableShard, doc: u32) -> Option<Arc<str>> {
         match &self.mode {
             CacheMode::Local(cache) => {

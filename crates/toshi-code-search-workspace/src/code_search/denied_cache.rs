@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ReadPolicy;
 
+use super::engine::ast::{OMITTED_MENTIONS, analyze_file_with_mentions};
 use super::engine::{PreparedDoc, is_denied_secret_path, prepare_doc_with_sha256_compact};
 use super::{
     AstFileAnalysis, AstLang, CompactAstAnalysis, EditedTarget, GITIGNORE, IndexStats, SearchHit,
@@ -196,7 +197,14 @@ pub(super) fn prepare_walk_file_with_sha256(
     content: Arc<str>,
     precomputed_sha256: Option<[u8; 32]>,
 ) -> PreparedWalkFile {
-    prepare_walk_file_with_sha256_mode(store, max_file_bytes, rel, content, precomputed_sha256, false)
+    prepare_walk_file_with_sha256_mode(store, max_file_bytes, rel, content, precomputed_sha256, WalkMode::Full)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WalkMode {
+    Ephemeral,
+    Full,
+    External,
 }
 
 /// Like [`prepare_walk_file_with_sha256`], optionally dropping RAM content when external backing is active.
@@ -206,7 +214,7 @@ pub(super) fn prepare_walk_file_with_sha256_mode(
     rel: String,
     content: Arc<str>,
     precomputed_sha256: Option<[u8; 32]>,
-    drop_content: bool,
+    mode: WalkMode,
 ) -> PreparedWalkFile {
     // Never hashed, parsed or cached: the index would refuse it anyway.
     if is_denied_secret_path(&rel) {
@@ -219,17 +227,20 @@ pub(super) fn prepare_walk_file_with_sha256_mode(
     let hash = indexable_hash(&content, max_file_bytes, precomputed_sha256);
     let stored = hash
         .as_deref()
-        .and_then(|hash| stored_analysis_compact(store, &rel, &content, hash));
+        .and_then(|hash| stored_analysis_compact(store, &rel, &content, hash, mode));
     let cache_hit = matches!(stored, Some((_, true)));
     let cache_miss = matches!(stored, Some((_, false)));
-    let analysis = stored.map(|(analysis, _)| analysis);
+    let analysis = stored.map(|(analysis, _)| analysis).or_else(|| {
+        (mode == WalkMode::Ephemeral && hash.is_some() && AstLang::from_path(&rel).is_some())
+            .then(|| CompactAstAnalysis::from_analysis(&analyze_file_with_mentions(&rel, &content, false)))
+    });
     let doc = prepare_doc_with_sha256_compact(
         rel,
         content,
         analysis,
         hash.as_deref(),
         max_file_bytes,
-        drop_content,
+        mode == WalkMode::External,
     );
     PreparedWalkFile {
         doc,
@@ -278,7 +289,9 @@ fn stored_analysis(
     // directly in `prepare_doc_with_sha256` via `ast::is_parseable_path`.
     let lang = AstLang::from_path(rel)?;
     let key = BlobKey::for_path(rel, lang, content_hash.to_owned());
-    if let Some(analysis) = store.get_blob(&key) {
+    if let Some(analysis) = store.get_blob(&key)
+        && analysis.mentions != [OMITTED_MENTIONS]
+    {
         return Some((analysis, true));
     }
     let analysis = analyze_file(rel, content);
@@ -293,14 +306,18 @@ fn stored_analysis_compact(
     rel: &str,
     content: &str,
     content_hash: &str,
+    mode: WalkMode,
 ) -> Option<(CompactAstAnalysis, bool)> {
     let store = store?;
     let lang = AstLang::from_path(rel)?;
     let key = BlobKey::for_path(rel, lang, content_hash.to_owned());
-    if let Some(analysis) = store.get_compact_blob(&key) {
+    let ephemeral = mode == WalkMode::Ephemeral;
+    if let Some(analysis) = store.get_compact_blob(&key)
+        && (ephemeral || analysis.mentions.as_ref() != [OMITTED_MENTIONS])
+    {
         return Some((analysis, true));
     }
-    let analysis = analyze_file(rel, content);
+    let analysis = analyze_file_with_mentions(rel, content, !ephemeral);
     if !super::engine::ast::last_parse_timed_out() {
         store.put_blob(&key, &analysis);
     }

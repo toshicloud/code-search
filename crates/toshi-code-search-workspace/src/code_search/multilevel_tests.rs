@@ -543,26 +543,26 @@ fn rust_nested_fn_isolates_callers_between_same_named_enclosing_methods() {
 }
 
 #[test]
-fn parse_schema_version_v7_rejects_v6_blob() {
-    assert_eq!(PARSE_SCHEMA_VERSION, 7);
+fn parse_schema_version_v8_rejects_v7_blob() {
+    assert_eq!(PARSE_SCHEMA_VERSION, 8);
     let store = InMemoryParseBlobStore::new();
     let sha = "a".repeat(64);
-    let v6_key = BlobKey {
-        parser_version: 6,
+    let v7_key = BlobKey {
+        parser_version: 7,
         lang: crate::code_search::AstLang::Rust,
         content_sha256: sha.clone(),
         is_test: false,
         is_header: false,
     };
-    let v6_blob = ParsedFileBlob {
-        schema_version: 6,
+    let v7_blob = ParsedFileBlob {
+        schema_version: 7,
         analysis: crate::code_search::analyze_file("src/lib.rs", "pub fn a() {}\n"),
     };
-    store.put_raw_blob(&v6_key, v6_blob);
+    store.put_raw_blob(&v7_key, v7_blob);
     let current_key = BlobKey::new(crate::code_search::AstLang::Rust, sha);
-    assert_eq!(current_key.parser_version, 7);
+    assert_eq!(current_key.parser_version, 8);
     assert!(
         store.get_blob(&current_key).is_none(),
-        "v7 lookup must not read v6 cached blob"
+        "v8 lookup must not read v7 cached blob"
     );
 }
