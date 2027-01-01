@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ReadPolicy;
 
-use super::engine::{PreparedDoc, is_denied_secret_path, prepare_doc_with_sha256};
+use super::engine::{PreparedDoc, is_denied_secret_path, prepare_doc_with_sha256_compact};
 use super::{
-    AstFileAnalysis, AstLang, EditedTarget, GITIGNORE, IndexStats, SearchHit, WorkspaceCodeSearch,
-    analyze_file, edited_target,
+    AstFileAnalysis, AstLang, CompactAstAnalysis, EditedTarget, GITIGNORE, IndexStats, SearchHit,
+    WorkspaceCodeSearch, analyze_file, edited_target,
 };
 use crate::pack::fs::Fs;
 use crate::pack::{path, sandbox_fs};
@@ -196,6 +196,18 @@ pub(super) fn prepare_walk_file_with_sha256(
     content: Arc<str>,
     precomputed_sha256: Option<[u8; 32]>,
 ) -> PreparedWalkFile {
+    prepare_walk_file_with_sha256_mode(store, max_file_bytes, rel, content, precomputed_sha256, false)
+}
+
+/// Like [`prepare_walk_file_with_sha256`], optionally dropping RAM content when external backing is active.
+pub(super) fn prepare_walk_file_with_sha256_mode(
+    store: Option<&Arc<dyn ParseBlobStore>>,
+    max_file_bytes: usize,
+    rel: String,
+    content: Arc<str>,
+    precomputed_sha256: Option<[u8; 32]>,
+    drop_content: bool,
+) -> PreparedWalkFile {
     // Never hashed, parsed or cached: the index would refuse it anyway.
     if is_denied_secret_path(&rel) {
         return PreparedWalkFile {
@@ -207,16 +219,17 @@ pub(super) fn prepare_walk_file_with_sha256(
     let hash = indexable_hash(&content, max_file_bytes, precomputed_sha256);
     let stored = hash
         .as_deref()
-        .and_then(|hash| stored_analysis(store, &rel, &content, hash));
+        .and_then(|hash| stored_analysis_compact(store, &rel, &content, hash));
     let cache_hit = matches!(stored, Some((_, true)));
     let cache_miss = matches!(stored, Some((_, false)));
     let analysis = stored.map(|(analysis, _)| analysis);
-    let doc = prepare_doc_with_sha256(
+    let doc = prepare_doc_with_sha256_compact(
         rel,
         content,
         analysis,
         hash.as_deref(),
         max_file_bytes,
+        drop_content,
     );
     PreparedWalkFile {
         doc,
@@ -273,6 +286,25 @@ fn stored_analysis(
         store.put_blob(&key, &analysis);
     }
     Some((analysis, false))
+}
+
+fn stored_analysis_compact(
+    store: Option<&Arc<dyn ParseBlobStore>>,
+    rel: &str,
+    content: &str,
+    content_hash: &str,
+) -> Option<(CompactAstAnalysis, bool)> {
+    let store = store?;
+    let lang = AstLang::from_path(rel)?;
+    let key = BlobKey::for_path(rel, lang, content_hash.to_owned());
+    if let Some(analysis) = store.get_compact_blob(&key) {
+        return Some((analysis, true));
+    }
+    let analysis = analyze_file(rel, content);
+    if !super::engine::ast::last_parse_timed_out() {
+        store.put_blob(&key, &analysis);
+    }
+    Some((CompactAstAnalysis::from_analysis(&analysis), false))
 }
 
 impl WorkspaceCodeSearch {

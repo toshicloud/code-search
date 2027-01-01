@@ -1,6 +1,6 @@
 //! Bounded process-wide workspaces and the tool runtime's foreground join seam.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -23,6 +23,10 @@ pub const MIN_SHARED_POOL_CAPACITY: usize = 1;
 pub const MAX_SHARED_POOL_CAPACITY: usize = 16;
 /// Environment variable overriding [`DEFAULT_SHARED_POOL_CAPACITY`].
 pub const POOL_CAPACITY_ENV: &str = "TOSHI_CODE_SEARCH_POOL_CAPACITY";
+/// Default retained-byte budget across pooled workspaces (counting shared shard mappings once).
+pub const DEFAULT_SHARED_POOL_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_SHARED_POOL_MAX_BYTES`].
+pub const POOL_MAX_BYTES_ENV: &str = "TOSHI_CODE_SEARCH_POOL_MAX_BYTES";
 
 pub(super) const SHARED_POOL_CAPACITY: usize = DEFAULT_SHARED_POOL_CAPACITY;
 type Workspace = Arc<RwLock<WorkspaceCodeSearch>>;
@@ -83,11 +87,117 @@ pub fn pool_capacity_from_env() -> usize {
     parse_pool_capacity_env(std::env::var(POOL_CAPACITY_ENV).ok().as_deref())
 }
 
+/// Parse a raw `TOSHI_CODE_SEARCH_POOL_MAX_BYTES` value; missing, invalid, or zero falls back to
+/// [`DEFAULT_SHARED_POOL_MAX_BYTES`] (`128 MiB`).
+pub fn parse_pool_max_bytes_env(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(DEFAULT_SHARED_POOL_MAX_BYTES)
+}
+
+/// Resolve the shared workspace pool byte budget from `TOSHI_CODE_SEARCH_POOL_MAX_BYTES`.
+pub fn pool_max_bytes_from_env() -> usize {
+    parse_pool_max_bytes_env(std::env::var(POOL_MAX_BYTES_ENV).ok().as_deref())
+}
+
+#[derive(Clone, Copy, Default)]
+struct PoolFootprint {
+    heap_bytes: usize,
+    shard: Option<(usize, usize)>,
+    idle: bool,
+}
+
+impl PoolFootprint {
+    fn of(ws: &Workspace) -> Self {
+        let idle_ref = Arc::strong_count(ws) == 1;
+        match ws.try_read() {
+            Ok(guard) => Self {
+                heap_bytes: guard.estimated_heap_bytes(),
+                shard: guard.base_shard_identity().filter(|&(_, len)| len > 0),
+                idle: idle_ref,
+            },
+            Err(_) => Self {
+                heap_bytes: 0,
+                shard: None,
+                idle: false,
+            },
+        }
+    }
+}
+
+/// Counts every workspace's owned heap plus each unique base shard mapping only once.
+#[derive(Default)]
+struct PoolBudgetTracker {
+    heap_bytes: usize,
+    shared_bytes: usize,
+    shards: HashMap<usize, (usize, usize)>,
+}
+
+impl PoolBudgetTracker {
+    fn of(prints: &[PoolFootprint]) -> Self {
+        let mut tracker = Self::default();
+        for &print in prints {
+            tracker.heap_bytes = tracker.heap_bytes.saturating_add(print.heap_bytes);
+            if let Some((addr, len)) = print.shard {
+                let (_, readers) = tracker.shards.entry(addr).or_insert((len, 0));
+                if *readers == 0 {
+                    tracker.shared_bytes = tracker.shared_bytes.saturating_add(len);
+                }
+                *readers += 1;
+            }
+        }
+        tracker
+    }
+
+    fn remove(&mut self, print: PoolFootprint) {
+        self.heap_bytes = self.heap_bytes.saturating_sub(print.heap_bytes);
+        let Some((addr, _)) = print.shard else { return };
+        if let Some((len, readers)) = self.shards.get_mut(&addr) {
+            *readers = readers.saturating_sub(1);
+            if *readers == 0 {
+                self.shared_bytes = self.shared_bytes.saturating_sub(*len);
+                self.shards.remove(&addr);
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.heap_bytes.saturating_add(self.shared_bytes)
+    }
+}
+
+fn evict_entries(entries: &mut Entries, capacity: usize, max_bytes: usize) -> Vec<(PoolKey, Workspace)> {
+    let mut evicted = Vec::new();
+    let cap = capacity.max(MIN_SHARED_POOL_CAPACITY);
+    let overflow = entries.len().saturating_sub(cap);
+    evicted.extend(entries.drain(..overflow));
+
+    if entries.len() <= 1 {
+        return evicted;
+    }
+    let mut prints: Vec<PoolFootprint> = entries.iter().map(|(_, ws)| PoolFootprint::of(ws)).collect();
+    let mut budget = PoolBudgetTracker::of(&prints);
+    while entries.len() > 1 && budget.total() > max_bytes {
+        // Never evict the most-recently-used/inserted entry, and skip in-flight entries.
+        let victim = prints[..prints.len() - 1].iter().position(|p| p.idle);
+        let Some(idx) = victim else {
+            break;
+        };
+        if let Some(entry) = entries.remove(idx) {
+            evicted.push(entry);
+        }
+        budget.remove(prints.remove(idx));
+    }
+    evicted
+}
+
 /// Most recently used last. Only clone or move Arcs under the pool lock: callers
 /// may hold a workspace lock while asking for another root.
 pub(crate) struct SharedWorkspacePool {
     entries: Mutex<Entries>,
     capacity: AtomicUsize,
+    max_bytes: AtomicUsize,
 }
 
 impl Default for SharedWorkspacePool {
@@ -98,9 +208,14 @@ impl Default for SharedWorkspacePool {
 
 impl SharedWorkspacePool {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_and_max_bytes(capacity, DEFAULT_SHARED_POOL_MAX_BYTES)
+    }
+
+    pub(crate) fn with_capacity_and_max_bytes(capacity: usize, max_bytes: usize) -> Self {
         Self {
             entries: Mutex::default(),
             capacity: AtomicUsize::new(normalize_pool_capacity(capacity)),
+            max_bytes: AtomicUsize::new(max_bytes.max(1)),
         }
     }
 
@@ -108,15 +223,39 @@ impl SharedWorkspacePool {
         self.capacity.load(Ordering::Acquire)
     }
 
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_capacity(&self, capacity: usize) {
         let bounded = normalize_pool_capacity(capacity);
         self.capacity.store(bounded, Ordering::Release);
-        let evicted: Vec<_> = {
+        let max_bytes = self.max_bytes();
+        let evicted = {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let overflow = entries.len().saturating_sub(bounded);
-            entries.drain(..overflow).collect()
+            evict_entries(&mut entries, bounded, max_bytes)
         };
         drop(evicted);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
+        let bounded = max_bytes.max(1);
+        self.max_bytes.store(bounded, Ordering::Release);
+        let capacity = self.capacity();
+        let evicted = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            evict_entries(&mut entries, capacity, bounded)
+        };
+        drop(evicted);
+    }
+
+    /// Deduplicated estimated bytes currently retained by pooled workspaces.
+    #[cfg(test)]
+    pub(crate) fn estimated_total_bytes(&self) -> usize {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let prints: Vec<PoolFootprint> = entries.iter().map(|(_, ws)| PoolFootprint::of(ws)).collect();
+        PoolBudgetTracker::of(&prints).total()
     }
 
     fn touch(entries: &mut Entries, key: &PoolKey) -> Option<Workspace> {
@@ -165,6 +304,7 @@ impl SharedWorkspacePool {
     fn insert(
         mut entries: MutexGuard<'_, Entries>,
         capacity: usize,
+        max_bytes: usize,
         key: PoolKey,
         root: &str,
         candidate: WorkspaceCodeSearch,
@@ -174,10 +314,7 @@ impl SharedWorkspacePool {
         }
         let search = Arc::new(RwLock::new(candidate));
         entries.push_back((key, Arc::clone(&search)));
-        let overflow = entries
-            .len()
-            .saturating_sub(capacity.max(MIN_SHARED_POOL_CAPACITY));
-        let evicted: Vec<_> = entries.drain(..overflow).collect();
+        let evicted = evict_entries(&mut entries, capacity, max_bytes);
         drop(entries);
         drop(evicted);
         register_shared_index(root.to_owned(), Arc::downgrade(&search));
@@ -192,7 +329,8 @@ impl SharedWorkspacePool {
     ) -> (Workspace, bool) {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let capacity = self.capacity();
-        let (search, unused) = Self::insert(entries, capacity, key.into(), root, empty);
+        let max_bytes = self.max_bytes();
+        let (search, unused) = Self::insert(entries, capacity, max_bytes, key.into(), root, empty);
         (search, unused.is_none())
     }
 
@@ -210,12 +348,20 @@ impl SharedWorkspacePool {
             return;
         }
         let capacity = self.capacity();
-        let (search, unused) = Self::insert(entries, capacity, key, root, built);
+        let max_bytes = self.max_bytes();
+        let (search, unused) = Self::insert(entries, capacity, max_bytes, key, root, built);
         if let Some(built) = unused {
             let mut held = search.write().unwrap_or_else(PoisonError::into_inner);
             if !cancelled() {
                 held.install_prewarmed(built);
             }
+            drop(held);
+            drop(search);
+            let evicted = {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                evict_entries(&mut entries, self.capacity(), self.max_bytes())
+            };
+            drop(evicted);
         }
     }
 }
@@ -327,4 +473,157 @@ impl PrewarmCoordinator for BundlePrewarmCoordinator {
 
 pub(crate) fn shared_prewarm_coordinator() -> Arc<dyn PrewarmCoordinator> {
     Arc::new(BundlePrewarmCoordinator(Arc::clone(session_prewarmer())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::FsError;
+    use crate::workspace::pack::fs::{Contents, Fs, Stat};
+    use toshi_code_search::sha256::sha256_hex;
+    use toshi_code_search::shard_store::InMemoryShardStore;
+
+    struct TestFs {
+        files: Vec<(String, String)>,
+    }
+    impl Fs for TestFs {
+        fn list(&self, dir: &str) -> Result<Vec<Stat>, FsError> {
+            let prefix = if dir == "/" { "/".to_owned() } else { format!("{dir}/") };
+            let mut seen = std::collections::BTreeSet::new();
+            let mut out = Vec::new();
+            for (path, body) in &self.files {
+                let Some(rest) = path.strip_prefix(&prefix) else { continue };
+                let name = rest.split('/').next().unwrap_or(rest);
+                if !seen.insert(name.to_owned()) { continue; }
+                let is_dir = rest.contains('/');
+                out.push(Stat {
+                    path: format!("{prefix}{name}"),
+                    dir: is_dir,
+                    size: if is_dir { 0 } else { body.len() as u64 },
+                    digest: if is_dir { String::new() } else { format!("sha256:{}", sha256_hex(body.as_bytes())) },
+                });
+            }
+            Ok(out)
+        }
+        fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
+            if let Some((_, body)) = self.files.iter().find(|(p, _)| p == path) {
+                return Ok(Some(Stat {
+                    path: path.to_owned(),
+                    dir: false,
+                    size: body.len() as u64,
+                    digest: format!("sha256:{}", sha256_hex(body.as_bytes())),
+                }));
+            }
+            let prefix = format!("{path}/");
+            if self.files.iter().any(|(p, _)| p.starts_with(&prefix)) {
+                return Ok(Some(Stat { path: path.to_owned(), dir: true, size: 0, digest: String::new() }));
+            }
+            Ok(None)
+        }
+        fn read(&self, path: &str) -> Result<Contents, FsError> {
+            let (_, body) = self
+                .files
+                .iter()
+                .find(|(p, _)| p == path)
+                .ok_or_else(|| FsError::new(crate::workspace::FsErrorKind::NotFound, path))?;
+            Ok(Contents {
+                bytes: body.as_bytes().to_vec(),
+                digest: format!("sha256:{}", sha256_hex(body.as_bytes())),
+                media_type: String::new(),
+            })
+        }
+        fn write(&self, path: &str, _bytes: &[u8], _digest: &str) -> Result<String, FsError> {
+            Err(FsError::new(crate::workspace::FsErrorKind::NotFound, path))
+        }
+        fn delete(&self, path: &str, _digest: &str) -> Result<(), FsError> {
+            Err(FsError::new(crate::workspace::FsErrorKind::NotFound, path))
+        }
+    }
+
+    fn indexed_workspace(root: &str, files: usize, store: Option<Arc<InMemoryShardStore>>) -> WorkspaceCodeSearch {
+        let mut entries = Vec::with_capacity(files);
+        for i in 0..files {
+            entries.push((
+                format!("{root}/src/f{i:03}.rs"),
+                format!("pub fn alpha_{i:03}(x: usize) -> usize {{ x + {i} }}\n"),
+            ));
+        }
+        let fs = TestFs { files: entries };
+        let mut ws = WorkspaceCodeSearch::new(root).expect("workspace");
+        if let Some(s) = store {
+            ws = ws.with_shard_store(s);
+        }
+        ws.index_workspace(&fs, None).expect("index");
+        ws
+    }
+
+    #[test]
+    fn byte_budget_evicts_lru_idle_before_count_cap_and_keeps_one() {
+        let ws_a = indexed_workspace("/repo-a", 20, None);
+        let one_size = ws_a.estimated_heap_bytes();
+        assert!(one_size > 0);
+
+        // Allow 8 slots by count, but only ~1.5 workspaces by byte budget.
+        let pool = SharedWorkspacePool::with_capacity_and_max_bytes(8, one_size + one_size / 2);
+        let (a_arc, _) = pool.startup(Path::new("/repo-a"), "/repo-a", ws_a);
+        drop(a_arc); // idle now
+
+        let (b_arc, _) = pool.startup(Path::new("/repo-b"), "/repo-b", indexed_workspace("/repo-b", 20, None));
+        drop(b_arc);
+
+        assert!(pool.lookup(Path::new("/repo-a")).is_none(), "LRU idle workspace should be evicted by byte budget");
+        assert!(pool.lookup(Path::new("/repo-b")).is_some(), "newest workspace must stay resident");
+
+        // Even a single workspace larger than max_bytes must never be evicted immediately.
+        let tiny = SharedWorkspacePool::with_capacity_and_max_bytes(8, 1);
+        let (only, _) = tiny.startup(Path::new("/repo-only"), "/repo-only", indexed_workspace("/repo-only", 20, None));
+        drop(only);
+        assert!(tiny.lookup(Path::new("/repo-only")).is_some());
+    }
+
+    #[test]
+    fn byte_budget_respects_in_flight_workspaces() {
+        let ws_a = indexed_workspace("/wt-a", 20, None);
+        let one_size = ws_a.estimated_heap_bytes();
+        let pool = SharedWorkspacePool::with_capacity_and_max_bytes(8, one_size + one_size / 2);
+
+        // Hold an external Arc on /wt-a so it is in-flight.
+        let (in_flight_a, _) = pool.startup(Path::new("/wt-a"), "/wt-a", ws_a);
+        let (idle_b, _) = pool.startup(Path::new("/wt-b"), "/wt-b", indexed_workspace("/wt-b", 20, None));
+        drop(idle_b);
+        let (new_c, _) = pool.startup(Path::new("/wt-c"), "/wt-c", indexed_workspace("/wt-c", 20, None));
+        drop(new_c);
+
+        assert!(pool.all_of(Path::new("/wt-a")).len() == 1, "in-flight workspace must not be evicted");
+        assert!(pool.all_of(Path::new("/wt-b")).is_empty(), "oldest idle workspace must be evicted instead");
+        assert!(pool.all_of(Path::new("/wt-c")).len() == 1, "newest workspace must remain");
+        drop(in_flight_a);
+    }
+
+    #[test]
+    fn byte_budget_counts_shared_mapping_identity_once_across_siblings() {
+        let store = Arc::new(InMemoryShardStore::new());
+        let repo_id = "a".repeat(64);
+        store.set_repo_lineage("/sib-1", &repo_id);
+        store.set_repo_lineage("/sib-2", &repo_id);
+
+        // 70 files >= SHARD_MIN_FILES (64) so both seal/reopen the shared v12 shard.
+        let ws1 = indexed_workspace("/sib-1", 70, Some(Arc::clone(&store)));
+        let id1 = ws1.base_shard_identity().expect("sealed shard");
+        let heap1 = ws1.estimated_heap_bytes();
+
+        let ws2 = indexed_workspace("/sib-2", 70, Some(Arc::clone(&store)));
+        let id2 = ws2.base_shard_identity().expect("shared shard");
+        let heap2 = ws2.estimated_heap_bytes();
+        assert_eq!(id1, id2, "sibling worktrees must share the same shard mapping identity");
+
+        let pool = SharedWorkspacePool::with_capacity_and_max_bytes(8, 256 * 1024 * 1024);
+        let (a1, _) = pool.startup(Path::new("/sib-1"), "/sib-1", ws1);
+        let (a2, _) = pool.startup(Path::new("/sib-2"), "/sib-2", ws2);
+        drop((a1, a2));
+
+        let total = pool.estimated_total_bytes();
+        assert_eq!(total, heap1 + heap2 + id1.1, "shared shard bytes must be counted only once");
+        assert!(total < heap1 + heap2 + id1.1 * 2);
+    }
 }

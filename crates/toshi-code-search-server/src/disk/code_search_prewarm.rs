@@ -27,8 +27,10 @@ pub(crate) use guard::*;
 use pool::SharedWorkspacePool;
 pub(in crate::disk) use pool::resolve_existing_prefix;
 pub use pool::{
-    DEFAULT_SHARED_POOL_CAPACITY, MAX_SHARED_POOL_CAPACITY, MIN_SHARED_POOL_CAPACITY,
-    POOL_CAPACITY_ENV, normalize_pool_capacity, parse_pool_capacity_env, pool_capacity_from_env,
+    DEFAULT_SHARED_POOL_CAPACITY, DEFAULT_SHARED_POOL_MAX_BYTES, MAX_SHARED_POOL_CAPACITY,
+    MIN_SHARED_POOL_CAPACITY, POOL_CAPACITY_ENV, POOL_MAX_BYTES_ENV, normalize_pool_capacity,
+    parse_pool_capacity_env, parse_pool_max_bytes_env, pool_capacity_from_env,
+    pool_max_bytes_from_env,
 };
 pub(crate) use pool::{PoolKey, shared_prewarm_coordinator};
 pub(crate) use reaper::*;
@@ -393,7 +395,8 @@ impl RuntimeSingletons {
         }
         let capacity = self.effective_pool_capacity();
         before_publish();
-        let pool = Arc::new(SharedWorkspacePool::with_capacity(capacity));
+        let max_bytes = pool_max_bytes_from_env();
+        let pool = Arc::new(SharedWorkspacePool::with_capacity_and_max_bytes(capacity, max_bytes));
         self.pool.get_or_init(|| pool)
     }
 

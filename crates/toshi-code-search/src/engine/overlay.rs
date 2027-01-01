@@ -213,23 +213,7 @@ impl<'a> DocRef<'a> {
         }
     }
 
-    pub(super) fn content_opt(self) -> Option<Cow<'a, str>> {
-        match self {
-            Self::Delta(doc) => Some(doc.content.as_cow()),
-            Self::Base(base, id) => base.shard.content(id),
-        }
-    }
 
-    pub(super) fn content(self) -> Cow<'a, str> {
-        self.content_opt().unwrap_or_default()
-    }
-
-    pub(super) fn content_arc(self) -> Option<Arc<str>> {
-        match self {
-            Self::Delta(doc) => Some(doc.content.to_arc()),
-            Self::Base(base, id) => base.content_arc(id),
-        }
-    }
 
     pub(super) fn raw_len(self) -> usize {
         match self {
@@ -436,7 +420,7 @@ impl CodeSearchIndex {
                     find_matched_symbols(&symbols, &tests, query, &plan.exact, wants_tests)
                 }
             };
-            let content = doc.content();
+            let content = self.doc_content(doc).unwrap_or_default();
             let is_test_file = doc.is_test_file();
             let symbols = self.symbols_in(path);
             let source = snippet::SnippetSource {

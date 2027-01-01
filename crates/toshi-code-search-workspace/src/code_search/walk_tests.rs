@@ -577,7 +577,7 @@ fn the_pool_answers_in_place_and_joins_every_thread_on_drop() {
             )
         })
         .collect();
-    let mut pool = ParsePool::new(None, 1 << 20);
+    let mut pool = ParsePool::new(None, 1 << 20, false);
     let mut answers = pool.run(items);
     answers.sort_by_key(|(at, _)| *at);
     assert_eq!(answers.len(), 20);
@@ -601,7 +601,7 @@ fn the_pool_answers_in_place_and_joins_every_thread_on_drop() {
     drop(pool);
     assert!(queue.upgrade().is_none());
     // A pool never asked to run starts no thread.
-    assert!(ParsePool::new(None, 1 << 20).threads.is_empty());
+    assert!(ParsePool::new(None, 1 << 20, false).threads.is_empty());
 }
 
 /// A store whose lookup waits, within a second, for another lookup to be running at the same time.
@@ -644,7 +644,7 @@ fn the_pool_parses_distinct_files_on_two_threads_at_once() {
             )
         })
         .collect();
-    let answers = ParsePool::new(Some(dynamic), 1 << 20).run(items);
+    let answers = ParsePool::new(Some(dynamic), 1 << 20, false).run(items);
     assert_eq!(answers.len(), 2);
     assert_eq!(
         store.met.load(Ordering::SeqCst),
@@ -716,6 +716,54 @@ fn readable_text_preserves_valid_sha256_digest_and_falls_back_on_lossy_or_malfor
         .unwrap()
         .expect("readable");
     assert_eq!(bad_sha, None);
+}
+
+#[test]
+fn cold_walk_with_external_backing_drops_doc_content_and_reads_verified() {
+    use toshi_code_search::shard_store::{ContentBacking, InMemoryShardStore, IndexShardStore, ShardBytes};
+    use toshi_code_search::sha256::sha256_bytes;
+
+    struct MapBacking {
+        files: std::collections::BTreeMap<String, String>,
+    }
+    impl ContentBacking for MapBacking {
+        fn read_verified(&self, _root: &str, rel_path: &str, expected: &[u8; 32]) -> Option<String> {
+            let text = self.files.get(rel_path)?;
+            (sha256_bytes(text.as_bytes()) == *expected).then(|| text.clone())
+        }
+    }
+    struct ExtStore {
+        inner: InMemoryShardStore,
+        backing: Arc<MapBacking>,
+    }
+    impl IndexShardStore for ExtStore {
+        fn load_shard(&self, key: &str) -> Option<ShardBytes> { self.inner.load_shard(key) }
+        fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> { self.inner.store_shard(key, bytes) }
+        fn load_opened_shard(&self, key: &str) -> Option<Arc<toshi_code_search::ImmutableShard>> { self.inner.load_opened_shard(key) }
+        fn cache_opened_shard(&self, key: &str, shard: &Arc<toshi_code_search::ImmutableShard>) { self.inner.cache_opened_shard(key, shard) }
+        fn content_backing(&self) -> Option<Arc<dyn ContentBacking>> { Some(Arc::clone(&self.backing) as Arc<dyn ContentBacking>) }
+    }
+
+    let body = format!("pub fn external_walk_marker() -> &'static str {{ \"{}\" }}\n", "x".repeat(1024));
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("src/big.rs".to_owned(), body.clone());
+    let ext_store = Arc::new(ExtStore { inner: InMemoryShardStore::new(), backing: Arc::new(MapBacking { files: map }) });
+    let fs = MemFs::new(&[("/w/src/big.rs", body.as_str())]);
+
+    let mut with_ext = WorkspaceCodeSearch::new("/w").unwrap().with_shard_store(ext_store);
+    with_ext.index_workspace(&fs, None).unwrap();
+    assert!(!with_ext.index.is_sealed(), "1 file stays unsealed");
+    assert_eq!(with_ext.index.file_content("src/big.rs").as_deref(), Some(body.as_str()));
+    assert!(!with_ext.search("external_walk_marker", 5).is_empty());
+
+    let mut inline = WorkspaceCodeSearch::new("/w").unwrap();
+    inline.index_workspace(&fs, None).unwrap();
+    assert!(
+        with_ext.estimated_heap_bytes() < inline.estimated_heap_bytes(),
+        "external walk heap ({}) should be smaller than inline ({})",
+        with_ext.estimated_heap_bytes(),
+        inline.estimated_heap_bytes(),
+    );
 }
 
 #[path = "walk_more_tests.rs"]

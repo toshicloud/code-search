@@ -107,6 +107,14 @@ impl<'a> ImportView<'a> {
     pub(super) fn from_entry(e: &'a ImportEntry) -> Self {
         Self { local: &e.local_name, imported: &e.imported_name, module: &e.module_path }
     }
+
+    pub(super) fn from_arena(arena: &'a super::super::ast_arena::CompactAstAnalysis, e: &super::super::ast_arena::ArenaImport) -> Self {
+        Self {
+            local: arena.str(e.local_name),
+            imported: arena.str(e.imported_name),
+            module: arena.str(e.module_path),
+        }
+    }
 }
 
 /// A reference as indexed: the names it is filed under, the module an import ties it to and its import-resolved

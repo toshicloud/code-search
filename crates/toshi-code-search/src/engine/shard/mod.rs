@@ -20,19 +20,22 @@
 //! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
 //!   postings_off: u64, postings_len: u64`, offsets from the section's start), then per field its entries
 //!   `(term_id: u32, meta: u64)` ascending by term, and its postings. A `meta` with bit 63 set is one doc inline
-//!   (`doc << 32 | tf`); otherwise it is `byte_off << 32 | df`, `df` LEB128 pairs `(doc delta, tf)` at `byte_off`.
+//!   (`doc << 32 | tf`); bit 30 marks safe scalar BP128 blocks with skip headers (`df >= 128`); otherwise it is
+//!   `byte_off << 32 | df`, `df` LEB128 pairs `(doc delta, tf)` at `byte_off`.
 //! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
 //!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
 //!   then postings and one bit per doc to search even on a miss. Bit 31 of meta marks a raw bitset of
-//!   ceil(docs / 8) bytes when df > docs / 8; sparse entries use inline singletons or LEB128 deltas.
+//!   ceil(docs / 8) bytes when df > docs / 8; bit 30 marks safe scalar BP128 blocks (`128 <= df <= docs / 8`);
+//!   smaller sparse entries use inline singletons or LEB128 deltas.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
 //! - Trailer: the SHA-256 of every byte before it.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
+mod bp128;
 pub(super) mod content_cache;
 mod front;
 pub(crate) mod graph_read;
@@ -71,6 +74,10 @@ pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
 /// v12 maps every search section directly and front-codes both dictionaries.
 pub(crate) const VERSION: u32 = 12;
 const FLAG_BITSET: u64 = 1 << 31;
+/// Bit 30 of `meta`: safe scalar BP128 delta-packed blocks with skip headers (`df >= 128`, non-bitset).
+const FLAG_BP128: u64 = 1 << 30;
+/// Mask of the 30-bit document frequency stored in the low word of `meta`.
+const META_DF_MASK: u64 = 0x3FFF_FFFF;
 
 pub(crate) const SEC_PATHS: u32 = 1;
 pub(crate) const SEC_DOCS: u32 = 2;

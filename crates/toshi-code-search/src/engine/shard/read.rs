@@ -373,7 +373,7 @@ impl ImmutableShard {
             for entry in 0..entry_count {
                 let term = u32_at(data, entries + entry * ENTRY_LEN)?;
                 let meta = u64_at(data, entries + entry * ENTRY_LEN + 4)?;
-                offset = PostingCursor::new(bytes, meta).validate(docs, offset)?;
+                offset = PostingCursor::validate_in(bytes, meta, docs, offset)?;
                 if term as usize >= terms || prev.is_some_and(|prev| prev >= term) {
                     return None;
                 }
@@ -699,7 +699,7 @@ impl ImmutableShard {
     /// How many docs hold `term` in `field`.
     pub(crate) fn doc_freq(&self, field: usize, term: u32) -> Option<u32> {
         let meta = self.meta(field, term)?;
-        Some(if meta & META_INLINE != 0 { 1 } else { (meta & 0xFFFF_FFFF) as u32 })
+        Some(if meta & META_INLINE != 0 { 1 } else { (meta & META_DF_MASK) as u32 })
     }
 
     /// Stream a validated posting without copying or materializing its pairs.

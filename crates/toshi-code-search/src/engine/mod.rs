@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGua
 use sha2::{Digest, Sha256};
 
 pub mod ast;
+pub mod ast_arena;
 mod ast_langs;
 pub mod caller_check;
 pub mod compiler_edges;
@@ -56,7 +57,8 @@ pub use graph::{
 pub use shaping::{ConfidenceTier, DirGroupCount, ShapedSearch, classify_search};
 use compress::CompressedContent;
 pub use doc_class::DocClass;
-pub use prepare::{PreparedDoc, prepare_doc_with_sha256};
+pub use ast_arena::CompactAstAnalysis;
+pub use prepare::{PreparedDoc, prepare_doc_with_sha256, prepare_doc_with_sha256_compact};
 use prepare::prepare_doc;
 use intern::{DocId, FieldIndex, TermId, TermInterner};
 use overlay::{BaseLayer, DocRef};
@@ -379,6 +381,7 @@ fn hash_reported_edges(reported: &SymbolGraph) -> [u8; 32] {
 pub struct CodeSearchIndex {
     config: CodeSearchConfig,
     base: Option<BaseLayer>,
+    delta_external: Option<Arc<shard::content_cache::ExternalContent>>,
     next_doc_id: DocId,
     path_to_id: HashMap<String, DocId>,
     docs: HashMap<DocId, IndexedDoc>,
@@ -404,6 +407,35 @@ impl CodeSearchIndex {
     /// Creates an empty index with the given `config`.
     pub fn with_config(config: CodeSearchConfig) -> Self {
         Self { config, ..Self::default() }
+    }
+
+    /// Attach external content backing so cold walks can drop in-RAM file text while preserving verified reads.
+    pub fn set_external_content_store(
+        &mut self,
+        store: &dyn crate::shard_store::IndexShardStore,
+        workspace_root: &str,
+    ) {
+        self.delta_external = shard::content_cache::ExternalContent::for_store(store, Some(workspace_root));
+    }
+
+    /// Whether external content backing is active for unsealed documents.
+    pub fn has_external_content(&self) -> bool {
+        self.delta_external.is_some()
+    }
+
+    /// Read text for any live `DocRef`, consulting external backing if a cold-walk delta doc dropped its RAM text.
+    pub(in crate::engine) fn doc_content<'a>(&self, doc: DocRef<'a>) -> Option<Cow<'a, str>> {
+        match doc {
+            DocRef::Delta(doc) => match doc.content.try_as_cow() {
+                Some(cow) => Some(cow),
+                None => self
+                    .delta_external
+                    .as_ref()?
+                    .get_by_path_sha256(&doc.path, &doc.sha256?)
+                    .map(|arc| Cow::Owned((*arc).to_owned())),
+            },
+            DocRef::Base(base, id) => base.shard.content(id),
+        }
     }
 
     /// Inserts or replaces a file in the index.
@@ -479,13 +511,17 @@ impl CodeSearchIndex {
         }
         // One parse feeds both the call graph and the symbol field; Protobuf keeps its line parser.
         if let Some(analysis) = analysis {
-            self.graph.upsert_file(&doc.path, &analysis);
+            self.graph.upsert_compact_file(&doc.path, &analysis);
             doc.fallback_symbols = Box::default();
             doc.fallback_symbol_is_test = Box::default();
         } else {
             if graph::is_ts_config_candidate(&doc.path) {
                 let text = (doc.content.raw_len() <= graph::MAX_TS_CONFIG_BYTES).then(|| doc.content.as_cow());
                 self.graph.upsert_ts_config(&doc.path, text.as_deref());
+                // Drop config RAM copy once parsed if external backing can serve verified reads.
+                if self.delta_external.is_some() && doc.sha256.is_some() {
+                    doc.content = CompressedContent::External { raw_len: doc.content.raw_len() };
+                }
             }
             doc.fallback_symbol_is_test = vec![doc.is_test_file; doc.fallback_symbols.len()].into_boxed_slice();
         }
@@ -584,15 +620,21 @@ impl CodeSearchIndex {
 
     /// Full text, or `None` if not indexed or the external file cannot be verified.
     pub fn file_content(&self, path: &str) -> Option<Cow<'_, str>> {
-        match self.find(path)? {
-            DocRef::Delta(doc) => Some(doc.content.as_cow()),
-            DocRef::Base(base, id) => base.shard.content(id),
-        }
+        self.doc_content(self.find(path)?)
     }
 
     /// Like [`Self::file_content`], sharing the index's cached text where available.
     pub fn file_content_arc(&self, path: &str) -> Option<Arc<str>> {
-        self.find(path).and_then(DocRef::content_arc)
+        match self.find(path)? {
+            DocRef::Delta(doc) => match doc.content.try_to_arc() {
+                Some(arc) => Some(arc),
+                None => self
+                    .delta_external
+                    .as_ref()?
+                    .get_by_path_sha256(&doc.path, &doc.sha256?),
+            },
+            DocRef::Base(base, id) => base.content_arc(id),
+        }
     }
 
     /// Whether `path` is indexed, without reading its text.

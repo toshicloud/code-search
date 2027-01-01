@@ -18,6 +18,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::ast::{AstFileAnalysis, last_segment};
+use super::ast_arena::CompactAstAnalysis;
 use super::symbols::{SymbolDef, SymbolKind};
 
 mod callees;
@@ -200,6 +201,78 @@ impl CallGraph {
         let file_id = self.file_table.intern(path);
         let symbols: Box<[CompactSymbol]> = analysis.symbols.iter().map(|s| self.pool.compact_symbol(s)).collect();
         let imports: Box<[_]> = analysis.imports.iter().map(|i| self.pool.compact_import(i)).collect();
+        let js_ts = is_js_ts_path(path);
+        let views: Vec<ImportView<'_>> = analysis
+            .imports
+            .iter()
+            .filter(|i| !(js_ts && i.is_reexport))
+            .map(ImportView::from_entry)
+            .collect();
+        let mut refs = Vec::with_capacity(analysis.refs.len());
+        let mut ref_targets = Vec::with_capacity(analysis.refs.len());
+        for site in &analysis.refs {
+            refs.push(self.pool.compact_ref(site));
+            ref_targets.push((site.target_name.as_str(), site.receiver.as_deref()));
+        }
+        let reexports = analysis
+            .imports
+            .iter()
+            .enumerate()
+            .filter(|(_, imp)| imp.is_reexport)
+            .map(|(imp_idx, imp)| (imp_idx, imp.imported_name.as_str()));
+        self.finish_upsert_file(file_id, symbols, imports, refs, &views, &ref_targets, reexports);
+    }
+
+    /// Replaces everything `path` contributed using a flat arena-backed analysis without allocating per-item `String`s.
+    pub fn upsert_compact_file(&mut self, path: &str, analysis: &CompactAstAnalysis) {
+        self.remove_file(path);
+        if analysis.is_empty() {
+            return;
+        }
+        let file_id = self.file_table.intern(path);
+        let symbols: Box<[CompactSymbol]> = analysis
+            .symbols
+            .iter()
+            .map(|s| self.pool.compact_arena_symbol(analysis, s))
+            .collect();
+        let imports: Box<[_]> = analysis
+            .imports
+            .iter()
+            .map(|i| self.pool.compact_arena_import(analysis, i))
+            .collect();
+        let js_ts = is_js_ts_path(path);
+        let views: Vec<ImportView<'_>> = analysis
+            .imports
+            .iter()
+            .filter(|i| !(js_ts && i.is_reexport))
+            .map(|i| ImportView::from_arena(analysis, i))
+            .collect();
+        let mut refs = Vec::with_capacity(analysis.refs.len());
+        let mut ref_targets = Vec::with_capacity(analysis.refs.len());
+        for site in &analysis.refs {
+            refs.push(self.pool.compact_arena_ref(analysis, site));
+            ref_targets.push((analysis.str(site.target_name), analysis.opt_str(site.receiver)));
+        }
+        let reexports = analysis
+            .imports
+            .iter()
+            .enumerate()
+            .filter(|(_, imp)| imp.is_reexport)
+            .map(|(imp_idx, imp)| (imp_idx, analysis.str(imp.imported_name)));
+        self.finish_upsert_file(file_id, symbols, imports, refs, &views, &ref_targets, reexports);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_upsert_file<'a>(
+        &mut self,
+        file_id: FileId,
+        symbols: Box<[CompactSymbol]>,
+        imports: Box<[CompactImport]>,
+        refs: Vec<CompactRef>,
+        views: &[ImportView<'a>],
+        ref_targets: &[(&'a str, Option<&'a str>)],
+        reexports: impl Iterator<Item = (usize, &'a str)>,
+    ) {
         let mut def_keys = HashSet::new();
         for (idx, sym) in symbols.iter().enumerate() {
             match self.defs_by_name.entry(sym.name) {
@@ -210,18 +283,9 @@ impl CallGraph {
             }
             def_keys.insert(sym.name);
         }
-        let js_ts = is_js_ts_path(path);
-        let views: Vec<ImportView<'_>> = analysis
-            .imports
-            .iter()
-            .filter(|i| !(js_ts && i.is_reexport))
-            .map(ImportView::from_entry)
-            .collect();
         let mut ref_keys = HashSet::new();
-        let mut refs = Vec::with_capacity(analysis.refs.len());
-        for (ref_idx, site) in analysis.refs.iter().enumerate() {
-            refs.push(self.pool.compact_ref(site));
-            let resolved = resolve_ref_in(&site.target_name, site.receiver.as_deref(), &views);
+        for (ref_idx, &(target_name, recv)) in ref_targets.iter().enumerate() {
+            let resolved = resolve_ref_in(target_name, recv, views);
             let receiver = resolved.receiver.map(|r| self.pool.intern(r));
             let import_module_path = resolved.module.as_deref().map(|m| self.pool.intern(m));
             for name in resolved.names {
@@ -237,8 +301,8 @@ impl CallGraph {
             }
         }
         let mut reexport_keys = HashSet::new();
-        for (imp_idx, imp) in analysis.imports.iter().enumerate().filter(|(_, imp)| imp.is_reexport) {
-            let name = last_segment(&imp.imported_name);
+        for (imp_idx, imported_name) in reexports {
+            let name = last_segment(imported_name);
             if is_plain_name(name) {
                 let key = self.pool.intern(name);
                 match self.reexports_by_name.entry(key) {

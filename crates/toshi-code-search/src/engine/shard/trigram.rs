@@ -83,14 +83,21 @@ impl ShardTrigrams {
             let meta = u64_at(data, at + 4)?;
             let high = ((meta >> 32) & META_HIGH_MASK) as usize;
             let df = frequency(meta) as usize;
-            if df == 0 || df > doc_count || (df > doc_count / 8) != (meta & FLAG_BITSET != 0) {
+            let is_bitset = meta & FLAG_BITSET != 0;
+            let is_bp128 = meta & FLAG_BP128 != 0;
+            if (is_bitset && is_bp128)
+                || df == 0
+                || df > doc_count
+                || (df > doc_count / 8) != is_bitset
+                || (!is_bitset && (df >= bp128::BP128_BLOCK_SIZE) != is_bp128)
+            {
                 return None;
             }
             if !is_valid_trigram_key(key) || prev.is_some_and(|p| p >= key) {
                 return None;
             }
             prev = Some(key);
-            if meta & FLAG_BITSET != 0 {
+            if is_bitset {
                 if meta & META_INLINE != 0 || high != expected_post_off {
                     return None;
                 }
@@ -104,12 +111,26 @@ impl ShardTrigrams {
                 continue;
             }
             if meta & META_INLINE != 0 {
-                if df != 1 || high >= doc_count {
+                if is_bp128 || df != 1 || high >= doc_count {
                     return None;
                 }
                 continue;
             }
-            if !(2..=doc_count).contains(&df) || high != expected_post_off {
+            if is_bp128 {
+                if high != expected_post_off {
+                    return None;
+                }
+                expected_post_off = bp128::Bp128DocCursor::validate(
+                    postings_slice,
+                    expected_post_off,
+                    df as u32,
+                    doc_count,
+                )?;
+                continue;
+            }
+            if !(2..bp128::BP128_BLOCK_SIZE.min(doc_count.saturating_add(1))).contains(&df)
+                || high != expected_post_off
+            {
                 return None;
             }
             // Validate every delta with the query decoder, even for lists a query could short-circuit.
@@ -117,6 +138,7 @@ impl ShardTrigrams {
                 bytes: &postings_slice[expected_post_off..],
                 pos: 0,
                 inline: None,
+                bp128: None,
                 remaining: df as u32,
                 prev: None,
                 docs: doc_count,
@@ -219,11 +241,16 @@ impl ShardTrigrams {
                 }
                 let mut lists = sparse.iter().map(|&meta| {
                     let high = ((meta >> 32) & META_HIGH_MASK) as u32;
+                    let df = frequency(meta);
+                    let bp128 = (meta & FLAG_BP128 != 0)
+                        .then(|| bp128::Bp128DocCursor::new(postings, high as usize, df))
+                        .flatten();
                     TrigramPostings {
                         bytes: postings,
                         pos: high as usize,
                         inline: (meta & META_INLINE != 0).then_some(high),
-                        remaining: meta as u32,
+                        bp128,
+                        remaining: df,
                         prev: None,
                         docs,
                     }
@@ -297,7 +324,7 @@ fn intersect(acc: &mut Vec<u32>, other: impl Iterator<Item = Result<u32, ()>>) -
 }
 
 fn frequency(meta: u64) -> u32 {
-    (meta & !FLAG_BITSET) as u32
+    (meta & META_DF_MASK) as u32
 }
 
 /// AND one word at a time; the last partial word must not read the next list.
@@ -330,6 +357,7 @@ struct TrigramPostings<'a> {
     bytes: &'a [u8],
     pos: usize,
     inline: Option<u32>,
+    bp128: Option<bp128::Bp128DocCursor<'a>>,
     remaining: u32,
     prev: Option<u32>,
     docs: usize,
@@ -343,12 +371,16 @@ impl Iterator for TrigramPostings<'_> {
         if let Some(id) = self.inline.take() {
             return Some(Ok(id));
         }
-        let doc = read_varint(self.bytes, &mut self.pos)
-            .and_then(|delta| match self.prev {
-                Some(prev) => prev.checked_add(delta).filter(|_| delta != 0),
-                None => Some(delta),
-            })
-            .filter(|&id| (id as usize) < self.docs);
+        let doc = if let Some(cursor) = self.bp128.as_mut() {
+            cursor.next_doc().filter(|&id| (id as usize) < self.docs)
+        } else {
+            read_varint(self.bytes, &mut self.pos)
+                .and_then(|delta| match self.prev {
+                    Some(prev) => prev.checked_add(delta).filter(|_| delta != 0),
+                    None => Some(delta),
+                })
+                .filter(|&id| (id as usize) < self.docs)
+        };
         if doc.is_none() {
             self.remaining = 0;
         }

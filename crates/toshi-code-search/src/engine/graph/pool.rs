@@ -10,6 +10,7 @@ use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 
 use super::super::ast::{ImportEntry, IndexedSymbol, RefSite};
+use super::super::ast_arena::{ArenaImport, ArenaRef, ArenaSymbol, CompactAstAnalysis};
 use super::super::symbols::{SymbolDef, SymbolKind};
 use super::CallGraph;
 use super::table::FileId;
@@ -215,6 +216,17 @@ impl SymPool {
         }
     }
 
+    pub(super) fn compact_arena_symbol(&mut self, arena: &CompactAstAnalysis, s: &ArenaSymbol) -> CompactSymbol {
+        CompactSymbol {
+            name: self.intern(arena.str(s.name)),
+            kind: s.kind,
+            start_line: to_u32(s.start_line),
+            end_line: to_u32(s.end_line),
+            container: arena.opt_str(s.container).map(|c| self.intern(c)),
+            is_test: s.is_test,
+        }
+    }
+
     pub(super) fn compact_import(&mut self, i: &ImportEntry) -> CompactImport {
         CompactImport {
             local_name: self.intern(&i.local_name),
@@ -225,26 +237,70 @@ impl SymPool {
         }
     }
 
+    pub(super) fn compact_arena_import(&mut self, arena: &CompactAstAnalysis, i: &ArenaImport) -> CompactImport {
+        CompactImport {
+            local_name: self.intern(arena.str(i.local_name)),
+            imported_name: self.intern(arena.str(i.imported_name)),
+            module_path: self.intern(arena.str(i.module_path)),
+            line: to_u32(i.line),
+            is_reexport: i.is_reexport,
+        }
+    }
+
     pub(super) fn compact_ref(&mut self, r: &RefSite) -> CompactRef {
-        let enclosing_idx = r.enclosing_symbol.map(|i| {
+        self.pack_ref(
+            &r.target_name,
+            r.receiver.as_deref(),
+            r.enclosing_symbol,
+            r.line,
+            r.is_call,
+            r.is_in_test,
+            r.is_implements,
+        )
+    }
+
+    pub(super) fn compact_arena_ref(&mut self, arena: &CompactAstAnalysis, r: &ArenaRef) -> CompactRef {
+        self.pack_ref(
+            arena.str(r.target_name),
+            arena.opt_str(r.receiver),
+            r.enclosing(),
+            r.line,
+            r.is_call(),
+            r.is_in_test(),
+            r.is_implements(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_ref(
+        &mut self,
+        target_name: &str,
+        receiver: Option<&str>,
+        enclosing_symbol: Option<usize>,
+        line: usize,
+        is_call: bool,
+        is_in_test: bool,
+        is_implements: bool,
+    ) -> CompactRef {
+        let enclosing_idx = enclosing_symbol.map(|i| {
             let v = to_u32(i);
             debug_assert_ne!(v, u32::MAX, "enclosing index must not collide with the None sentinel");
             assert_ne!(v, u32::MAX, "enclosing index must not collide with the None sentinel");
             v
         }).unwrap_or(u32::MAX);
-        let mut line_and_flags = to_u32(r.line) & REF_LINE_MASK;
-        if r.is_call {
+        let mut line_and_flags = to_u32(line) & REF_LINE_MASK;
+        if is_call {
             line_and_flags |= 1u32 << 31;
         }
-        if r.is_in_test {
+        if is_in_test {
             line_and_flags |= 1u32 << 30;
         }
-        if r.is_implements {
+        if is_implements {
             line_and_flags |= 1u32 << 29;
         }
         CompactRef {
-            target_name: self.intern(&r.target_name),
-            receiver: r.receiver.as_deref().map(|x| self.intern(x)),
+            target_name: self.intern(target_name),
+            receiver: receiver.map(|x| self.intern(x)),
             enclosing_idx,
             line_and_flags,
         }

@@ -215,6 +215,9 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
             if offset > MAX_ADDRESS {
                 return Err("trigram postings past 31 bits");
             }
+            if docs.len() > META_DF_MASK as usize {
+                return Err("trigram df past 30 bits");
+            }
             let start = out.len();
             out.resize(start + order.len().div_ceil(8), 0);
             for &doc in &docs {
@@ -223,6 +226,17 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
             FLAG_BITSET | ((offset as u64) << 32) | docs.len() as u64
         } else if let [doc] = docs.as_slice() {
             META_INLINE | (u64::from(*doc) << 32) | 1
+        } else if docs.len() >= bp128::BP128_BLOCK_SIZE {
+            let offset = out.len() - postings;
+            if offset > MAX_ADDRESS {
+                return Err("trigram postings past 31 bits");
+            }
+            if docs.len() > META_DF_MASK as usize {
+                return Err("trigram df past 30 bits");
+            }
+            let meta = FLAG_BP128 | ((offset as u64) << 32) | docs.len() as u64;
+            bp128::encode_doc_list(&docs, &mut out)?;
+            meta
         } else {
             let offset = out.len() - postings;
             if offset > MAX_ADDRESS {
@@ -382,6 +396,17 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
             let meta = match pairs.as_slice() {
                 [] => continue,
                 [(doc, tf)] => META_INLINE | (u64::from(*doc) << 32) | u64::from(*tf),
+                many if many.len() >= bp128::BP128_BLOCK_SIZE => {
+                    if postings.len() > MAX_ADDRESS {
+                        return Err("postings past 31 bits");
+                    }
+                    if many.len() > META_DF_MASK as usize {
+                        return Err("posting df past 30 bits");
+                    }
+                    let meta = FLAG_BP128 | ((postings.len() as u64) << 32) | many.len() as u64;
+                    bp128::encode_field_list(many, &mut postings)?;
+                    meta
+                }
                 many => {
                     if postings.len() > MAX_ADDRESS {
                         return Err("postings past 31 bits");
