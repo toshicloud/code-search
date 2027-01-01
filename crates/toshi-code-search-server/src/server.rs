@@ -505,6 +505,41 @@ impl Server {
     }
 }
 
+/// Run one CLI request on this thread without a transport, queue or worker pool.
+pub(crate) fn run_once(request: Request) -> Response {
+    let Request { id, method, params } = request;
+    let run = || -> Result<Response, Response> {
+        match method.as_str() {
+            "search" => {
+                let server = Server::new(ServeMode::Stdio, 1, None);
+                Ok(search(
+                    &server.cache,
+                    &server.freshness,
+                    id,
+                    decode(id, params)?,
+                    &AtomicBool::new(false),
+                ))
+            }
+            "git_snapshot" => Ok(handle_git_snapshot(id, decode(id, params)?)),
+            "prewarm" => {
+                let params: PrewarmParams = decode(id, params)?;
+                let policy = params.sandbox.ok_or_else(|| {
+                    Response::error(id, "invalid_argument", "missing read policy")
+                })?;
+                disk::code_search_prewarm::prewarm_once(&params.cwd, policy)
+                    .map_err(|error| Response::error(id, "unavailable", error))?;
+                Ok(Response::success(id, json!({"ok": true})))
+            }
+            _ => Err(Response::error(
+                id,
+                "unavailable",
+                "ping requires a running daemon",
+            )),
+        }
+    };
+    run().unwrap_or_else(std::convert::identity)
+}
+
 fn handle_git_snapshot(id: u64, params: GitSnapshotParams) -> Response {
     let policy = params.sandbox.map(|wire| {
         // A folder that can't be resolved is reported by the snapshot itself.

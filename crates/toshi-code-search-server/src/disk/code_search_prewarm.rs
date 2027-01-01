@@ -24,7 +24,6 @@ mod pool;
 mod reaper;
 
 pub(crate) use guard::*;
-pub(crate) use reaper::release_allocator_memory;
 use pool::SharedWorkspacePool;
 pub(in crate::disk) use pool::resolve_existing_prefix;
 pub use pool::{
@@ -34,6 +33,7 @@ pub use pool::{
     pool_max_bytes_from_env,
 };
 pub(crate) use pool::{PoolKey, shared_prewarm_coordinator};
+pub(crate) use reaper::release_allocator_memory;
 pub(crate) use reaper::*;
 
 /// The most files a pre-warm walk indexes; past it the walk is dropped, not installed.
@@ -221,7 +221,6 @@ impl SessionPrewarmer {
             .clear();
     }
 
-    #[cfg(test)]
     pub(crate) fn wait_idle(&self) {
         let mut state = self
             .runner
@@ -397,7 +396,9 @@ impl RuntimeSingletons {
         let capacity = self.effective_pool_capacity();
         before_publish();
         let max_bytes = pool_max_bytes_from_env();
-        let pool = Arc::new(SharedWorkspacePool::with_capacity_and_max_bytes(capacity, max_bytes));
+        let pool = Arc::new(SharedWorkspacePool::with_capacity_and_max_bytes(
+            capacity, max_bytes,
+        ));
         self.pool.get_or_init(|| pool)
     }
 
@@ -498,6 +499,19 @@ pub(crate) fn shared_pool() -> &'static Arc<SharedWorkspacePool> {
 
 fn session_prewarmer() -> &'static Arc<SessionPrewarmer> {
     RUNTIME.session_prewarmer()
+}
+
+/// A one-shot process must finish its explicit walk before exiting. Automatic
+/// background walks remain restricted to daemon processes.
+pub(crate) fn prewarm_once(cwd: &str, policy: SandboxReadPolicyWire) -> Result<(), String> {
+    let worker = session_prewarmer();
+    match worker.enqueue_scoped(cwd, policy) {
+        EnqueueOutcome::Queued | EnqueueOutcome::SkippedDuplicate => {
+            worker.wait_idle();
+            Ok(())
+        }
+        outcome => Err(format!("cannot start prewarm: {outcome:?}")),
+    }
 }
 
 pub(super) fn is_global_prewarmer(prewarmer: &Arc<SessionPrewarmer>) -> bool {
