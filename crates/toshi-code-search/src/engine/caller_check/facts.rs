@@ -75,39 +75,46 @@ pub(in crate::engine) fn extract(
     let mut pool = Pool::default();
     let mut sigs = Vec::new();
     let mut sites = Vec::new();
-    let mut stack = vec![(tree.root_node(), 0, file_test, true)];
+    let mut scopes = set_aside::scope::Scopes::default();
+    struct Ancestor<'t> {
+        node: Node<'t>,
+        scope: set_aside::scope::Frame,
+        enclosing: usize,
+        test: bool,
+        visible: bool,
+        rewritten: bool,
+        import: bool,
+        name_id: Option<usize>,
+        implicit_name: Option<String>,
+    }
+    let mut stack: Vec<Ancestor<'_>> = Vec::new();
     let mut cursor = tree.walk();
-    let mut children = Vec::new();
     let (mut prev_byte, mut prev_line, mut prev_enc) = (0, 0, 0);
     let mut next_sym = 0;
-    // Large source files can have thousands of siblings. Never rescan a
-    // shared ancestor's attributes (or decorators) for each identifier.
-    let mut attrs = HashMap::new();
-    let mut ancestors = Vec::new();
-    let mut rewritten = |node: Node<'_>| {
-        let mut current = Some(node);
-        let mut found = false;
-        while let Some(n) = current {
-            if let Some(&known) = attrs.get(&n.id()) {
-                found = known;
-                break;
-            }
-            ancestors.push((n.id(), set_aside::rewrites_node(ctx, n)));
-            current = n.parent();
-        }
-        while let Some((id, local)) = ancestors.pop() {
-            found |= local;
-            attrs.insert(id, found);
-        }
-        found
-    };
-    while let Some((node, mut enclosing, mut test, visible)) = stack.pop() {
+    'walk: loop {
+        let node = cursor.node();
         let kind = node.kind();
         if MACRO_KINDS.contains(&kind) {
             return vec![MACRO];
         }
+        let outer = stack.last();
+        let parent = outer.map(|a| a.node);
+        let scope = scopes.enter(
+            ctx,
+            node,
+            parent,
+            outer.map(|a| a.scope).unwrap_or_default(),
+        );
+        let mut enclosing = outer.map_or(0, |a| a.enclosing);
+        let mut test = outer.map_or(file_test, |a| a.test);
+        let visible = outer.is_none_or(|a| a.visible);
+        let import = outer.is_some_and(|a| a.import);
+        let rewritten =
+            outer.is_some_and(|a| a.rewritten) || set_aside::scope::rewrites_children(ctx, node);
         let line = start_line(node);
-        let parent = node.parent().map_or("", |n| n.kind());
+        let parent = parent.map_or("", |n| n.kind());
+        let mut name_id = None;
+        let mut implicit_name = None;
         if let Some(def) = ast_langs::definition(ctx, node, parent) {
             if let Some(sym) = symbols.get(next_sym)
                 && sym.def.start_line == line
@@ -122,7 +129,7 @@ pub(in crate::engine) fn extract(
                 push_varint(&mut sigs, pool.id(&def.name));
                 put(&mut sigs, line);
                 put(&mut sigs, node.end_position().row + 1 - line);
-                if rewritten(node) {
+                if rewritten {
                     sigs.extend_from_slice(&[0, 0]);
                 } else {
                     let free = set_aside::clean_signature(ctx, node, None);
@@ -134,6 +141,10 @@ pub(in crate::engine) fn extract(
                     };
                     put_signature(&mut sigs, method);
                 }
+            }
+            name_id = def.name_id;
+            if name_id.is_none() {
+                implicit_name = Some(def.name);
             }
         }
         let visible =
@@ -153,20 +164,26 @@ pub(in crate::engine) fn extract(
             if kind == "type_identifier" {
                 flags |= TYPE;
             }
-            if has_ancestor(node, IMPORT_KINDS) {
+            if import {
                 flags |= IMPORT;
             }
-            if defines_other(ctx, node) {
+            if stack
+                .iter()
+                .rev()
+                .take(3)
+                .any(|a| a.name_id == Some(node.id()))
+                || outer.and_then(|a| a.implicit_name.as_deref()) == Some(ctx.text(node))
+            {
                 flags |= DEF;
             }
-            if set_aside::is_local_binding_decl(ctx, node) {
+            if scopes.local(ctx, node) {
                 flags |= LOCAL;
             }
             let facts = if flags & (IMPORT | DEF) == 0 {
-                if rewritten(node) {
+                if rewritten {
                     CallFacts::rewritten()
                 } else {
-                    CallFacts::clean(ctx, node, expr, &access, call)
+                    scopes.facts(ctx, node, expr, &access, call, scope)
                 }
             } else {
                 CallFacts::default()
@@ -207,16 +224,35 @@ pub(in crate::engine) fn extract(
             }
             (prev_byte, prev_line, prev_enc) = (node.start_byte(), line, enclosing);
         }
-        cursor.reset(node);
+        stack.push(Ancestor {
+            node,
+            scope,
+            enclosing,
+            test,
+            visible,
+            rewritten,
+            import: import || IMPORT_KINDS.contains(&kind),
+            name_id,
+            implicit_name,
+        });
         if cursor.goto_first_child() {
-            loop {
-                children.push((cursor.node(), enclosing, test, visible));
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+            continue;
+        }
+        loop {
+            let finished = stack.pop().unwrap();
+            scopes.leave(
+                ctx,
+                finished.node,
+                stack.last().map(|a| a.node),
+                finished.scope,
+            );
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
             }
         }
-        stack.extend(children.drain(..).rev());
     }
     let mut out = Vec::with_capacity(16 + pool.bytes.len() + sigs.len() + sites.len());
     out.push(CLEAN);
@@ -248,7 +284,11 @@ impl<'a> Reader<'a> {
     }
 
     fn name(&mut self, pool: &'a [u8]) -> Option<&'a str> {
-        let at = self.word()?.checked_sub(1)?;
+        Self::resolve(pool, self.word()? as u32)
+    }
+
+    fn resolve(pool: &'a [u8], id: u32) -> Option<&'a str> {
+        let at = (id as usize).checked_sub(1)?;
         std::str::from_utf8(Reader(pool.get(at..)?).slice()?).ok()
     }
 
@@ -337,17 +377,51 @@ impl<'a> File<'a> {
         found.unwrap_or_default()
     }
 
-    fn visit(self, mut visit: impl FnMut(Site<'a>)) -> Option<()> {
+    fn visit(self, visit: impl FnMut(Site<'a>)) -> Option<()> {
+        self.visit_ids(|_| true, visit)
+    }
+
+    fn visit_targets(self, targets: &[&str], visit: impl FnMut(Site<'a>)) -> Option<()> {
+        // IDs are offsets, not ordinals. Compare bytes once per distinct spelling.
+        let mut pool = Reader(self.pool);
+        let mut ids = Vec::new();
+        while !pool.0.is_empty() {
+            let id = (self.pool.len() - pool.0.len() + 1) as u32;
+            let name = pool.slice()?;
+            if targets.iter().any(|t| t.as_bytes() == name) {
+                ids.push(id);
+            }
+        }
+        match ids.as_slice() {
+            [] => Some(()),
+            [only] => self.visit_ids(|id| id == *only, visit),
+            _ => self.visit_ids(|id| ids.contains(&id), visit),
+        }
+    }
+
+    fn visit_ids(
+        self,
+        matches: impl Fn(u32) -> bool,
+        mut visit: impl FnMut(Site<'a>),
+    ) -> Option<()> {
         let mut r = self.sites;
         let (mut byte, mut line) = (0usize, 0usize);
         while !r.0.is_empty() {
-            let name = r.name(self.pool)?;
+            let name_id = r.word()? as u32;
             byte = byte.checked_add(r.word()?)?;
             line = line.checked_add(r.word()?)?;
             let flags = r.word()? as u32;
             if flags >= 2 * ENCLOSING || flags & 3 == 3 || line == 0 {
                 return None;
             }
+            if !matches(name_id) {
+                // Both coordinates are deltas; the optional fields are absolute.
+                for _ in 0..(flags & (QUALIFIED | ARGS | ENCLOSING)).count_ones() {
+                    r.word()?;
+                }
+                continue;
+            }
+            let name = Reader::resolve(self.pool, name_id)?;
             let qualifier = if flags & QUALIFIED != 0 {
                 Some(r.name(self.pool)?)
             } else {
@@ -381,12 +455,10 @@ impl<'a> File<'a> {
         group: &[Census<'_>],
         reports: &mut [FileScan],
     ) {
-        let mut open = vec![BTreeMap::new(); group.len()];
-        self.visit(|site| {
-            if !targets.contains(&site.name) {
-                return;
-            }
-            for ((c, sites), report) in group.iter().zip(&mut open).zip(&mut *reports) {
+        let mut open = None;
+        self.visit_targets(targets, |site| {
+            let open = open.get_or_insert_with(|| vec![BTreeMap::new(); group.len()]);
+            for ((c, sites), report) in group.iter().zip(open).zip(&mut *reports) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = sites.entry(site.line) {
                     match site.classify(c, lang, path) {
                         MentionStatus::Accounted => {}
@@ -398,6 +470,7 @@ impl<'a> File<'a> {
                 }
             }
         });
+        let Some(open) = open else { return };
         for (sites, report) in open.into_iter().zip(reports) {
             for (line, reason) in sites {
                 report.open(line, reason);

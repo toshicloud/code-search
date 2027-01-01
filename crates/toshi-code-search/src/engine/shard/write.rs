@@ -123,23 +123,34 @@ pub(crate) fn encode_shard<'a>(
     let fields = fields_section(input, &base_of, &old_to_new)?;
     drop(old_to_new);
     let terms = terms_section(&canon_terms)?;
-    let paths = paths_section(&order)?;
-    let (docs, symbols, content) = doc_sections(&order, external_content)?;
+    let paths = strings_section(order.iter().map(|doc| doc.path))?;
+    let mut records = DocSections {
+        docs: Vec::with_capacity(order.len() * DOC_RECORD_LEN),
+        external_content,
+        ..Default::default()
+    };
+    for doc in &order {
+        records.append(doc)?;
+    }
+    let (docs, symbols, content) = records.finish()?;
     let mentions = mentions_section(&order, facts)?;
     let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges, mentions];
     Ok(EncodedShard::new(order.len() as u32, sections.map(Section::from)))
 }
 
-pub(super) fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> &'a [u8]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn mention_blob<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
+    if bytes.is_empty() && super::super::sfc::is_sfc_path(path) {
+        &[super::super::caller_check::facts::SFC]
+    } else {
+        bytes
+    }
+}
+
+fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> &'a [u8]) -> Result<Vec<u8>, &'static str> {
     let mut mentions = vec![0; (order.len() + 1) * 4];
     let start = mentions.len();
     for (i, doc) in order.iter().enumerate() {
-        let bytes = facts(doc.doc_id);
-        if bytes.is_empty() && super::super::sfc::is_sfc_path(doc.path) {
-            mentions.push(super::super::caller_check::facts::SFC);
-        } else {
-            mentions.extend_from_slice(bytes);
-        }
+        mentions.extend_from_slice(mention_blob(doc.path, facts(doc.doc_id)));
         let end = to_u32(mentions.len() - start, "mentions past u32")?;
         mentions[i*4+4..i*4+8].copy_from_slice(&end.to_le_bytes());
     }
@@ -344,10 +355,8 @@ pub(super) fn field_header(total_tokens: usize, doc_count: usize, entry_count: u
 }
 
 /// `offsets: [u32; N + 1]` then the strings, back to back.
-fn strings_section<'a>(strings: impl ExactSizeIterator<Item = &'a str>, prefix: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let count = strings.len();
-    let mut offsets = Vec::with_capacity(prefix.len() + 4 * (count + 1));
-    offsets.extend_from_slice(prefix);
+pub(super) fn strings_section<'a>(strings: impl ExactSizeIterator<Item = &'a str>) -> Result<Vec<u8>, &'static str> {
+    let mut offsets = Vec::with_capacity(4 * (strings.len() + 1));
     offsets.extend_from_slice(&0u32.to_le_bytes());
     let mut buf = Vec::new();
     for text in strings {
@@ -357,22 +366,28 @@ fn strings_section<'a>(strings: impl ExactSizeIterator<Item = &'a str>, prefix: 
     Ok([offsets, buf].concat())
 }
 
-pub(super) fn paths_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static str> {
-    strings_section(order.iter().map(|doc| doc.path), &[])
+/// Accumulate v13 records in base id order. Cold builds can release each
+/// document as soon as its record and fallback symbols have been copied.
+#[derive(Default)]
+pub(super) struct DocSections {
+    docs: Vec<u8>,
+    custom_hashes: Vec<u8>,
+    records: Vec<u8>,
+    names: Vec<u8>,
+    sym_count: usize,
+    content: Vec<u8>,
+    external_content: bool,
 }
 
-/// The bodies of [`SEC_DOCS`], [`SEC_FALLBACK_SYMS`] and [`SEC_CONTENT`].
-type DocSections = (Vec<u8>, Vec<u8>, Vec<u8>);
+type DocBodies = (Vec<u8>, Vec<u8>, Vec<u8>);
 
-/// [`SEC_DOCS`], [`SEC_FALLBACK_SYMS`] and [`SEC_CONTENT`], over the docs in base id order.
-pub(super) fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool) -> Result<DocSections, &'static str> {
-    let mut docs = Vec::with_capacity(order.len() * DOC_RECORD_LEN);
-    let mut custom_hashes = Vec::new();
-    let mut records = Vec::new();
-    let mut names = Vec::new();
-    let mut sym_count = 0usize;
-    let mut content = Vec::new();
-    for doc in order {
+impl DocSections {
+    pub(super) fn external() -> Self {
+        Self { external_content: true, ..Default::default() }
+    }
+
+    pub(super) fn append(&mut self, doc: &ShardDocInput<'_>) -> Result<(), &'static str> {
+        let Self { docs, custom_hashes, records, names, sym_count, content, .. } = self;
         let mut flags = 0u32;
         let mut digest = [0; 32];
         if doc.sha256_ascii.is_some_and(|text| text.len() > MAX_CUSTOM_HASH_LEN || text.as_bytes().contains(&0)) {
@@ -392,7 +407,7 @@ pub(super) fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool)
         flags |= if doc.body_truncated { FLAG_BODY_TRUNCATED } else { 0 };
         flags |= if doc.class.generated { FLAG_IS_GENERATED } else { 0 };
         flags |= if doc.class.fixture { FLAG_IS_FIXTURE } else { 0 };
-        let (content_off, content_len) = if external_content && doc.sha256.is_some() {
+        let (content_off, content_len) = if self.external_content && doc.sha256.is_some() {
             flags |= FLAG_CONTENT_EXTERNAL;
             (0, 0)
         } else {
@@ -422,7 +437,7 @@ pub(super) fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool)
         for len in doc.field_lens {
             docs.extend_from_slice(&to_u32(len, "field length past u32")?.to_le_bytes());
         }
-        docs.extend_from_slice(&to_u32(sym_count, "too many symbols")?.to_le_bytes());
+        docs.extend_from_slice(&to_u32(*sym_count, "too many symbols")?.to_le_bytes());
         docs.extend_from_slice(&to_u32(doc.fallback_symbols.len(), "too many symbols")?.to_le_bytes());
         docs.extend_from_slice(&flags.to_le_bytes());
 
@@ -436,17 +451,21 @@ pub(super) fn doc_sections(order: &[&ShardDocInput<'_>], external_content: bool)
             records.extend_from_slice(&(sym.end_line as u64).to_le_bytes());
             names.extend_from_slice(sym.name.as_bytes());
         }
-        sym_count += doc.fallback_symbols.len();
+        *sym_count += doc.fallback_symbols.len();
+        Ok(())
     }
-    docs.extend_from_slice(&custom_hashes);
-    let mut symbols = Vec::with_capacity(8 + records.len() + names.len());
-    symbols.extend_from_slice(&to_u32(sym_count, "too many symbols")?.to_le_bytes());
-    symbols.extend_from_slice(&to_u32(names.len(), "symbol names past u32")?.to_le_bytes());
-    symbols.extend_from_slice(&records);
-    symbols.extend_from_slice(&names);
-    Ok((docs, symbols, content))
-}
 
+    pub(super) fn finish(self) -> Result<DocBodies, &'static str> {
+        let Self { mut docs, custom_hashes, records, names, sym_count, content, .. } = self;
+        docs.extend_from_slice(&custom_hashes);
+        let mut symbols = Vec::with_capacity(8 + records.len() + names.len());
+        symbols.extend_from_slice(&to_u32(sym_count, "too many symbols")?.to_le_bytes());
+        symbols.extend_from_slice(&to_u32(names.len(), "symbol names past u32")?.to_le_bytes());
+        symbols.extend_from_slice(&records);
+        symbols.extend_from_slice(&names);
+        Ok((docs, symbols, content))
+    }
+}
 
 /// [`SEC_FIELDS`]: the five headers, then each field's entries and postings, its docs named by base id.
 fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_new: &[u32]) -> Result<Vec<u8>, &'static str> {

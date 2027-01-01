@@ -10,19 +10,21 @@ use std::io;
 use std::sync::Arc;
 
 use super::super::{
-    CodeSearchIndex, CompressedContent, IndexedDoc, PrecomputedTrigrams, PreparedDoc, graph,
-    overlay,
+    CodeSearchIndex, CompressedContent, PrecomputedTrigrams, PreparedDoc, graph, overlay,
 };
 use super::content_cache::ExternalContent;
 use super::{EncodedShard, FIELD_COUNT, ImmutableShard, MAX_ADDRESS, graph_write, write};
 use crate::shard_store::IndexShardStore;
-use runs::{Field, Runs, Trigram};
+use runs::{Field, Runs, Spill, Trigram};
 
 /// Accepts prepared documents in strictly increasing relative-path order.
 /// Discard the builder on any error. No output is published until finish.
 pub struct ColdShardBuilder {
     store: Arc<dyn IndexShardStore>,
-    docs: Vec<IndexedDoc>,
+    files: Vec<(String, [u8; 32])>,
+    records: write::DocSections,
+    mentions: Spill,
+    mention_lengths: Vec<u32>,
     graph: graph::CallGraph,
     fields: Runs<Field>,
     stats: [(usize, usize); FIELD_COUNT],
@@ -35,10 +37,13 @@ impl ColdShardBuilder {
     /// and fixed-width trigram rows. Return None for non-spilling stores.
     pub fn new(store: Arc<dyn IndexShardStore>, budget: usize) -> Option<Self> {
         store.content_backing()?;
-        store.create_scratch_file()?;
+        let mentions = Spill::new(store.as_ref()).ok()?;
         Some(Self {
             store,
-            docs: Vec::new(),
+            files: Vec::new(),
+            records: write::DocSections::external(),
+            mentions,
+            mention_lengths: Vec::new(),
             graph: graph::CallGraph::default(),
             fields: Runs::new(budget / 2),
             stats: [(0, 0); FIELD_COUNT],
@@ -49,9 +54,7 @@ impl ColdShardBuilder {
 
     /// Canonical input for the store's content-addressed key.
     pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, [u8; 32])> {
-        self.docs
-            .iter()
-            .map(|d| (d.path.as_str(), d.sha256.expect("checked at ingestion")))
+        self.files.iter().map(|(path, sha)| (path.as_str(), *sha))
     }
 
     /// Consume one document, releasing its forward postings immediately.
@@ -66,20 +69,27 @@ impl ColdShardBuilder {
             analysis,
         } = prepared;
         if doc.sha256.is_none()
-            || self.docs.len() >= MAX_ADDRESS
-            || self.docs.last().is_some_and(|last| last.path >= doc.path)
+            || self.files.len() >= MAX_ADDRESS
+            || self.files.last().is_some_and(|(path, _)| path >= &doc.path)
         {
             return Err(io::Error::other(
                 "expected sorted unique paths with SHA-256",
             ));
         }
         let store = self.store.as_ref();
-        let id = self.docs.len() as u32;
+        let id = self.files.len() as u32;
         doc.attach_graph(&mut self.graph, analysis);
         doc.content = CompressedContent::External {
             raw_len: doc.content.raw_len(),
         };
-        let lengths = doc.shard_input(id).field_lens;
+        let input = doc.shard_input(id);
+        self.records.append(&input).map_err(io::Error::other)?;
+        let lengths = input.field_lens;
+        let blob = write::mention_blob(&doc.path, &doc.mentions);
+        self.mentions.append(blob)?;
+        self.mention_lengths
+            .push(u32::try_from(blob.len()).map_err(io::Error::other)?);
+        drop(doc.mentions);
         let maps = [
             prod_symbol_terms,
             test_symbol_terms,
@@ -106,33 +116,37 @@ impl ColdShardBuilder {
             }
             _ => self.unindexed[id as usize / 64] |= 1 << (id % 64),
         }
-        self.docs.push(doc);
+        self.files
+            .push((doc.path, doc.sha256.expect("checked at ingestion")));
         Ok(())
     }
 
     fn encode(mut self) -> io::Result<EncodedShard> {
         let store = self.store.as_ref();
-        let count = self.docs.len();
+        let count = self.files.len();
         self.fields.flush(store)?;
         self.trigrams.flush(store)?;
 
-        // Keep the graph sort peak separate from both runs and merge readers.
-        let graph = encode_graph(self.graph, &self.docs).map_err(io::Error::other)?;
-        let inputs: Vec<_> = self
-            .docs
-            .iter()
-            .enumerate()
-            .map(|(i, doc)| doc.shard_input(i as u32))
-            .collect();
-        let order: Vec<_> = inputs.iter().collect();
-        let paths = write::paths_section(&order).map_err(io::Error::other)?;
-        let (docs, symbols, content) =
-            write::doc_sections(&order, true).map_err(io::Error::other)?;
-        let mentions = write::mentions_section(&order, |id| &self.docs[id as usize].mentions)
+        // Keep only the v13 offset table resident; emit the scratch body
+        // directly after it without materializing the concatenated blobs.
+        let mut offsets = Vec::with_capacity((count + 1) * 4);
+        let mut end = 0u32;
+        offsets.extend_from_slice(&end.to_le_bytes());
+        for len in self.mention_lengths {
+            end = end
+                .checked_add(len)
+                .ok_or_else(|| io::Error::other("mentions past u32"))?;
+            offsets.extend_from_slice(&end.to_le_bytes());
+        }
+        let mut mentions = write::Section::from(offsets);
+        mentions.push(self.mentions.part(store)?);
+
+        // Move paths into the graph lookup rather than cloning every string.
+        // The graph and lookup both drop before opening the merge readers.
+        let paths = write::strings_section(self.files.iter().map(|(path, _)| path.as_str()))
             .map_err(io::Error::other)?;
-        drop(order);
-        drop(inputs);
-        drop(self.docs);
+        let graph = encode_graph(self.graph, self.files).map_err(io::Error::other)?;
+        let (docs, symbols, content) = self.records.finish().map_err(io::Error::other)?;
         let (terms, fields) = merge::fields(store, self.fields.merge(store)?, count, self.stats)?;
         let trigrams = merge::trigrams(store, self.trigrams.merge(store)?, count, self.unindexed)?;
         Ok(EncodedShard::new(
@@ -147,14 +161,14 @@ impl ColdShardBuilder {
                 graph.into(),
                 trigrams,
                 Default::default(),
-                mentions.into(),
+                mentions,
             ],
         ))
     }
 
     /// Publish atomically and install the verified base into an empty index.
     pub fn finish(self, index: &mut CodeSearchIndex, key: &str, root: &str) -> io::Result<()> {
-        let count = self.docs.len();
+        let count = self.files.len();
         if count == 0 || !index.is_empty() {
             return Err(io::Error::other(
                 "expected a nonempty build and empty destination",
@@ -179,15 +193,19 @@ impl ColdShardBuilder {
     }
 }
 
-fn encode_graph(graph: graph::CallGraph, docs: &[IndexedDoc]) -> Result<Vec<u8>, &'static str> {
+fn encode_graph(
+    graph: graph::CallGraph,
+    files: Vec<(String, [u8; 32])>,
+) -> Result<Vec<u8>, &'static str> {
+    let count = files.len();
     let names = Default::default();
-    let paths: HashMap<_, _> = docs
-        .iter()
+    let paths: HashMap<_, _> = files
+        .into_iter()
         .enumerate()
-        .map(|(id, d)| (d.path.clone(), id as u32))
+        .map(|(id, (path, _))| (path, id as u32))
         .collect();
     let view = graph::GraphView::with_names(None, &graph, &names);
     let input = view.shard_input(0, &paths).ok_or("missing graph path")?;
-    let ids = (0..docs.len() as u32).map(|id| (id, id)).collect();
-    graph_write::graph_section(&input, &ids, docs.len())
+    let ids = (0..count as u32).map(|id| (id, id)).collect();
+    graph_write::graph_section(&input, &ids, count)
 }
