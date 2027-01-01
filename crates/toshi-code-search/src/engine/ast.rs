@@ -28,6 +28,10 @@ const MAX_AST_BYTES: usize = 1_048_576;
 /// still bounding adversarial inputs.
 const PARSE_TIMEOUT_MICROS: u64 = 250_000;
 
+/// Files larger than this (`128 KiB`) drop the thread-local parser after parsing because
+/// `ts_parser_reset` retains high-water C buffers; only `ts_parser_delete` (via `Drop`) releases them.
+const LARGE_PARSE_DROP_BYTES: usize = 128 * 1024;
+
 thread_local! {
     /// This thread's parser for each language it has parsed, so the grammar is loaded once and not per file.
     static PARSERS: RefCell<HashMap<AstLang, Parser>> = RefCell::new(HashMap::new());
@@ -384,7 +388,12 @@ fn parse_with_pool(lang: AstLang, content: &str, timed_out: &mut bool) -> Option
                 Entry::Occupied(held) => held.into_mut(),
                 Entry::Vacant(slot) => slot.insert(new_parser(lang)?),
             };
-            parse_bounded(parser, content, timed_out)
+            let tree = parse_bounded(parser, content, timed_out);
+            if *timed_out || content.len() > LARGE_PARSE_DROP_BYTES {
+                // `ts_parser_reset` keeps high-water C arenas; removing drops the parser (`ts_parser_delete`).
+                pool.remove(&lang);
+            }
+            tree
         }
         Err(_) => parse_bounded(&mut new_parser(lang)?, content, timed_out),
     })
@@ -803,3 +812,7 @@ pub(super) fn unquote(text: &str) -> &str {
 #[cfg(test)]
 #[path = "proto_wgsl_tests.rs"]
 mod proto_wgsl_tests;
+
+#[cfg(test)]
+#[path = "ast_tests.rs"]
+mod ast_tests;

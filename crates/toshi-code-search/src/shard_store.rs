@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use crate::engine::shard::ImmutableShard;
 
 /// One shard's bytes, shared and read-only: a heap buffer, or whatever mapping the host backs them with.
 pub type ShardBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -38,6 +40,23 @@ pub trait IndexShardStore: Send + Sync {
     /// Keep `bytes` under `key`, replacing what was there, and answer the shared bytes now kept; `None` where the
     /// store can't keep them.
     fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes>;
+
+    /// Load and open the shard kept under `key`.
+    ///
+    /// Stores that retain `Weak<ImmutableShard>` handles can override this so sibling worktrees
+    /// share inflated sections instead of re-inflating private buffers.
+    fn load_opened_shard(&self, key: &str) -> Option<Arc<ImmutableShard>> {
+        self.load_shard(key).and_then(ImmutableShard::open).map(Arc::new)
+    }
+
+    /// Persist `bytes` under `key` and return the freshly opened shard.
+    fn store_opened_shard(&self, key: &str, bytes: &[u8]) -> Option<Arc<ImmutableShard>> {
+        self.store_shard(key, bytes).and_then(ImmutableShard::open_fresh).map(Arc::new)
+    }
+
+    /// Optional hint allowing a store to retain a `Weak<ImmutableShard>` after storing raw bytes
+    /// via [`Self::store_shard`] and opening them after releasing unsealed index memory.
+    fn cache_opened_shard(&self, _key: &str, _shard: &Arc<ImmutableShard>) {}
 
     /// Stable repository lineage id for `workspace_root` (for example, hash of canonical git `commondir`),
     /// allowing linked worktrees of the same repository to share cached base shards.
@@ -70,6 +89,7 @@ pub trait IndexShardStore: Send + Sync {
 #[derive(Default)]
 pub struct InMemoryShardStore {
     shards: Mutex<HashMap<String, ShardBytes>>,
+    opened: Mutex<HashMap<String, Weak<ImmutableShard>>>,
     lineage_ids: Mutex<HashMap<String, String>>,
     repo_shards: Mutex<HashMap<String, Vec<String>>>,
     load_hits: AtomicUsize,
@@ -109,6 +129,7 @@ impl InMemoryShardStore {
     /// Drop every shard; the counters keep counting.
     pub fn clear(&self) {
         self.shards.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.opened.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -123,8 +144,39 @@ impl IndexShardStore for InMemoryShardStore {
     fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes> {
         let shared: ShardBytes = Arc::new(bytes.to_vec());
         self.shards.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_owned(), Arc::clone(&shared));
+        // Invalidate any previously cached opened shard for this key.
+        self.opened.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
         self.writes.fetch_add(1, Ordering::Relaxed);
         Some(shared)
+    }
+
+    fn load_opened_shard(&self, key: &str) -> Option<Arc<ImmutableShard>> {
+        let cached = self
+            .opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .and_then(Weak::upgrade);
+        if let Some(shard) = cached {
+            self.load_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(shard);
+        }
+        let shard = self.load_shard(key).and_then(ImmutableShard::open).map(Arc::new)?;
+        self.cache_opened_shard(key, &shard);
+        Some(shard)
+    }
+
+    fn store_opened_shard(&self, key: &str, bytes: &[u8]) -> Option<Arc<ImmutableShard>> {
+        let shard = self.store_shard(key, bytes).and_then(ImmutableShard::open_fresh).map(Arc::new)?;
+        self.cache_opened_shard(key, &shard);
+        Some(shard)
+    }
+
+    fn cache_opened_shard(&self, key: &str, shard: &Arc<ImmutableShard>) {
+        self.opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), Arc::downgrade(shard));
     }
 
     fn repo_lineage_id(&self, workspace_root: &str) -> Option<String> {
@@ -160,5 +212,58 @@ mod tests {
         store.clear();
         assert!(store.load_shard("a").is_none());
         assert_eq!(store.load_misses(), 2);
+    }
+
+    #[test]
+    fn in_memory_shard_store_shares_weak_opened_shards_and_invalidates_on_overwrite() {
+        use crate::engine::shard::{FIELD_COUNT, ShardDocInput, ShardFieldInput, ShardGraphInput, ShardInput, write_shard};
+        let input = ShardInput {
+            docs: vec![ShardDocInput {
+                doc_id: 0,
+                path: "src/lib.rs",
+                content: b"pub fn alpha() {}
+",
+                raw_len: 18,
+                content_deflated: false,
+                precomputed_trigrams: Some(None),
+                sha256: None,
+                sha256_ascii: None,
+                total_lines: 1,
+                field_lens: [0; FIELD_COUNT],
+                is_test_file: false,
+                body_truncated: false,
+                class: Default::default(),
+                fallback_symbols: &[],
+                fallback_symbol_is_test: &[],
+            }],
+            terms: vec!["alpha"],
+            fields: std::array::from_fn(|_| ShardFieldInput {
+                total_tokens: 0,
+                doc_count: 0,
+                postings: Vec::new(),
+            }),
+            graph: ShardGraphInput::default(),
+        };
+        let bytes = write_shard(&input).expect("write shard");
+        let store = InMemoryShardStore::new();
+
+        let first = store.store_opened_shard("k", &bytes).expect("store opened");
+        let second = store.load_opened_shard("k").expect("load opened");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.mapping_identity(), second.mapping_identity());
+        assert_eq!((store.load_hits(), store.load_misses(), store.writes()), (1, 0, 1));
+
+        // Overwriting the key invalidates the cached Weak handle.
+        let replaced = store.store_opened_shard("k", &bytes).expect("replace opened");
+        assert!(!Arc::ptr_eq(&first, &replaced));
+
+        // Dropping all live handles lets the Weak expire cleanly.
+        let weak = Arc::downgrade(&replaced);
+        drop(first);
+        drop(second);
+        drop(replaced);
+        assert!(weak.upgrade().is_none());
+        let reopened = store.load_opened_shard("k").expect("reopen after drop");
+        assert_eq!(reopened.doc_count(), 1);
     }
 }
