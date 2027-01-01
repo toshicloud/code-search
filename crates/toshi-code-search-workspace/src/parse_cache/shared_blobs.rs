@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::merkle::{MerkleManifest, is_valid_hex64};
 use crate::code_search::{
-    AstFileAnalysis, AstLang, ImportEntry, IndexedSymbol, RefSite, SymbolDef, SymbolKind,
-    is_c_header, is_test_path,
+    AstFileAnalysis, AstLang, CompactAstAnalysis, ImportEntry, IndexedSymbol, RefSite, SymbolDef,
+    SymbolKind, is_c_header, is_test_path,
 };
+use toshi_code_search::engine::ast_arena::CompactAstBuilder;
 
 /// The version of what a parse holds and how it is keyed; a blob of another version is never read.
 /// v5 marks the references that declare a supertype (`impl Trait for Type`, `implements`, `extends`).
@@ -202,12 +203,93 @@ impl ParsedFileBlob {
         })
     }
 
+    /// Decode a TPB1 frame directly into a flat arena with zero per-item `String` allocations.
+    pub fn decode_binary_compact(bytes: &[u8]) -> Option<(u32, CompactAstAnalysis)> {
+        if bytes.len() > MAX_BINARY_BYTES {
+            return None;
+        }
+        let (version, rest) = bytes
+            .strip_prefix(PARSED_BLOB_BINARY_MAGIC)?
+            .split_first_chunk()?;
+        let schema_version = u32::from_le_bytes(*version);
+        let mut input = BlobReader(rest);
+        let sym_count = input.count(5)?;
+        let mut builder = CompactAstBuilder::with_capacity(sym_count, 0, 0);
+        for _ in 0..sym_count {
+            let name = input.str_ref()?;
+            let kind = *SYMBOL_KINDS.get(usize::from(input.byte()?))?;
+            let start_line = input.uint()?;
+            let end_line = input.uint()?;
+            let flags = input.flags(0b11)?;
+            let container = if flags & 2 != 0 {
+                Some(input.str_ref()?)
+            } else {
+                None
+            };
+            if !builder.push_symbol(name, kind, start_line, end_line, container, flags & 1 != 0) {
+                return None;
+            }
+        }
+        let imp_count = input.count(5)?;
+        for _ in 0..imp_count {
+            let local_name = input.str_ref()?;
+            let imported_name = input.str_ref()?;
+            let module_path = input.str_ref()?;
+            let is_reexport = input.flags(1)? != 0;
+            let line = input.uint()?;
+            if !builder.push_import(local_name, imported_name, module_path, is_reexport, line) {
+                return None;
+            }
+        }
+        let ref_count = input.count(3)?;
+        for _ in 0..ref_count {
+            let target_name = input.str_ref()?;
+            let flags = input.flags(0b1_1111)?;
+            let receiver = if flags & 4 != 0 {
+                Some(input.str_ref()?)
+            } else {
+                None
+            };
+            let enclosing_symbol = if flags & 8 != 0 {
+                Some(input.uint()?)
+            } else {
+                None
+            };
+            let line = input.uint()?;
+            if !builder.push_ref(
+                target_name,
+                receiver,
+                enclosing_symbol,
+                line,
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 16 != 0,
+            ) {
+                return None;
+            }
+        }
+        input.0.is_empty().then(|| (schema_version, builder.finish()))
+    }
+
     /// Read either a TPB1 frame or a legacy JSON parse.
     pub fn decode_any(bytes: &[u8]) -> Option<Self> {
         if bytes.starts_with(PARSED_BLOB_BINARY_MAGIC) {
             Self::decode_binary(bytes)
         } else {
             serde_json::from_slice(bytes).ok()
+        }
+    }
+
+    /// Read either a TPB1 frame or a legacy JSON parse directly into a flat arena.
+    pub fn decode_any_compact(bytes: &[u8]) -> Option<(u32, CompactAstAnalysis)> {
+        if bytes.starts_with(PARSED_BLOB_BINARY_MAGIC) {
+            Self::decode_binary_compact(bytes)
+        } else {
+            let blob: Self = serde_json::from_slice(bytes).ok()?;
+            Some((
+                blob.schema_version,
+                CompactAstAnalysis::from_analysis(&blob.analysis),
+            ))
         }
     }
 }
@@ -264,7 +346,7 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 
 struct BlobReader<'a>(&'a [u8]);
 
-impl BlobReader<'_> {
+impl<'a> BlobReader<'a> {
     fn byte(&mut self) -> Option<u8> {
         let (&byte, rest) = self.0.split_first()?;
         self.0 = rest;
@@ -292,11 +374,23 @@ impl BlobReader<'_> {
         None
     }
 
-    fn string(&mut self) -> Option<String> {
+    fn str_ref(&mut self) -> Option<&'a str> {
         let len = self.uint()?;
         let (bytes, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
-        Some(std::str::from_utf8(bytes).ok()?.to_owned())
+        std::str::from_utf8(bytes).ok()
+    }
+
+    fn string(&mut self) -> Option<String> {
+        Some(self.str_ref()?.to_owned())
+    }
+
+    fn count(&mut self, min_bytes: usize) -> Option<usize> {
+        let count = self.uint()?;
+        if count > MAX_BINARY_ITEMS || count > self.0.len() / min_bytes {
+            return None;
+        }
+        Some(count)
     }
 
     fn items<T>(
@@ -304,10 +398,7 @@ impl BlobReader<'_> {
         min_bytes: usize,
         mut read: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Vec<T>> {
-        let count = self.uint()?;
-        if count > MAX_BINARY_ITEMS || count > self.0.len() / min_bytes {
-            return None;
-        }
+        let count = self.count(min_bytes)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(read(self)?);
@@ -321,6 +412,11 @@ impl BlobReader<'_> {
 pub trait ParseBlobStore: Send + Sync {
     /// The parse stored under `key`, if any, of the current schema.
     fn get_blob(&self, key: &BlobKey) -> Option<AstFileAnalysis>;
+    /// Like [`Self::get_blob`], returning a flat arena-backed analysis to avoid per-item `String` allocations.
+    fn get_compact_blob(&self, key: &BlobKey) -> Option<CompactAstAnalysis> {
+        self.get_blob(key)
+            .map(|analysis| CompactAstAnalysis::from_analysis(&analysis))
+    }
     /// Store `analysis` under `key`.
     fn put_blob(&self, key: &BlobKey, analysis: &AstFileAnalysis);
     /// The manifest last saved for `workspace_id`, if any.
@@ -819,5 +915,18 @@ mod tests {
         assert_eq!((store.memory().blob_count(), backing.blob_count()), (1, 1));
         store.clear_memory();
         assert_eq!((store.memory().blob_count(), backing.blob_count()), (0, 0));
+    }
+
+    #[test]
+    fn decode_binary_compact_matches_legacy_decode() {
+        let blob = sample();
+        let frame = blob.encode_binary();
+        let (version, compact) = ParsedFileBlob::decode_binary_compact(&frame).expect("compact decode");
+        assert_eq!(version, blob.schema_version);
+        assert_eq!(compact.to_analysis(), blob.analysis);
+        assert!(ParsedFileBlob::decode_binary_compact(&frame[..frame.len() - 1]).is_none());
+        let (json_ver, json_compact) = ParsedFileBlob::decode_any_compact(&serde_json::to_vec(&blob).unwrap()).expect("json compact");
+        assert_eq!(json_ver, blob.schema_version);
+        assert_eq!(json_compact.to_analysis(), blob.analysis);
     }
 }

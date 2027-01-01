@@ -300,6 +300,13 @@ impl WorkspaceCodeSearch {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(IndexStats, bool), String> {
         self.reset_empty();
+        if reopen
+            && let Some(store) = self.shard_store.as_ref()
+            && store.content_backing().is_some()
+        {
+            self.index
+                .set_external_content_store(store.as_ref(), &self.workspace_root);
+        }
         if is_cancelled() {
             return Err(WALK_CANCELLED.to_owned());
         }
@@ -662,6 +669,7 @@ impl WorkspaceCodeSearch {
             &mut walk.parse_pool,
             self.parse_cache.as_ref(),
             self.max_file_bytes,
+            self.index.has_external_content(),
             &to_parse,
             &mut walk.parse_timed_out,
         )?;

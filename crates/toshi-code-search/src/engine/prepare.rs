@@ -7,7 +7,8 @@ use crate::sha256::sha256_bytes;
 
 use super::compress::{self, CompressedContent, count_terms, field_terms};
 use super::shard::trigram::extract_doc_trigrams;
-use super::{DocClass, IndexedDoc, PrecomputedTrigrams, SymbolDef, SymbolKind, ast, ingest_guard, scoring};
+use super::ast_arena::CompactAstAnalysis;
+use super::{DocClass, IndexedDoc, PrecomputedTrigrams, SymbolDef, SymbolKind, ast, graph, ingest_guard, scoring};
 
 /// A file's index entry made without touching any [`super::CodeSearchIndex`], so the parse, tokens and hash can be made
 /// off any lock and committed by [`super::CodeSearchIndex::upsert_prepared`].
@@ -20,8 +21,8 @@ pub struct PreparedDoc {
     pub(super) path_terms: HashMap<String, u32>,
     pub(super) doc_header_terms: HashMap<String, u32>,
     pub(super) body_terms: HashMap<String, u32>,
-    /// The tree-sitter parse, for a language [`ast::AstLang`] names; on commit its symbols go to the call graph.
-    pub(super) analysis: Option<ast::AstFileAnalysis>,
+    /// The tree-sitter parse lowered into a per-file flat byte arena; on commit its symbols go to the call graph.
+    pub(super) analysis: Option<CompactAstAnalysis>,
 }
 
 impl PreparedDoc {
@@ -64,6 +65,31 @@ pub fn prepare_doc_with_sha256(
     sha256_hex: Option<&str>,
     max_file_bytes: usize,
 ) -> Option<PreparedDoc> {
+    let compact = analysis.map(|a| CompactAstAnalysis::from_analysis(&a));
+    prepare_doc_inner(path, content, compact, sha256_hex, max_file_bytes, false)
+}
+
+/// Like [`prepare_doc_with_sha256`], accepting a pre-compacted arena analysis and dropping `content`
+/// when external content backing holds the verified file bytes (preserving only raw length for shard metadata).
+pub fn prepare_doc_with_sha256_compact(
+    path: impl Into<String>,
+    content: Arc<str>,
+    analysis: Option<CompactAstAnalysis>,
+    sha256_hex: Option<&str>,
+    max_file_bytes: usize,
+    drop_content: bool,
+) -> Option<PreparedDoc> {
+    prepare_doc_inner(path, content, analysis, sha256_hex, max_file_bytes, drop_content)
+}
+
+fn prepare_doc_inner(
+    path: impl Into<String>,
+    content: Arc<str>,
+    analysis: Option<CompactAstAnalysis>,
+    sha256_hex: Option<&str>,
+    max_file_bytes: usize,
+    drop_content: bool,
+) -> Option<PreparedDoc> {
     let path = path.into();
     if ingest_guard::is_denied_secret_path(&path)
         || content.len() > max_file_bytes
@@ -75,11 +101,11 @@ pub fn prepare_doc_with_sha256(
     let analysis = if !ast::is_parseable_path(&path) {
         None
     } else if minified {
-        Some(ast::AstFileAnalysis::default())
+        Some(CompactAstAnalysis::default())
     } else {
         analysis.or_else(|| {
             let parsed = ast::analyze_file(&path, &content);
-            (!ast::last_parse_timed_out()).then_some(parsed)
+            (!ast::last_parse_timed_out()).then(|| CompactAstAnalysis::from_analysis(&parsed))
         })
     };
     let symbols = if analysis.is_some() || minified {
@@ -95,12 +121,12 @@ pub fn prepare_doc_with_sha256(
     let mut test_symbol_len = 0usize;
     let parsed = analysis
         .iter()
-        .flat_map(|a| a.symbols.iter().map(|s| (&s.def, s.is_test)));
-    for (sym, is_test) in parsed.chain(symbols.iter().map(|def| (def, is_test_file))) {
+        .flat_map(|a| a.symbols.iter().map(|s| (a.str(s.name), s.is_test)));
+    for (name, is_test) in parsed.chain(symbols.iter().map(|def| (def.name.as_str(), is_test_file))) {
         if is_test {
-            test_symbol_len += count_terms(&sym.name, &mut test_symbol_terms);
+            test_symbol_len += count_terms(name, &mut test_symbol_terms);
         } else {
-            prod_symbol_len += count_terms(&sym.name, &mut prod_symbol_terms);
+            prod_symbol_len += count_terms(name, &mut prod_symbol_terms);
         }
     }
 
@@ -134,10 +160,17 @@ pub fn prepare_doc_with_sha256(
         Some(keys) => PrecomputedTrigrams::Ready(keys),
         None => PrecomputedTrigrams::Unindexed,
     };
+    // Keep RAM content for JS/TS config candidates until `upsert_ts_config` reads it on commit,
+    // and for docs without a raw SHA-256 digest (which the shard writer always stores inline).
+    let stored_content = if drop_content && sha256.is_some() && !graph::is_ts_config_candidate(&path) {
+        CompressedContent::External { raw_len: content.len() }
+    } else {
+        CompressedContent::from_arc(content)
+    };
     let doc = IndexedDoc {
         trigrams,
         path,
-        content: CompressedContent::from_arc(content),
+        content: stored_content,
         body_truncated,
         sha256,
         sha256_str,

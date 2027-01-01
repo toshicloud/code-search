@@ -223,6 +223,19 @@ impl ParseBlobStore for DiskParseBlobStore {
         self.get_legacy_loose_blob(key, &canonical)
     }
 
+    fn get_compact_blob(
+        &self,
+        key: &BlobKey,
+    ) -> Option<crate::workspace::code_search::CompactAstAnalysis> {
+        let (canonical, hash) = key_hash_of(key)?;
+        if let Some(bytes) = self.packs.get(&self.root, hash) {
+            let (version, analysis) = ParsedFileBlob::decode_any_compact(&bytes)?;
+            return (version == PARSE_SCHEMA_VERSION).then_some(analysis);
+        }
+        self.get_legacy_loose_blob(key, &canonical)
+            .map(|a| crate::workspace::code_search::CompactAstAnalysis::from_analysis(&a))
+    }
+
     fn put_blob(&self, key: &BlobKey, analysis: &AstFileAnalysis) {
         let Some((_, hash)) = key_hash_of(key) else {
             return;

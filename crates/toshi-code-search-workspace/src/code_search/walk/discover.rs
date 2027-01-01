@@ -296,6 +296,7 @@ impl WorkspaceCodeSearch {
             &mut pool,
             self.parse_cache.as_ref(),
             self.max_file_bytes,
+            false,
             &files,
             &mut timed_out,
         )?;

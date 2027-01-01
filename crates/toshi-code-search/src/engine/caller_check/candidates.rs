@@ -89,8 +89,8 @@ impl<'a> CensusPath<'a> {
 }
 
 impl<'a> CensusDoc<'a> {
-    fn of(doc: DocRef<'a>) -> Self {
-        let (text, unreadable) = match doc.content_opt() {
+    fn of(index: &'a CodeSearchIndex, doc: DocRef<'a>) -> Self {
+        let (text, unreadable) = match index.doc_content(doc) {
             Some(text) => (text, false),
             None => (Cow::Borrowed(""), true),
         };
@@ -113,12 +113,13 @@ pub(super) struct CandidateRefs<'a> {
 
 /// Inflate independent chunks in parallel, preserving input order within and across chunks.
 fn inflate_docs<'a>(
+    index: &'a CodeSearchIndex,
     refs: &[(DocKey, DocRef<'a>)],
     keep: impl Fn(DocKey, &str) -> bool + Sync,
 ) -> Vec<CensusDoc<'a>> {
     let inflate = |chunk: &[(DocKey, DocRef<'a>)]| {
         chunk.iter().filter_map(|&(key, doc)| {
-            let doc = CensusDoc::of(doc);
+            let doc = CensusDoc::of(index, doc);
             (doc.unreadable || keep(key, &doc.text)).then_some(doc)
         }).collect::<Vec<_>>()
     };
@@ -206,7 +207,7 @@ impl CodeSearchIndex {
                 // Hash-like or overlong identifiers need not appear in the delta postings.
                 for (&id, doc) in &self.docs {
                     if allowed.contains(doc.path.as_str())
-                        && (doc.body_truncated || DocRef::Delta(doc).content().contains(name))
+                        && (doc.body_truncated || self.doc_content(DocRef::Delta(doc)).is_some_and(|c| c.contains(name)))
                     {
                         keys.insert(delta_key(id));
                     }
@@ -237,7 +238,7 @@ impl CodeSearchIndex {
         let CandidateRefs { refs, names, must_keep, all_allowed } = self.census_candidate_refs(path, symbol, reported, allowed);
         // Default imports need not spell "default" or have a plain local name.
         let can_prefilter = !all_allowed && !names.contains("default");
-        inflate_docs(&refs, |key, text| {
+        inflate_docs(self, &refs, |key, text| {
             !can_prefilter || must_keep.contains(&key) || names.iter().any(|n| super::contains_ident_word(text, n))
         })
     }

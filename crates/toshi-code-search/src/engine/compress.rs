@@ -21,11 +21,13 @@ pub(super) fn compress_content_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     (compressed.len() < bytes.len()).then_some(compressed)
 }
 
-/// A document's text: shared as is, or deflated where that is smaller.
+/// A document's text: shared as is, deflated where that is smaller, or omitted when external backing holds it.
 #[derive(Debug)]
 pub(super) enum CompressedContent {
     Raw(Arc<str>),
     Deflate { bytes: Box<[u8]>, raw_len: usize },
+    /// Content dropped during a cold walk while external content backing is active; only its raw byte length is kept.
+    External { raw_len: usize },
 }
 
 impl CompressedContent {
@@ -38,12 +40,18 @@ impl CompressedContent {
         }
     }
 
+    /// The text when held in RAM, borrowed if raw or inflated if deflated; `None` for externally backed content.
+    pub(super) fn try_as_cow(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Raw(text) => Some(Cow::Borrowed(&**text)),
+            Self::Deflate { bytes, .. } => Some(Cow::Owned(inflate_bytes(bytes))),
+            Self::External { .. } => None,
+        }
+    }
+
     /// The text, borrowed where it is held raw and inflated into an owned string where it is deflated.
     pub(super) fn as_cow(&self) -> Cow<'_, str> {
-        match self {
-            Self::Raw(text) => Cow::Borrowed(&**text),
-            Self::Deflate { bytes, .. } => Cow::Owned(inflate_bytes(bytes)),
-        }
+        self.try_as_cow().unwrap_or(Cow::Borrowed(""))
     }
 
     /// The bytes as held, the text's length, and whether the bytes are already deflated.
@@ -52,14 +60,16 @@ impl CompressedContent {
         match self {
             Self::Raw(text) => (text.as_bytes(), text.len(), false),
             Self::Deflate { bytes, raw_len } => (bytes, *raw_len, true),
+            Self::External { raw_len } => (&[], *raw_len, false),
         }
     }
 
-    /// The text as a shared `Arc`: a raw document's own (so `Arc::ptr_eq` holds for it), a deflated one's inflated copy.
-    pub(super) fn to_arc(&self) -> Arc<str> {
+    /// The text as a shared `Arc` when held in RAM; `None` for externally backed content.
+    pub(super) fn try_to_arc(&self) -> Option<Arc<str>> {
         match self {
-            Self::Raw(text) => Arc::clone(text),
-            Self::Deflate { .. } => Arc::from(self.as_cow().into_owned()),
+            Self::Raw(text) => Some(Arc::clone(text)),
+            Self::Deflate { bytes, .. } => Some(Arc::from(inflate_bytes(bytes))),
+            Self::External { .. } => None,
         }
     }
 
@@ -67,15 +77,16 @@ impl CompressedContent {
     pub(super) fn raw_len(&self) -> usize {
         match self {
             Self::Raw(text) => text.len(),
-            Self::Deflate { raw_len, .. } => *raw_len,
+            Self::Deflate { raw_len, .. } | Self::External { raw_len } => *raw_len,
         }
     }
 
-    /// The heap this holds: the deflated bytes, or the raw text and its `Arc`.
+    /// The heap this holds: the deflated bytes, the raw text and its `Arc`, or zero when external.
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Raw(text) => text.len().saturating_add(std::mem::size_of::<Arc<str>>()),
             Self::Deflate { bytes, .. } => bytes.len(),
+            Self::External { .. } => 0,
         }
     }
 }

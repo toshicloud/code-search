@@ -266,6 +266,29 @@ impl ExternalContent {
         }
     }
 
+    /// Read and verify content for an unsealed external-backed document using its path and raw SHA-256 digest.
+    pub(crate) fn get_by_path_sha256(&self, path: &str, sha256: &[u8; 32]) -> Option<Arc<str>> {
+        let epoch = current_epoch();
+        let text = self.backing.read_verified(&self.workspace_root, path, sha256)?;
+        let text: Arc<str> = Arc::from(text);
+        if text.len() > self.max_bytes {
+            return Some(text);
+        }
+        match &self.mode {
+            CacheMode::Local(_) => Some(text),
+            CacheMode::Shared(_) => {
+                if current_epoch() != epoch {
+                    return Some(text);
+                }
+                let mut cache = shared_cache().lock().unwrap_or_else(PoisonError::into_inner);
+                if current_epoch() != epoch {
+                    return Some(text);
+                }
+                Some(cache.insert(*sha256, text))
+            }
+        }
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         match &self.mode {
             CacheMode::Local(cache) => cache.lock().unwrap_or_else(PoisonError::into_inner).heap_bytes(),

@@ -16,7 +16,8 @@ pub use engine::graph::{
     TransitiveCalleesReport,
 };
 pub use engine::{
-    AstFileAnalysis, AstLang, CallerCheckReport, CallerResolve, CallerTarget, CompilerEdge,
+    AstFileAnalysis, AstLang, CallerCheckReport, CallerResolve, CallerTarget, CompactAstAnalysis,
+    CompilerEdge,
     CompilerEdgeKind, ConfidenceTier, DEFAULT_MAX_SITES_PER_SYMBOL, DependentFile, DirGroupCount,
     DocClass, EdgeSource, FileDiff, FileImpactReport, FrontierReason, FrontierSite, GraphCaps,
     GraphEdge, Implementer, LevelOpen, MAX_SCIP_BYTES, MultiLevelCallerCheck, ReachingTest,
@@ -262,6 +263,11 @@ impl WorkspaceCodeSearch {
 
     /// Approximate heap bytes: the index's own count plus the path strings this workspace keeps beside it.
     /// A fresh workspace computes `0`; an emptied one still counts the heap its index retains.
+    /// Identity `(pointer_addr, byte_len)` of the mounted immutable base shard mapping, if any.
+    pub fn base_shard_identity(&self) -> Option<(usize, usize)> {
+        self.index.base_shard_identity()
+    }
+
     pub fn estimated_heap_bytes(&self) -> usize {
         let mut total = self.index.estimated_heap_bytes();
         for set in [&self.escaped, &self.indexed_subtrees] {
