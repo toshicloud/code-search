@@ -428,9 +428,9 @@ fn parse_lineage_keys(bytes: &[u8], limit: usize) -> Vec<String> {
 /// lowercase 64-char hex content SHA-256. Loaded lazily (zero disk writes) and flushed only when dirty.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct OidShaMap {
-    entries: HashMap<String, String>,
-    fifo: VecDeque<String>,
-    dirty: HashSet<String>,
+    entries: HashMap<Arc<str>, Box<str>>,
+    fifo: VecDeque<Arc<str>>,
+    dirty: HashSet<Arc<str>>,
 }
 
 static OID_MAPS: SnapshotCache<String, OidShaMap> = SnapshotCache::new();
@@ -461,7 +461,7 @@ impl OidShaMap {
 
     pub(crate) fn lookup(&self, oid_hex: &str, size: u64) -> Option<&str> {
         let key = oid_key(oid_hex, size);
-        self.entries.get(&key).map(String::as_str)
+        self.entries.get(key.as_str()).map(Box::as_ref)
     }
 
     pub(crate) fn insert(&mut self, oid_hex: &str, size: u64, sha256_hex: &str) {
@@ -469,15 +469,16 @@ impl OidShaMap {
             return;
         }
         let key = oid_key(oid_hex, size);
-        if self.entries.get(&key).map(String::as_str) == Some(sha256_hex) {
+        if self.entries.get(key.as_str()).map(Box::as_ref) == Some(sha256_hex) {
             return;
         }
-        self.dirty.insert(key.clone());
-        self.put(key, sha256_hex.to_owned());
+        let key: Arc<str> = Arc::from(key);
+        self.dirty.insert(Arc::clone(&key));
+        self.put(key, sha256_hex.into());
     }
 
-    fn put(&mut self, key: String, sha: String) {
-        if self.entries.insert(key.clone(), sha).is_none() {
+    fn put(&mut self, key: Arc<str>, sha: Box<str>) {
+        if self.entries.insert(Arc::clone(&key), sha).is_none() {
             self.fifo.push_back(key);
         }
         if self.fifo.len() > MAX_OID_MAP_ENTRIES
@@ -504,21 +505,21 @@ impl OidShaMap {
             .unwrap_or_default();
         // Replay only local changes: a stale snapshot must not reinsert entries a peer evicted.
         for key in self.fifo.iter().filter(|k| self.dirty.contains(*k)) {
-            merged.put(key.clone(), self.entries[key].clone());
+            merged.put(Arc::clone(key), self.entries[key].clone());
         }
         let mut obj = Map::with_capacity(merged.entries.len() + 1);
         for (k, v) in &merged.entries {
-            obj.insert(k.clone(), Value::String(v.clone()));
+            obj.insert(k.to_string(), Value::String(v.to_string()));
         }
         // A JSON object loses insertion order. Store ranks in key order under a non-OID key
         // so older readers still see the same string-valued entries and ignore the metadata.
-        let ranks: HashMap<_, _> = merged
+        let ranks: HashMap<&str, usize> = merged
             .fifo
             .iter()
             .enumerate()
-            .map(|(i, k)| (k, i))
+            .map(|(i, k)| (k.as_ref(), i))
             .collect();
-        let order = obj.keys().map(|k| Value::from(ranks[k])).collect();
+        let order = obj.keys().map(|k| Value::from(ranks[k.as_str()])).collect();
         obj.insert("_fifo".to_owned(), Value::Array(order));
         let Ok(bytes) = serde_json::to_vec(&Value::Object(obj)) else {
             return;
@@ -549,8 +550,10 @@ fn parse_oid_map(bytes: &[u8]) -> Option<OidShaMap> {
     }
     items.sort_by_key(|(rank, _, _)| *rank);
     for (_, key, sha) in items {
-        out.put(key, sha);
+        out.put(Arc::from(key), sha.into_boxed_str());
     }
+    out.entries.shrink_to_fit();
+    out.fifo.shrink_to_fit();
     Some(out)
 }
 

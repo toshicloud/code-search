@@ -844,4 +844,40 @@ fn query_prefilter_ascii_fast_path_matches_case_insensitively_and_falls_back_for
     let re_prefilter = QueryPrefilter::compile(r"fns+alpha_[0-9]+");
     assert_eq!(re_prefilter.matches_ascii_bytes(b"pub fn alpha_42() {}"), Some(true));
     assert_eq!(re_prefilter.matches_ascii_bytes(b"pub fn beta() {}"), Some(false));
+
+    // Simple regex without escapes/classes uses case-sensitive lowercase SIMD path identically.
+    let simple_re = QueryPrefilter::compile("Alpha|Beta");
+    assert!(simple_re.ascii_lower_regex.is_some());
+    assert_eq!(simple_re.matches_ascii_bytes(b"fn call_ALPHA() {}"), Some(true));
+    assert_eq!(simple_re.matches_ascii_bytes(b"fn call_beta() {}"), Some(true));
+    assert_eq!(simple_re.matches_ascii_bytes(b"fn call_gamma() {}"), Some(false));
+    assert_eq!(simple_re.matches_ascii_bytes("fn café_Alpha() {}".as_bytes()), None);
+    assert!(simple_re.matches_text("fn café_Alpha() {}"));
+
+    // Mixed-case ASCII and Unicode parity against UTF-8 matches_text.
+    let mixed = QueryPrefilter::compile("VerifySessionToken");
+    for sample in [
+        "fn verify_session_token() {}",
+        "fn VERIFY_SESSION_TOKEN() {}",
+        "fn VerifySessionToken() {}",
+        "fn unrelated() {}",
+        "fn résumé_VerifySessionToken() {}",
+        "fn résumé_only() {}",
+    ] {
+        let fast = mixed.matches_ascii_bytes(sample.as_bytes());
+        let exact = mixed.matches_text(sample);
+        if sample.is_ascii() {
+            assert_eq!(fast, Some(exact), "mismatch for {sample:?}");
+        } else {
+            assert_eq!(fast, None, "expected fallback for non-ASCII {sample:?}");
+        }
+    }
+
+    // Oversized ASCII input drops the thread-local scratch buffer after scanning.
+    let mut big = vec![b'x'; LAZY_SCRATCH_MAX_BYTES + 64];
+    big.extend_from_slice(b" VERIFY_SESSION_TOKEN");
+    assert_eq!(mixed.matches_ascii_bytes(&big), Some(true));
+    ASCII_LOWER_SCRATCH.with(|cell| {
+        assert_eq!(cell.borrow().capacity(), 0);
+    });
 }

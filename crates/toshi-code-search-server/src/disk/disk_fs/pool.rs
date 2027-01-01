@@ -12,10 +12,10 @@ use super::PoolPriority;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Core foreground workers kept warm permanently before lazy burst scaling up to [`fg_pool_threads`].
-const FG_CORE_THREADS: usize = 4;
+const FG_CORE_THREADS: usize = 2;
 
 /// Core background workers kept warm permanently before lazy burst scaling up to [`bg_pool_threads`].
-const BG_CORE_THREADS: usize = 2;
+const BG_CORE_THREADS: usize = 1;
 
 thread_local! {
     pub(super) static IN_BATCH: Cell<bool> = const { Cell::new(false) };
@@ -111,6 +111,7 @@ impl PoolInner {
                                 {
                                     state.live_workers -= 1;
                                     drop(state);
+                                    toshi_code_search::engine::ast::clear_thread_parsers();
                                     crate::notify_worker_thread_idle();
                                     return;
                                 }
@@ -214,7 +215,6 @@ impl BatchPool {
         // enqueue or unwind, join waits for every task's sender to drop before run can return.
         let run =
             unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(run) };
-        let mut to_spawn = Vec::new();
         {
             let mut state = self
                 .inner
@@ -227,32 +227,25 @@ impl BatchPool {
                     done: done.clone(),
                 });
             }
-            // Compare total demanded workers (busy + queued) against live workers so
-            // newly spawned workers still starting up never trigger duplicate burst spawns.
-            let demanded = state.busy_workers.saturating_add(state.tasks.len());
-            let spawn_count = demanded
-                .saturating_sub(state.live_workers)
-                .min(self.inner.max_threads.saturating_sub(state.live_workers));
+            // Immediately burst-spawn all missing workers up to target before releasing
+            // the mutex and waking waiters so cold batches start at full parallelism.
+            let target = state
+                .busy_workers
+                .saturating_add(state.tasks.len())
+                .min(self.inner.max_threads);
+            let spawn_count = target.saturating_sub(state.live_workers);
             for _ in 0..spawn_count {
                 let id = state.next_worker_id;
                 state.next_worker_id = state.next_worker_id.wrapping_add(1);
                 state.live_workers += 1;
-                to_spawn.push(id);
-            }
-            self.inner.ready.notify_all();
-        }
-        for id in to_spawn {
-            if let Err(err) = self.inner.spawn_worker(id) {
-                let mut state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                state.live_workers -= 1;
-                if state.live_workers == 0 {
-                    panic!("spawn burst batch pool worker: {err}");
+                if let Err(err) = self.inner.spawn_worker(id) {
+                    state.live_workers -= 1;
+                    if state.live_workers == 0 {
+                        panic!("spawn burst batch pool worker: {err}");
+                    }
                 }
             }
+            self.inner.ready.notify_all();
         }
         drop(done);
         drop(join);
@@ -329,5 +322,32 @@ mod tests {
         assert_eq!(pool.live_workers(), 2);
         assert!(IDLE_CALLS.load(Ordering::Relaxed) >= 3);
         *crate::THREAD_IDLE_HOOK.write().unwrap() = None;
+    }
+
+    #[test]
+    fn burst_scales_immediately_to_max_threads_and_retires_to_lower_cores() {
+        assert_eq!(FG_CORE_THREADS, 2);
+        assert_eq!(BG_CORE_THREADS, 1);
+
+        let pool = BatchPool::with_idle_timeout("test-burst", 1, 6, Duration::from_millis(40));
+        assert_eq!(pool.live_workers(), 1);
+
+        // Submitting more chunks than max_threads spawns all missing workers in one burst
+        // and runs max_threads tasks concurrently without waiting for lazy catch-up.
+        let barrier = Arc::new(Barrier::new(6));
+        let done = AtomicUsize::new(0);
+        pool.run(8, &|| {
+            if done.fetch_add(1, Ordering::Relaxed) < 6 {
+                barrier.wait();
+            }
+        });
+        assert_eq!(done.load(Ordering::Relaxed), 8);
+        assert_eq!(pool.live_workers(), 6);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool.live_workers() > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pool.live_workers(), 1);
     }
 }

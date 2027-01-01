@@ -18,20 +18,27 @@ impl WorkspaceCodeSearch {
         if walk.cold.is_none() {
             return self.flush_files(walk, true);
         }
-        // Preserve discovery order for the ordinary capped path if reads grew
-        // since stat. Reads are still batched even for digest-less backends.
-        let original = walk.files.clone();
+        // Preserve discovery order via an index permutation instead of cloning all
+        // queued path strings, so capped fallback stays exact with zero String clones.
         let stats = walk.stats;
         let cache = (self.cache_hits, self.cache_misses);
-        walk.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let files = std::mem::take(&mut walk.files);
+        let mut order: Vec<usize> = (0..walk.files.len()).collect();
+        order.sort_unstable_by(|&a, &b| walk.files[a].0.cmp(&walk.files[b].0));
+        let mut slots: Vec<Option<(String, String)>> =
+            std::mem::take(&mut walk.files).into_iter().map(Some).collect();
+        let mut files: Vec<(String, String)> = Vec::with_capacity(order.len());
+        for &idx in &order {
+            if let Some(entry) = slots[idx].take() {
+                files.push(entry);
+            }
+        }
+        drop(slots);
         for chunk in files.chunks(READ_CHUNK) {
             self.flush_read_chunk(walk, chunk)?;
             if walk.stats.capped {
                 break;
             }
         }
-        drop(files);
         walk.check_cancelled()?;
         drop(walk.parse_pool.take());
         clear_thread_parsers();
@@ -39,13 +46,18 @@ impl WorkspaceCodeSearch {
         let builder = walk.cold.take().unwrap();
         if walk.stats.capped || builder.files().len() < SHARD_MIN_FILES {
             drop(builder);
+            let mut restored: Vec<Option<(String, String)>> = vec![None; files.len()];
+            for (orig_idx, entry) in order.into_iter().zip(files) {
+                restored[orig_idx] = Some(entry);
+            }
             walk.stats = stats;
-            walk.files = original;
+            walk.files = restored.into_iter().flatten().collect();
             walk.indexed_bytes = 0;
             (self.cache_hits, self.cache_misses) = cache;
             return self.flush_files(walk, true);
         }
-        drop(original);
+        drop(files);
+        drop(order);
         let key = shard_key(self.partition.as_deref(), builder.files());
         builder
             .finish(&mut self.index, &key, &self.workspace_root)

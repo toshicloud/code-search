@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use toshi_code_search::engine::is_denied_secret_path;
 
 use crate::disk::DiskFs;
+use crate::disk::compact_path_map::CompactPathMap;
 use crate::disk::freshness_watch::{WatchDelta, WorkspaceWatcher};
 use crate::workspace::code_search::WorkspaceCodeSearch;
 use crate::workspace::pack::fs::{DigestStatus, Fs};
@@ -157,9 +158,9 @@ impl WatchState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileSig {
-    len: u64,
     mtime_ns: i128,
     ctime_ns: i128,
+    len: u64,
     ino: u64,
 }
 
@@ -177,9 +178,9 @@ struct Snapshot {
     captured_at_ns: i128,
     captured_policy: Option<ReadPolicy>,
     baseline_verified: bool,
-    files: BTreeMap<String, FileSig>,
-    dirs: BTreeMap<String, FileSig>,
-    meta_files: BTreeMap<String, Option<MetaSig>>,
+    files: CompactPathMap<FileSig>,
+    dirs: CompactPathMap<FileSig>,
+    meta_files: CompactPathMap<Option<MetaSig>>,
     pending_paths: BTreeSet<String>,
     force_sync: bool,
     force_sync_seq: u64,
@@ -484,7 +485,7 @@ impl DiskFreshnessStore {
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .rearm_if_needed(
                                     real_root,
-                                    snapshot.dirs.keys().map(String::as_str),
+                                    snapshot.dirs.keys(),
                                     policy,
                                     true,
                                 )
@@ -515,7 +516,7 @@ impl DiskFreshnessStore {
                             .unwrap_or_else(PoisonError::into_inner)
                             .rearm_if_needed(
                                 real_root,
-                                snapshot.dirs.keys().map(String::as_str),
+                                snapshot.dirs.keys(),
                                 policy,
                                 !same_policy,
                             )
@@ -838,6 +839,7 @@ impl DiskFreshnessStore {
         // `pending_paths` so pre-watch edits/deletes older than `RACY_WINDOW_NS` are reconciled.
         let file_rels: Vec<String> = allowed_files.iter().map(|(rel, _)| rel.clone()).collect();
         let files = stat_files_parallel(real_root, &file_rels);
+        drop(file_rels);
         for (rel, _) in &allowed_files {
             if !files.contains_key(rel) {
                 pending_paths.insert(rel.clone());
@@ -908,8 +910,8 @@ impl DiskFreshnessStore {
                     captured_policy: policy.cloned(),
                     baseline_verified: digest_verified && !has_pending,
                     files,
-                    dirs,
-                    meta_files,
+                    dirs: CompactPathMap::from_sorted(dirs),
+                    meta_files: CompactPathMap::from_sorted(meta_files),
                     pending_paths,
                     force_sync: false,
                     force_sync_seq: 0,
@@ -1352,7 +1354,7 @@ fn check_changes(
 ) -> CheckOutcome {
     let mut meta_updates = BTreeMap::new();
     // 1. Check .gitignore files, .git/HEAD, and .git/index.
-    for (meta_rel, old_meta) in &snap.meta_files {
+    for (meta_rel, old_meta) in snap.meta_files.iter() {
         let track_hash = meta_rel != ".git/index";
         let abs = real_root.join(meta_rel);
         if !same_policy && !allowed(policy, &abs.to_string_lossy()) {
@@ -1380,7 +1382,7 @@ fn check_changes(
             if meta_rel.ends_with(".gitignore") || meta_rel == ".git/HEAD" {
                 return CheckOutcome::Reset;
             }
-            meta_updates.insert(meta_rel.clone(), read_meta_sig(&abs, policy, false));
+            meta_updates.insert(meta_rel.to_owned(), read_meta_sig(&abs, policy, false));
         }
     }
 
@@ -1402,14 +1404,14 @@ fn check_changes(
             let index = search.read().unwrap_or_else(PoisonError::into_inner);
             snap.files
                 .keys()
-                .filter(|rel| !deleted_set.contains(rel.as_str()) && !dirty_files.contains(*rel))
+                .filter(|rel| !deleted_set.contains(*rel) && !dirty_files.contains(*rel))
                 .filter_map(|rel| {
                     let expected = index.file_sha256(rel)?;
                     if expected.is_empty() {
                         return None;
                     }
                     Some((
-                        rel.clone(),
+                        rel.to_owned(),
                         real_root.join(rel).to_string_lossy().into_owned(),
                         expected.to_owned(),
                     ))
@@ -1731,42 +1733,47 @@ where
     results
 }
 
-fn stat_files_parallel(real_root: &Path, rels: &[String]) -> BTreeMap<String, FileSig> {
+fn stat_files_parallel(real_root: &Path, rels: &[String]) -> CompactPathMap<FileSig> {
     let chunks = run_parallel_chunks(rels, |chunk| {
         let mut out = Vec::with_capacity(chunk.len());
         for rel in chunk {
             if let Some(sig) = stat_file(&real_root.join(rel)) {
-                out.push((rel.clone(), sig));
+                out.push((rel.as_str().into(), sig));
             }
         }
         out
     });
-    chunks.into_iter().flatten().collect()
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut flat = Vec::with_capacity(total);
+    for chunk in chunks {
+        flat.extend(chunk);
+    }
+    CompactPathMap::from_unsorted(flat)
 }
 
 fn check_tracked_files(
-    files: &BTreeMap<String, FileSig>,
+    files: &CompactPathMap<FileSig>,
     real_root: &Path,
     policy: Option<&ReadPolicy>,
     same_policy: bool,
     captured_at_ns: i128,
 ) -> (Vec<String>, BTreeSet<String>) {
-    let entries: Vec<(&String, &FileSig)> = files.iter().collect();
+    let entries: Vec<(&str, &FileSig)> = files.iter().collect();
     let chunks = run_parallel_chunks(&entries, |chunk| {
         let mut deletes = Vec::new();
         let mut dirty = Vec::new();
         for &(rel, old_sig) in chunk {
             let abs = real_root.join(rel);
             if !same_policy && !allowed(policy, &abs.to_string_lossy()) {
-                deletes.push(rel.clone());
+                deletes.push(rel.to_owned());
                 continue;
             }
             let Some(cur_sig) = stat_file(&abs) else {
-                deletes.push(rel.clone());
+                deletes.push(rel.to_owned());
                 continue;
             };
             if cur_sig != *old_sig || is_racy(cur_sig, captured_at_ns) {
-                dirty.push(rel.clone());
+                dirty.push(rel.to_owned());
             }
         }
         (deletes, dirty)
@@ -1781,14 +1788,14 @@ fn check_tracked_files(
 }
 
 fn check_tracked_dirs(
-    dirs: &BTreeMap<String, FileSig>,
+    dirs: &CompactPathMap<FileSig>,
     real_root: &Path,
     policy: Option<&ReadPolicy>,
     same_policy: bool,
     captured_at_ns: i128,
     scan_all_dirs: bool,
 ) -> (Vec<String>, BTreeMap<String, FileSig>, Vec<String>) {
-    let entries: Vec<(&String, &FileSig)> = dirs.iter().collect();
+    let entries: Vec<(&str, &FileSig)> = dirs.iter().collect();
     let chunks = run_parallel_chunks(&entries, |chunk| {
         let mut removed = Vec::new();
         let mut changed = Vec::new();
@@ -1800,18 +1807,18 @@ fn check_tracked_dirs(
                 real_root.join(dir_rel)
             };
             if !same_policy && !allowed(policy, &dir_abs.to_string_lossy()) {
-                removed.push(dir_rel.clone());
+                removed.push(dir_rel.to_owned());
                 continue;
             }
             let Some(cur_sig) = stat_dir(&dir_abs) else {
-                removed.push(dir_rel.clone());
+                removed.push(dir_rel.to_owned());
                 continue;
             };
             if cur_sig != *old_sig || is_racy(cur_sig, captured_at_ns) {
-                changed.push((dir_rel.clone(), cur_sig));
-                to_scan.push(dir_rel.clone());
+                changed.push((dir_rel.to_owned(), cur_sig));
+                to_scan.push(dir_rel.to_owned());
             } else if scan_all_dirs {
-                to_scan.push(dir_rel.clone());
+                to_scan.push(dir_rel.to_owned());
             }
         }
         (removed, changed, to_scan)

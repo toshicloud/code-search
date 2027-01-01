@@ -3,6 +3,7 @@
 //! `code_search`, decoupled from the kernel and unrelated plugins.
 
 pub mod code_search_prewarm;
+mod compact_path_map;
 pub mod disk_fs;
 pub mod freshness;
 pub(crate) mod freshness_watch;
