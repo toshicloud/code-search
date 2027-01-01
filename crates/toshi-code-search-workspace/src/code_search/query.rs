@@ -1,6 +1,7 @@
 //! Read access and graph queries on the workspace index.
 
 use super::*;
+use toshi_code_search::engine::SearchIntent;
 
 impl WorkspaceCodeSearch {
     /// The indexed text of the workspace-relative `path`, where it is indexed.
@@ -68,11 +69,18 @@ impl WorkspaceCodeSearch {
         asked: DocClass,
         allow_path: impl Fn(&str) -> bool,
     ) -> Vec<SearchHit> {
+        self.search_with_intent(query, limit, policy, SearchIntent { asked, ..Default::default() }, allow_path)
+    }
+
+    pub(crate) fn search_with_intent(
+        &self, query: &str, limit: usize, policy: Option<&ReadPolicy>,
+        intent: SearchIntent<'_>, allow_path: impl Fn(&str) -> bool,
+    ) -> Vec<SearchHit> {
         if self.gitignore_unreadable {
             return Vec::new();
         }
         let readable = self.readable_by(policy);
-        self.index.search_scoped(query, limit, asked, |path| {
+        self.index.search_with_intent(query, limit, intent, |path| {
             allow_path(path) && readable(path)
         })
     }

@@ -86,7 +86,7 @@ pub(super) fn render_trace_defs(
             .map(|loc| loc.def.name.as_str())
             .or_else(|| defs.first().map(|(_, sym)| sym.name.as_str()))
             .unwrap_or(query);
-        let wants_tests = SearchHit::query_wants_tests(query);
+        let wants_tests = scope.wants_tests(query);
         if let Some(rollup) = super::super::format::disambig::format_trace_overflow_rollup(
             super::super::format::disambig::TraceOverflow {
                 name,

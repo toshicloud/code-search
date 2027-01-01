@@ -29,6 +29,8 @@ mod module;
 mod overlay;
 mod pool;
 mod removed_symbols;
+mod ranking;
+pub(crate) use ranking::DefinitionRank;
 mod routes;
 mod score_cache;
 mod table;
@@ -493,6 +495,12 @@ impl<'a> GraphView<'a> {
     /// production code first, then the one most other files call, then by path and line. An `impl` block is returned
     /// only when no other definition matches.
     pub fn find_defs(&self, query: &str, allow_path: impl Fn(&str) -> bool) -> Vec<SymbolLocation> {
+        self.ranked_defs(query, allow_path, |_, _| false).into_iter().map(|(_, loc)| loc).collect()
+    }
+
+    pub(crate) fn ranked_defs(
+        &self, query: &str, allow_path: impl Fn(&str) -> bool, exported: impl Fn(&str, usize) -> bool,
+    ) -> Vec<(DefinitionRank, SymbolLocation)> {
         let query = query.trim();
         let split = query
             .rfind("::")
@@ -546,14 +554,19 @@ impl<'a> GraphView<'a> {
         // does, so extension impls without a local declaration stay findable.
         let out = if non_impl.is_empty() { impls } else { non_impl };
         if out.len() < 2 {
-            return out.iter().map(|d| self.location(d)).collect();
+            return out.iter().map(|d| (DefinitionRank::default(), self.location(d))).collect();
         }
         let counts = self.external_caller_counts(name, &out, &allow_path);
-        let mut ranked: Vec<(usize, DefRef<'_>)> = counts.into_iter().zip(out).collect();
+        // Visibility isn't stored in the graph. Bound source lookups on ubiquitous names.
+        let check_visibility = out.len() <= 32;
+        let mut ranked: Vec<_> = counts.into_iter().zip(out).map(|(callers, d)| {
+            let exported = check_visibility && exported(d.path, d.sym.start());
+            (DefinitionRank { callers, exported }, self.location(&d))
+        }).collect();
         ranked.sort_by(|(n, a), (m, b)| {
-            (a.sym.is_test, Reverse(n), a.path, a.sym.start_line).cmp(&(b.sym.is_test, Reverse(m), b.path, b.sym.start_line))
+            (a.is_test, Reverse(n), &a.path, a.def.start_line).cmp(&(b.is_test, Reverse(m), &b.path, b.def.start_line))
         });
-        ranked.iter().map(|(_, d)| self.location(d)).collect()
+        ranked
     }
 
     pub(crate) fn sibling_defs(&self, name: &str) -> impl Iterator<Item = (&'a str, SymbolDef)> {
@@ -568,41 +581,6 @@ impl<'a> GraphView<'a> {
     /// Whether `name` names a type definition in any admitted path.
     pub(crate) fn is_type_def(&self, name: &str, allow_path: &impl Fn(&str) -> bool) -> bool {
         self.defs_named(name).any(|d| TYPE_KINDS.contains(&d.sym.kind) && allow_path(d.path))
-    }
-
-    /// For each of `locs`, all named `name`, how many non-test files other than its own refer to it. A reference
-    /// counts only for the definitions it scores best, and only with a confidence of at least 50.
-    fn external_caller_counts(&self, name: &str, locs: &[DefRef<'_>], allow: &impl Fn(&str) -> bool) -> Vec<usize> {
-        let mut files: Vec<HashSet<&str>> = vec![HashSet::new(); locs.len()];
-        let mut cache = ScoreCache::new(allow);
-        let targets: Vec<_> = locs.iter().map(|loc| {
-            let target = Target { path: loc.path, name: loc.name, container: loc.container, start_line: loc.sym.start() };
-            let prepared = cache.prepared_target(self, &target);
-            (target, prepared)
-        }).collect();
-        let mut scores = Vec::with_capacity(targets.len());
-        for g in self.refs_named(name) {
-            let g_path = g.path;
-            if !cache.allows(g_path) {
-                continue;
-            }
-            let production = !g.file.is_test_file(g_path);
-            let counted = |v: &RefView| production && !v.site.is_in_test() && !v.enclosing.is_some_and(|e| e.is_test);
-            let Some(view) = self.view(&g).filter(counted) else {
-                continue;
-            };
-            scores.clear();
-            scores.extend(targets.iter().map(|(target, prepared)| cache.score_named(self, target, prepared, &view, target.name)));
-            let Some(best) = scores.iter().copied().flatten().max().filter(|&c| c >= 50) else {
-                continue;
-            };
-            for (idx, (&score, loc)) in scores.iter().zip(locs).enumerate() {
-                if score == Some(best) && g_path != loc.path {
-                    files[idx].insert(g_path);
-                }
-            }
-        }
-        files.into_iter().map(|s| s.len()).collect()
     }
 
     /// The callers, tests and callees of `symbol`, defined in `path`, whose paths `allow_path` admits, best first

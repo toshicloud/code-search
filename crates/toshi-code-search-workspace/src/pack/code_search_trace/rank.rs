@@ -194,14 +194,8 @@ fn co_located(mut resolved: Vec<Vec<SymbolLocation>>, limit: usize) -> Vec<Searc
         )
     };
     for defs in &mut resolved {
-        defs.sort_by(|a, b| {
-            (a.is_test, Reverse(shared(a)), &a.path, a.def.start_line).cmp(&(
-                b.is_test,
-                Reverse(shared(b)),
-                &b.path,
-                b.def.start_line,
-            ))
-        });
+        // A stable tie keeps the graph's caller-count and visibility order.
+        defs.sort_by_key(|loc| (loc.is_test, Reverse(shared(loc))));
         let best = defs.first().map(shared).unwrap_or_default();
         let mut rank = 0;
         defs.truncate(DEFS_PER_TOKEN);
@@ -355,15 +349,9 @@ impl CertaintyTier {
     }
 }
 
-/// Stably orders `edges` by certainty tier descending (`Direct > Indirect > Name`), then by
-/// confidence descending within each tier, preserving original order on ties.
-fn sort_by_certainty(edges: &mut [GraphEdge]) {
-    edges.sort_by_key(|edge| {
-        (
-            Reverse(CertaintyTier::of(edge.confidence)),
-            Reverse(edge.confidence),
-        )
-    });
+/// Certainty order within each source, keeping dedicated tests first.
+fn test_order(edge: &GraphEdge) -> (bool, Reverse<u8>) {
+    (!edge.in_test_file(), Reverse(edge.confidence))
 }
 
 /// `symbol`'s 1-hop graph in the indexed file at `path`, cut to `caps`: every edge at a path `scope` admits whose
@@ -377,8 +365,8 @@ pub(crate) fn graph_of(
 ) -> SymbolGraph {
     let mut graph = search.symbol_graph(path, symbol, caps, |rel| scope.allows(search, rel));
     scope.read_back(search, &mut graph);
-    sort_by_certainty(&mut graph.callers);
-    sort_by_certainty(&mut graph.tests);
+    graph.callers.sort_by_key(|edge| Reverse(edge.confidence));
+    graph.tests.sort_by_cached_key(test_order);
     graph
 }
 
@@ -520,12 +508,11 @@ pub(crate) fn footer_lines(
             .iter()
             .filter(|edge| scope.allows(search, &edge.path))
             .collect();
-        ordered.sort_by_key(|edge| {
-            (
-                Reverse(CertaintyTier::of(edge.confidence)),
-                Reverse(edge.confidence),
-            )
-        });
+        if label == "tests" {
+            ordered.sort_by_cached_key(|edge| test_order(edge));
+        } else {
+            ordered.sort_by_key(|edge| Reverse(edge.confidence));
+        }
         let (shown, provenance) = scope.capture(|| {
             ordered
                 .into_iter()

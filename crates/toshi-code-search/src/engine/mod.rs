@@ -61,6 +61,7 @@ pub use graph::{
 pub use shaping::{ConfidenceTier, DirGroupCount, ShapedSearch, classify_search};
 use compress::CompressedContent;
 pub use doc_class::DocClass;
+pub use scoring::SearchIntent;
 pub use ast_arena::CompactAstAnalysis;
 pub use prepare::{PreparedDoc, prepare_doc_with_sha256, prepare_doc_with_sha256_compact};
 use prepare::prepare_doc;

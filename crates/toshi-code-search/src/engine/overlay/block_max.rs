@@ -96,6 +96,7 @@ impl CodeSearchIndex {
         let mut scores = HashMap::new();
         let mut masks = HashMap::new();
         // Scores are positive finite doubles, so their bits have numeric order.
+        let mut first = 0;
         while let Some(end) = streams.iter().filter_map(|s| s.bound().map(|b| b.0)).min() {
             let threshold = if heap.len() < k {
                 0.0
@@ -113,7 +114,14 @@ impl CodeSearchIndex {
                         s.contribution(cfg, s.bound()?.1, base.shard.min_lengths[s.field], 1.0);
                 }
             }
-            if upper * scoring::EXACT_DEF_BOOST * (1.0 + 1e-10) < threshold {
+            // Exact declarations can rise above the lexical peak after scoring.
+            let protected = plan
+                .definitions
+                .range(base_key(first)..=base_key(end))
+                .next()
+                .is_some();
+            first = end.saturating_add(1);
+            if !protected && upper * scoring::EXACT_DEF_BOOST * (1.0 + 1e-10) < threshold {
                 for s in &mut streams {
                     if s.head.is_some_and(|p| p.0 <= end) {
                         s.head = s.cursor.skip_to(end + 1);
