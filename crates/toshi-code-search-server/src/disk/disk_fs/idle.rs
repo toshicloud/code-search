@@ -3,6 +3,8 @@
 use super::*;
 
 pub(crate) fn clear_idle_caches() {
+    crate::disk::git_index::clear_snapshot_cache();
+    crate::disk::shard_lineage::clear_oid_cache();
     if let Some(cache) = STAT_DIGEST_CACHE.get() {
         clear_digests(cache);
     }

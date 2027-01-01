@@ -123,10 +123,10 @@ impl DiskFs {
             && clean_size == bytes.len() as u64
             && git_blob_oid_matches(bytes, oid_hex)
         {
-            self.oid_map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(oid_hex, clean_size, sha_hex);
+            let mut map = self.oid_map.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.lookup(oid_hex, clean_size) != Some(sha_hex) {
+                Arc::make_mut(&mut map).insert(oid_hex, clean_size, sha_hex);
+            }
         }
     }
 

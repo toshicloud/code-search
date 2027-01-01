@@ -75,11 +75,11 @@ pub struct DiskFs {
     /// The real root, held open from the start: every read walks down from this handle, one part at a time.
     pinned: OwnedFd,
     /// Optional read-only `.git/index` snapshot for zero-read stat digests on clean tracked files.
-    git_index: Option<GitIndexSnapshot>,
+    git_index: Option<Arc<GitIndexSnapshot>>,
     /// Cache root for persisting newly discovered `(git_blob_oid, size) -> content_sha256` mappings lazily.
     cache_root: Option<CacheRoot>,
     /// In-memory `(oid, size) -> sha256` side-table, flushed lazily on drop only when dirty.
-    oid_map: Mutex<OidShaMap>,
+    oid_map: Mutex<Arc<OidShaMap>>,
     /// On a cold walk, let read compute the digest instead of opening the same file twice.
     skip_cold_stat_digest: bool,
     /// Pool priority used for batch operations (`Foreground` for interactive queries,
@@ -97,11 +97,15 @@ pub struct DiskFs {
 
 impl Drop for DiskFs {
     fn drop(&mut self) {
-        if let (Some(idx), Some(root)) = (&self.git_index, &self.cache_root) {
-            self.oid_map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .flush(root, &idx.repo_id);
+        // Only a private copy can have dirty entries. Never clone a clean map on drop.
+        if let (Some(idx), Some(root)) = (&self.git_index, &self.cache_root)
+            && let Some(map) = Arc::get_mut(
+                self.oid_map
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        {
+            map.flush(root, &idx.repo_id);
         }
     }
 }
@@ -132,7 +136,7 @@ impl DiskFs {
             pinned,
             git_index: None,
             cache_root: None,
-            oid_map: Mutex::new(OidShaMap::default()),
+            oid_map: Mutex::default(),
             skip_cold_stat_digest: false,
             pool_priority: PoolPriority::Foreground,
             #[cfg(test)]
@@ -168,7 +172,7 @@ impl DiskFs {
             .flatten();
         let oid_map = match (&git_index, &cache_root) {
             (Some(idx), Some(cache)) => OidShaMap::load(cache, &idx.repo_id),
-            _ => OidShaMap::default(),
+            _ => Arc::default(),
         };
         Self {
             root: root.trim_end_matches('/').to_owned(),
@@ -232,6 +236,8 @@ mod idle;
 pub(crate) use idle::{clear_idle_caches, prune_stale_root_fds};
 mod pinned;
 use pinned::fstat_fd;
+mod snapshot_cache;
+pub(super) use snapshot_cache::SnapshotCache;
 
 thread_local! {
     static IN_BATCH: Cell<bool> = const { Cell::new(false) };
