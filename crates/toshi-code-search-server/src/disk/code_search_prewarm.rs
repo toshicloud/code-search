@@ -134,6 +134,8 @@ type FactoryFn = Arc<dyn Fn(&str) -> Result<WorkspaceCodeSearch, String> + Send 
 struct Flight {
     cancel: Arc<AtomicBool>,
     waiters: usize,
+    requested_cwd: Option<PathBuf>,
+    requested_policy: Option<Arc<SandboxReadPolicyWire>>,
 }
 
 struct Pending {
@@ -272,17 +274,27 @@ impl SessionPrewarmer {
             .pending
             .iter()
             .any(|p| p.cwd == cwd && *p.policy == policy)
+            || state.in_flight.values().any(|f| {
+                !f.cancel.load(Ordering::Acquire)
+                    && f.requested_cwd.as_deref() == Some(cwd)
+                    && f.requested_policy.as_deref() == Some(&policy)
+            })
         {
             return EnqueueOutcome::SkippedDuplicate;
         }
         if state.pending.iter().filter(|p| !p.resolving).count() >= self.max_pending {
             return EnqueueOutcome::SkippedFull;
         }
+        let policy = Arc::new(policy);
         state.pending.push_back(Pending {
             cwd: cwd.to_owned(),
-            policy: Arc::new(policy),
+            policy: Arc::clone(&policy),
             resolving: false,
-            flight: Flight::default(),
+            flight: Flight {
+                requested_cwd: Some(cwd.to_owned()),
+                requested_policy: Some(policy),
+                ..Flight::default()
+            },
         });
         if state.runners < self.max_concurrent {
             let runner = Arc::clone(&self.runner);

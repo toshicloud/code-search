@@ -4,7 +4,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
 use toshi_code_search::engine::is_denied_secret_path;
 
@@ -12,7 +13,8 @@ use super::WorkspaceCodeSearch;
 use crate::ReadPolicy;
 use crate::git_history::{CommitRecord, GitHistoryProvider};
 pub use crate::git_history::{MAX_COMMIT_BODY_BYTES, MAX_COMMITS, MAX_FILES_PER_COMMIT};
-use crate::pack::sandbox_fs::{policy_may_withhold_below, policy_partition};
+use crate::pack::path;
+use crate::pack::sandbox_fs::{check_read, policy_may_withhold_below, policy_partition};
 
 pub const MIN_JACCARD: f64 = 0.35;
 pub const MIN_CONFIDENCE: f64 = 0.60;
@@ -150,9 +152,22 @@ impl CochangeIndex {
                 timestamp,
             });
         }
+        for doc in &mut docs {
+            doc.files.shrink_to_fit();
+        }
+        docs.shrink_to_fit();
+        for list in postings.values_mut() {
+            list.shrink_to_fit();
+        }
+        postings.shrink_to_fit();
         let avg_len = total_len as f64 / docs.len().max(1) as f64;
+        let mut neighbors = Self::build_graph(&docs);
+        for peers in neighbors.values_mut() {
+            peers.shrink_to_fit();
+        }
+        neighbors.shrink_to_fit();
         Self {
-            neighbors: Self::build_graph(&docs),
+            neighbors,
             docs,
             postings,
             avg_len,
@@ -394,6 +409,13 @@ enum HistoryScope {
     Root(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildState {
+    Idle,
+    Running,
+    Done,
+}
+
 struct HistoryView {
     // A lineage is already a stable cross-worktree identity. Without one,
     // keep unrelated providers with the same root spelling separate.
@@ -403,6 +425,8 @@ struct HistoryView {
     partition: Option<String>,
     // None until built, then cache even unavailable history for this HEAD.
     index: Mutex<Option<Option<Arc<CochangeIndex>>>>,
+    build: Mutex<BuildState>,
+    ready: Condvar,
 }
 
 const MAX_HISTORY_VIEWS: usize = 16;
@@ -413,6 +437,19 @@ pub fn clear_cochange_cache() {
     let mut views = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
     views.clear();
     views.shrink_to_fit();
+}
+
+fn history_allows_for_root(root: &str, rel: &str, policy: Option<&ReadPolicy>) -> bool {
+    if is_denied_secret_path(rel) {
+        return false;
+    }
+    let Ok(joined) = path::resolve(rel, Some(root)) else {
+        return false;
+    };
+    if path::below(root, &joined).is_none() {
+        return false;
+    }
+    check_read(policy, &joined).is_ok()
 }
 
 fn history_view(
@@ -429,7 +466,15 @@ fn history_view(
             && v.provider.as_ref().zip(provider.as_ref()).is_none_or(|(a, b)| a.ptr_eq(b))
     });
     let view = hit.and_then(|at| views.remove(at)).unwrap_or_else(|| {
-        Arc::new(HistoryView { provider, scope, head, partition, index: Mutex::default() })
+        Arc::new(HistoryView {
+            provider,
+            scope,
+            head,
+            partition,
+            index: Mutex::default(),
+            build: Mutex::new(BuildState::Idle),
+            ready: Condvar::new(),
+        })
     });
     if views.len() >= MAX_HISTORY_VIEWS {
         views.pop_front();
@@ -474,27 +519,130 @@ impl WorkspaceCodeSearch {
         !is_denied_secret_path(rel) && self.validate_path(rel, policy).is_ok()
     }
 
+    /// Build or return the cached co-change graph synchronously (used by prewarm).
+    pub(crate) fn warm_cochange_sync(&self, policy: Option<&ReadPolicy>) {
+        let _ = self.cochange_index_with_mode(policy, true);
+    }
+
     /// The co-change graph of HEAD built from only the paths `policy` lets be read, so a denied file weighs on no
     /// score, count or commit-size cut.
     fn cochange_index(&self, policy: Option<&ReadPolicy>) -> Option<Arc<CochangeIndex>> {
+        self.cochange_index_with_mode(policy, false)
+    }
+
+    fn cochange_index_with_mode(
+        &self,
+        policy: Option<&ReadPolicy>,
+        wait_sync: bool,
+    ) -> Option<Arc<CochangeIndex>> {
         let provider = self.git_history.as_ref()?;
         let head = provider.head_fingerprint(&self.workspace_root)?;
         let view = history_view(provider, self.history_scope(policy), head, policy_partition(policy));
-        // Only builders of this exact view wait on one another, never unrelated Git reads.
-        let mut slot = view.index.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = slot.as_ref() {
+        if let Some(cached) = view.index.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             return cached.clone();
         }
-        let built = provider
-            .recent_commits_readable(&self.workspace_root, MAX_COMMITS, &|rel| {
-                self.history_allows(rel, policy)
-            })
-            .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
-        // A checkout racing the read must not publish the new history under the old HEAD.
-        if provider.head_fingerprint(&self.workspace_root).as_ref() == Some(&view.head) {
-            *slot = Some(built.clone());
+        let budget = if wait_sync {
+            None
+        } else {
+            provider.cochange_wait_budget()
+        };
+        let Some(budget) = budget else {
+            // Synchronous path for in-memory test providers and explicit prewarm.
+            let mut slot = view.index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = slot.as_ref() {
+                return cached.clone();
+            }
+            let max_commits = provider.cochange_max_commits().min(MAX_COMMITS);
+            let built = provider
+                .recent_commits_readable(&self.workspace_root, max_commits, &|rel| {
+                    self.history_allows(rel, policy)
+                })
+                .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
+            // A checkout racing the read must not publish the new history under the old HEAD.
+            if provider.head_fingerprint(&self.workspace_root).as_ref() == Some(&view.head) {
+                *slot = Some(built.clone());
+                *view.build.lock().unwrap_or_else(PoisonError::into_inner) = BuildState::Done;
+                view.ready.notify_all();
+            }
+            return built;
+        };
+        // Time-budgeted background build for slow process-backed git history providers.
+        let spawn = {
+            let mut state = view.build.lock().unwrap_or_else(PoisonError::into_inner);
+            if *state == BuildState::Done {
+                return view
+                    .index
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .flatten();
+            }
+            if *state == BuildState::Idle {
+                *state = BuildState::Running;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn {
+            let provider = Arc::clone(provider);
+            let root = self.workspace_root.clone();
+            let policy_owned = policy.cloned();
+            let bg_view = Arc::clone(&view);
+            let max_commits = provider.cochange_max_commits().min(MAX_COMMITS);
+            let spawned = std::thread::Builder::new()
+                .name("cochange-build".into())
+                .spawn(move || {
+                    let built = provider
+                        .recent_commits_readable(&root, max_commits, &|rel| {
+                            history_allows_for_root(&root, rel, policy_owned.as_ref())
+                        })
+                        .map(|commits| Arc::new(CochangeIndex::from_commits(&commits)));
+                    let head_matches =
+                        provider.head_fingerprint(&root).as_ref() == Some(&bg_view.head);
+                    if head_matches {
+                        *bg_view.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(built);
+                    }
+                    let mut state = bg_view.build.lock().unwrap_or_else(PoisonError::into_inner);
+                    *state = if head_matches {
+                        BuildState::Done
+                    } else {
+                        BuildState::Idle
+                    };
+                    bg_view.ready.notify_all();
+                });
+            if spawned.is_err() {
+                let mut state = view.build.lock().unwrap_or_else(PoisonError::into_inner);
+                *state = BuildState::Idle;
+                view.ready.notify_all();
+                return None;
+            }
         }
-        built
+        let deadline = Instant::now() + budget;
+        let mut state = view.build.lock().unwrap_or_else(PoisonError::into_inner);
+        while *state == BuildState::Running {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = view
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        if *state == BuildState::Done {
+            drop(state);
+            view.index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .flatten()
+        } else {
+            None
+        }
     }
 
     /// Co-change peers still indexed and readable in this workspace.

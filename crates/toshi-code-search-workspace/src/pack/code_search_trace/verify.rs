@@ -267,8 +267,14 @@ impl VerifyTests {
         if index.reports().is_empty() {
             targets.truncate(MAX_REACHING_TESTS);
         }
-        let mut commands =
-            test_reports::build_verify_commands(&memo_fs, scope.policy, root, index, &targets);
+        let (mut commands, cached_manifest_reads) = test_reports::build_verify_commands_cached(
+            &memo_fs,
+            scope.policy,
+            root,
+            search.generation(),
+            index,
+            &targets,
+        );
         // Reordered only among commands the reports rank alike, so no running total changes.
         for tied in commands.chunk_by_mut(|a, b| {
             (a.last_outcome, a.estimated_duration_ms) == (b.last_outcome, b.estimated_duration_ms)
@@ -300,6 +306,9 @@ impl VerifyTests {
                 if let Some(rel) = path::below(root, at) {
                     scope.note(PathRole::Metadata, rel);
                 }
+            }
+            for rel in &cached_manifest_reads {
+                scope.note(PathRole::Metadata, rel);
             }
         }
         lines

@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::PoolPriority;
 
 /// Idle duration after which excess worker threads above `core_threads` flush caches and exit.
-const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Core foreground workers kept warm permanently before lazy burst scaling up to [`fg_pool_threads`].
 const FG_CORE_THREADS: usize = 2;

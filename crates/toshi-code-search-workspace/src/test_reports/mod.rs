@@ -10,6 +10,7 @@
 
 pub mod cache;
 pub mod commands;
+pub mod manifest_cache;
 pub mod parsers;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use crate::pack::sandbox_fs::check_read;
 
 pub use cache::*;
 pub use commands::*;
+pub use manifest_cache::{build_verify_commands_cached, clear_verify_manifest_cache};
 pub use parsers::*;
 pub use xml::parse_junit_xml;
 

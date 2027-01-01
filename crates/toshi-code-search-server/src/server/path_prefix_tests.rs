@@ -301,3 +301,62 @@ fn cold_path_prefix_does_not_open_sibling_tracked_gitattributes_outside_lease() 
     );
     assert!(!res.text.contains("secret.rs"), "{res:?}");
 }
+
+#[test]
+fn cold_path_prefix_uses_lazy_ast_without_siblings_or_shared_pool_entry() {
+    let _pool_lock = disk::shared_pool_test_lock();
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("repo");
+    // Exceed LAZY_COLD_MIN_FILES (512) inside sub/ so cold path_prefix activates Lazy-AST.
+    for i in 0..520 {
+        fs::write(
+            repo.join(format!("sub/noise_{i}.rs")),
+            format!("pub fn filler_{i}() {{}}
+"),
+        )
+        .unwrap();
+    }
+    let cache = new_server_cache();
+    let freshness = disk::freshness::DiskFreshnessStore::default();
+    let sandbox = Some(SandboxReadPolicyWire::default());
+
+    assert!(disk::existing_shared_code_searches(&repo).is_empty());
+    let reply = search(
+        &cache,
+        &freshness,
+        1,
+        SearchParams {
+            args: json!({"query": "prefix_probe", "path_prefix": "sub"}),
+            cwd: Some(repo.to_str().unwrap().to_owned()),
+            session_id: "lazy-prefix".into(),
+            sandbox,
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(reply.error.is_none(), "{reply:?}");
+    let res: SearchResult = serde_json::from_value(reply.result).unwrap();
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.referenced_paths,
+        vec!["sub/deep/keep.rs", "sub/keep.rs"]
+    );
+    assert!(!res.text.contains("secret.rs"), "{res:?}");
+    assert!(!res.text.contains("ignored.rs"), "{res:?}");
+    assert!(
+        disk::existing_shared_code_searches(&repo).is_empty(),
+        "cold Lazy-AST path_prefix must not allocate or populate a shared pool entry"
+    );
+    // The session cache entry must stay unindexed because Lazy-AST never builds a full subtree index.
+    let effective = effective_policy(
+        &SandboxReadPolicyWire::default(),
+        repo.to_str().unwrap(),
+        &repo,
+    )
+    .unwrap();
+    assert!(
+        cache
+            .warm_covering("lazy-prefix", Some(&effective), repo.join("sub").to_str().unwrap())
+            .is_none(),
+        "cold Lazy-AST path_prefix must not populate a warm session index"
+    );
+}

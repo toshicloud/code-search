@@ -602,3 +602,89 @@ fn trace_without_a_history_provider_emits_no_also_changed_line() {
         assert!(!text.contains("also changed with:"), "{query}: {text}");
     }
 }
+
+#[test]
+fn time_budgeted_cochange_builds_in_background_and_serves_next_call() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct SlowProvider {
+        commits: Vec<CommitRecord>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+        max_seen: AtomicUsize,
+    }
+    impl GitHistoryProvider for SlowProvider {
+        fn head_fingerprint(&self, _root: &str) -> Option<String> {
+            Some("deadbeef".into())
+        }
+        fn recent_commits(&self, _root: &str, max_commits: usize) -> Option<Vec<CommitRecord>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.max_seen.store(max_commits, Ordering::Release);
+            let (lock, cv) = &*self.release;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+            Some(self.commits.clone())
+        }
+        fn cochange_wait_budget(&self) -> Option<Duration> {
+            Some(Duration::from_millis(25))
+        }
+        fn cochange_max_commits(&self) -> usize {
+            42
+        }
+    }
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let commits: Vec<CommitRecord> = (0..3)
+        .map(|k| plain(&format!("c{k}"), &["src/a.rs", "src/b.rs"]))
+        .collect();
+    let provider = Arc::new(SlowProvider {
+        commits,
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+        max_seen: AtomicUsize::new(0),
+    });
+    let files = [
+        ("/w/src/a.rs", "fn alpha() {}\n"),
+        ("/w/src/b.rs", "fn beta() {}\n"),
+    ];
+    let mut search = WorkspaceCodeSearch::new("/w")
+        .unwrap()
+        .with_git_history(provider.clone());
+    search.index_workspace(&MemFs::new(&files), None).unwrap();
+
+    // First call returns promptly within budget while the single background build continues.
+    let start = Instant::now();
+    let first = search.also_changed_with("src/a.rs", 5, |_| true);
+    assert!(first.is_empty());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "first call stalled for {:?}",
+        start.elapsed()
+    );
+
+    // Concurrent second call while still building does not spawn a duplicate git log.
+    let second = search.also_changed_with("src/a.rs", 5, |_| true);
+    assert!(second.is_empty());
+
+    // Release background builder and confirm the next call hits the completed cache immediately.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peers = Vec::new();
+    while Instant::now() < deadline {
+        peers = search.also_changed_with("src/a.rs", 5, |_| true);
+        if !peers.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(paths(&peers), vec!["src/b.rs"]);
+    assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+    assert_eq!(provider.max_seen.load(Ordering::Acquire), 42);
+}

@@ -627,4 +627,70 @@ mod tests {
         assert_eq!(total, heap1 + heap2 + id1.1, "shared shard bytes must be counted only once");
         assert!(total < heap1 + heap2 + id1.1 * 2);
     }
+
+    #[test]
+    fn enqueue_scoped_dedupes_in_flight_walk_and_promotes_to_ready() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "toshi-prewarm-dedupe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn promoted_symbol() {}\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        let root_str = root.to_str().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let walks = Arc::new(AtomicUsize::new(0));
+        let walks_bg = Arc::clone(&walks);
+
+        let pool = Arc::new(SharedWorkspacePool::with_capacity(2));
+        let prewarmer = Arc::new(SessionPrewarmer::new(
+            Duration::from_secs(60),
+            2,
+            8,
+            8,
+            Arc::new(|_, _| true),
+            Arc::clone(&pool),
+            Arc::new(move |r| {
+                walks_bg.fetch_add(1, Ordering::AcqRel);
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                WorkspaceCodeSearch::new(r)
+            }),
+        ));
+
+        let policy = SandboxReadPolicyWire::default();
+        assert_eq!(
+            prewarmer.enqueue_scoped(root_str, policy.clone()),
+            crate::disk::code_search_prewarm::EnqueueOutcome::Queued
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While the first walk is actively in flight, duplicate requests must not queue another walk.
+        assert_eq!(
+            prewarmer.enqueue_scoped(root_str, policy.clone()),
+            crate::disk::code_search_prewarm::EnqueueOutcome::SkippedDuplicate
+        );
+        let _ = release_tx.send(());
+        prewarmer.wait_idle();
+
+        assert_eq!(walks.load(Ordering::Acquire), 1);
+        let eff = crate::disk::read_policy::effective_policy(&policy, root_str, &root).unwrap();
+        let ready = pool
+            .lookup_ready(PoolKey::new(&root, &eff))
+            .expect("background prewarm promoted workspace to ready");
+        assert!(ready.read().unwrap().is_workspace_indexed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

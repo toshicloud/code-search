@@ -51,17 +51,64 @@ impl WorkspaceCodeSearch {
         cache_listings_below: usize,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<DiscoveredWorkspace, String> {
+        let root = self.workspace_root.clone();
+        self.discover_from(
+            fs,
+            policy,
+            &root,
+            false,
+            max_files,
+            cache_listings_below,
+            is_cancelled,
+        )
+    }
+
+    /// Subtree-scoped sibling of [`Self::discover_files_with_cancel`]: reads only the workspace
+    /// root `.gitignore` (matching [`WorkspaceCodeSearch::index_subtree`]) and walks exclusively
+    /// `folder`, never listing the workspace root, sibling directories, or `.git/` metadata.
+    /// Returned paths are workspace-relative.
+    pub(crate) fn discover_subtree_files_with_cancel(
+        &mut self,
+        fs: &dyn Fs,
+        policy: Option<&ReadPolicy>,
+        folder: &str,
+        max_files: usize,
+        cache_listings_below: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<DiscoveredWorkspace, String> {
+        self.discover_from(
+            fs,
+            policy,
+            folder,
+            true,
+            max_files,
+            cache_listings_below,
+            is_cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn discover_from(
+        &mut self,
+        fs: &dyn Fs,
+        policy: Option<&ReadPolicy>,
+        start_folder: &str,
+        subtree_only: bool,
+        max_files: usize,
+        cache_listings_below: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<DiscoveredWorkspace, String> {
         self.reset_empty();
         if is_cancelled() {
             return Err(WALK_CANCELLED.to_owned());
         }
-        sandbox_fs::check_read(policy, &self.workspace_root).map_err(|error| error.to_string())?;
+        sandbox_fs::check_read(policy, start_folder).map_err(|error| error.to_string())?;
         let rules = self.read_gitignore(fs, policy);
         self.gitignore_unreadable = rules.is_err();
         rules?;
 
         let mut folders: VecDeque<(String, usize)> =
-            VecDeque::from([(self.workspace_root.clone(), 0usize)]);
+            VecDeque::from([(start_folder.to_owned(), 0usize)]);
         let mut files: Vec<(String, String)> = Vec::new();
         let mut cached_lists: HashMap<String, Vec<Stat>> = HashMap::new();
         let mut caching = cache_listings_below > 0;
@@ -98,9 +145,21 @@ impl WorkspaceCodeSearch {
                         }
                         entries
                     }
-                    Err(error) if folder != &self.workspace_root => {
+                    Err(error) if folder != start_folder => {
                         skip(&mut stats, error)?;
                         continue;
+                    }
+                    Err(_error)
+                        if subtree_only
+                            && fs
+                                .stat(start_folder)
+                                .is_ok_and(|st| st.is_some_and(|e| !e.dir)) =>
+                    {
+                        // Single-file path_prefix: let cold_subtree_answer index the file directly.
+                        return Ok(DiscoveredWorkspace {
+                            files: Vec::new(),
+                            cached_lists: HashMap::new(),
+                        });
                     }
                     Err(error) => return Err(fs_error(error)),
                 };
@@ -112,7 +171,7 @@ impl WorkspaceCodeSearch {
                         .filter_map(|e| child(folder, &e.path))
                         .find(|at| at.rsplit('/').next() == Some(name))
                 };
-                if folder == &self.workspace_root {
+                if !subtree_only && folder == &self.workspace_root {
                     if named(GIT_DIR, true).is_some() {
                         load_root_git_exclude(self, fs, policy, &mut stats)?;
                     }

@@ -78,7 +78,7 @@ pub(super) fn when_cold(
     let outcome = match prefix {
         None => cold_answer(lock, cold, folder, ask, how),
         Some(prefix) => Cold::Answered(Box::new(cold_subtree_answer(
-            lock, cold, folder, prefix, ask,
+            lock, cold, folder, prefix, ask, how,
         ))),
     };
     // The flight ends once what it walked is installed or merged, never before.
@@ -105,6 +105,7 @@ fn cold_answer(
         match lazy::try_lazy_search(
             &root,
             ask.under,
+            None,
             max_file_bytes,
             ask.args,
             ask.fs,
@@ -227,7 +228,35 @@ fn cold_subtree_answer(
     folder: &str,
     prefix: &str,
     ask: &Asking<'_, '_>,
+    how: &Answering<'_>,
 ) -> Outcome {
+    let mut replay_fs: Option<ReplayListFs<'_>> = None;
+    if how.allow_lazy {
+        let root = walked.workspace_root().to_owned();
+        let max_file_bytes = walked.max_file_bytes();
+        match lazy::try_lazy_search(
+            &root,
+            ask.under,
+            Some((folder, prefix)),
+            max_file_bytes,
+            ask.args,
+            ask.fs,
+            ask.policy,
+            ask.services,
+            ask.selection,
+            ask.is_cancelled,
+        ) {
+            LazyOutcome::Answered(outcome) => return outcome,
+            LazyOutcome::Cancelled => return Err(Failure::Host(FsError::cancelled())),
+            LazyOutcome::Error(err) => return unindexed(err),
+            LazyOutcome::BelowThreshold(cached_lists) => {
+                if !cached_lists.is_empty() {
+                    replay_fs = Some(ReplayListFs::new(ask.fs, cached_lists));
+                }
+            }
+        }
+    }
+    let walk_fs: &dyn Fs = replay_fs.as_ref().map_or(ask.fs, |replay| replay);
     let (args, limit) = (ask.args, ask.args.display_limit());
     let scope = Scope::new(Some(prefix), &[], ask.policy, ask.fs)
         .with_services(ask.services)
@@ -236,7 +265,7 @@ fn cold_subtree_answer(
     for walk in 1..=MAX_COLD_WALKS {
         if let Err(error) = ask.services.walk_foreground(
             &mut walked,
-            ask.fs,
+            walk_fs,
             ask.policy,
             Some(folder),
             ask.is_cancelled,

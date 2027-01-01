@@ -257,7 +257,7 @@ impl WorkspaceCodeSearch {
     /// [`Self::prewarm_cochange`] for the history `policy` lets be read.
     pub fn prewarm_cochange_readable(&self, policy: Option<&ReadPolicy>) {
         if !self.gitignore_unreadable && self.git_history.is_some() {
-            let _ = self.also_changed_readable("", 0, policy, |_| false);
+            self.warm_cochange_sync(policy);
         }
     }
     /// Whether the index holds only part of the workspace because its last walk stopped at a limit.
