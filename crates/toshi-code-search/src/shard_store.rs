@@ -41,6 +41,25 @@ pub trait IndexShardStore: Send + Sync {
     /// store can't keep them.
     fn store_shard(&self, key: &str, bytes: &[u8]) -> Option<ShardBytes>;
 
+    /// Call `write_body` once for a complete shard, including its header and digest, in order.
+    /// A streaming store can supply a buffered file and publish only after success.
+    /// The compatibility path buffers once and delegates to [Self::store_shard].
+    fn store_shard_streaming(
+        &self,
+        key: &str,
+        total_len: u64,
+        write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Option<ShardBytes> {
+        let len = usize::try_from(total_len).ok()?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        write_body(&mut bytes).ok()?;
+        if bytes.len() != len {
+            return None;
+        }
+        self.store_shard(key, &bytes)
+    }
+
     /// Load and open the shard kept under `key`.
     ///
     /// Stores that retain `Weak<ImmutableShard>` handles can override this so sibling worktrees
@@ -199,6 +218,26 @@ impl IndexShardStore for InMemoryShardStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_stream_preserves_v12_bytes_and_length() {
+        use crate::engine::CodeSearchIndex;
+        let mut index = CodeSearchIndex::new();
+        for (path, text) in [
+            ("src/lib.rs", "pub use crate::utils::do_it as run;\npub fn invoke() { run(); }\n"),
+            ("src/utils.rs", "pub fn do_it() {}\n"),
+            ("README.md", "Call invoke() from here.\n"),
+        ] {
+            assert!(index.upsert_file(path, text));
+        }
+        let store = InMemoryShardStore::new();
+        assert!(index.seal_to_shard(&store, "original"));
+        let original = store.load_shard("original").unwrap();
+        assert_eq!(crate::sha256::sha256_hex(original.as_ref().as_ref()), "b96b90d01260f690dd0ed4638fb07fb0d4367c1e9b74057a5fde550ad114b319");
+        assert!(index.seal_to_shard(&store, "reseal"));
+        let resealed = store.load_shard("reseal").unwrap();
+        assert_eq!(original.as_ref().as_ref(), resealed.as_ref().as_ref());
+    }
 
     #[test]
     fn in_memory_shard_store_counts_loads_and_writes() {

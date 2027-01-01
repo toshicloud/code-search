@@ -6,12 +6,16 @@
 
 use std::sync::{Condvar, Mutex};
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
+#[cfg(test)]
+use tree_sitter::Parser;
 
 use super::super::ast::{AstLang, Ctx, start_line};
 use super::super::ast_langs;
 use super::super::symbols::{SymbolDef, SymbolKind};
-use super::{Access, MAX_PARSE_BYTES};
+use super::Access;
+#[cfg(test)]
+use super::MAX_PARSE_BYTES;
 
 /// Outcome of classifying a single lexical mention of a target symbol or alias.
 pub(super) enum MentionStatus { Accounted, SetAside, Open(super::FrontierReason) }
@@ -94,6 +98,7 @@ pub(super) fn extract_target_sig(path: &str, content: &str, symbol: &SymbolDef, 
 }
 
 /// Keep the defining tree for the census even when its signature cannot be proven.
+#[cfg(test)]
 pub(super) fn extract_target_sig_with_parser(
     parser: &mut Parser, path: &str, content: &str, symbol: &SymbolDef, container: Option<&str>,
 ) -> (TargetSig, Option<Tree>) {
@@ -108,7 +113,7 @@ pub(super) fn extract_target_sig_with_parser(
     (signature(ctx, &tree, symbol, container), Some(tree))
 }
 
-fn signature(ctx: Ctx<'_>, tree: &Tree, symbol: &SymbolDef, container: Option<&str>) -> TargetSig {
+pub(super) fn signature(ctx: Ctx<'_>, tree: &Tree, symbol: &SymbolDef, container: Option<&str>) -> TargetSig {
     let (mut matched, mut stack) = (None, vec![tree.root_node()]);
     while let Some(node) = stack.pop() {
         let pkind = node.parent().map_or("", |p| p.kind());

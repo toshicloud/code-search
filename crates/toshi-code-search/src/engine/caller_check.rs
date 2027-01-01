@@ -246,87 +246,105 @@ pub(super) fn census<'d>(
     docs: impl IntoIterator<Item = (&'d str, &'d str)>,
 ) -> CallerCheckReport {
     census_with_hashes(
-        graph,
-        compiler_edges,
-        path,
-        symbol,
-        reported,
-        allowed,
+        graph, compiler_edges, &[(path, symbol, reported)], allowed,
         docs.into_iter().map(|(p, text)| (p, text, None)),
-    )
+    ).0.remove(0)
 }
 
-/// Like [`census`], carrying each document's precomputed SHA-256 digest into the parse cache when available.
+/// One sorted census and tree traversal, with independent signatures and frontiers.
+/// The failure bit is independent of the capped list of visible frontier sites.
 pub(super) fn census_with_hashes<'d>(
     graph: GraphView<'_>,
     compiler_edges: Option<&CompilerEdgeStore>,
-    path: &str,
-    symbol: &SymbolDef,
-    reported: &SymbolGraph,
+    targets: &[(&str, &SymbolDef, &SymbolGraph)],
     allowed: &HashSet<&'d str>,
     docs: impl IntoIterator<Item = (&'d str, &'d str, Option<[u8; 32]>)>,
-) -> CallerCheckReport {
-    let mut raw_docs: Vec<(&str, &str, Option<[u8; 32]>)> = docs.into_iter().collect();
-    raw_docs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let docs: Vec<(&str, &str)> = raw_docs.iter().map(|&(p, text, _)| (p, text)).collect();
-    let hashes: Vec<Option<[u8; 32]>> = raw_docs.iter().map(|&(_, _, hash)| hash).collect();
-    let container = graph.container_of(path, symbol);
-    let def_idx = docs.binary_search_by_key(&path, |d| d.0).ok().filter(|_| symbol.kind == SymbolKind::Function);
-    let sig_slot = TargetSigSlot::default();
-    if def_idx.is_none() {
-        sig_slot.publish(TargetSig::default());
-    }
-    let reported = reported.callers.iter().chain(&reported.tests).map(|e| (e.path.as_str(), e.line)).collect();
-    let extra = candidates::doc_extra_targets(graph, symbol, &docs);
-    let method_containers = graph.method_containers(&symbol.name, &|p| allowed.contains(p));
-    let polymorphism = Polymorphism::of(&graph, compiler_edges, path, symbol, container, allowed);
-    let make_census = || Census {
-        graph, path, symbol, container, allowed, reported: &reported, doc_extra_targets: &extra,
-        polymorphism: &polymorphism,
-        sig_slot: &sig_slot, target_sig: OnceCell::new(), doc_imports: OnceCell::new(),
+) -> (Vec<CallerCheckReport>, bool) {
+    let mut raw: Vec<_> = docs.into_iter().collect();
+    raw.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let docs: Vec<_> = raw.iter().map(|&(p, text, _)| (p, text)).collect();
+    let extra = candidates::doc_extra_targets(graph, targets[0].1, &docs);
+    let method_containers = graph.method_containers(&targets[0].1.name, &|p| allowed.contains(p));
+    let mut definitions = Vec::new();
+    let states: Vec<_> = targets.iter().map(|&(path, symbol, reported)| {
+        let container = graph.container_of(path, symbol);
+        let sig = TargetSigSlot::default();
+        if symbol.kind == SymbolKind::Function && let Ok(i) = docs.binary_search_by_key(&path, |d| d.0) {
+            if !definitions.contains(&i) {
+                definitions.push(i);
+            }
+        } else {
+            sig.publish(TargetSig::default());
+        }
+        let edges = reported.callers.iter().chain(&reported.tests).map(|e| (e.path.as_str(), e.line)).collect();
+        let poly = Polymorphism::of(&graph, compiler_edges, path, symbol, container, allowed);
+        (container, sig, edges, poly)
+    }).collect();
+    let make_census = || targets.iter().zip(&states).map(|(&(path, symbol, _), (container, sig, edges, poly))| Census {
+        graph, path, symbol, container: *container, allowed, reported: edges, doc_extra_targets: &extra,
+        polymorphism: poly, sig_slot: sig, target_sig: OnceCell::new(), doc_imports: OnceCell::new(),
         known_types: KnownTypeCache::new(&method_containers),
-    };
+    }).collect::<Vec<_>>();
 
-    // Dispatch large files first, independently of the path order used to merge the frontier.
-    let mut work_order: Vec<_> = (0..docs.len()).filter(|&i| Some(i) != def_idx).collect();
+    let mut work_order: Vec<_> = (0..docs.len()).filter(|i| !definitions.contains(i)).collect();
     work_order.sort_unstable_by_key(|&i| std::cmp::Reverse(docs[i].1.len()));
     let next = AtomicUsize::new(0);
-    let scan = |definition: Option<usize>| {
-        let mut census = make_census();
+    let scan = |defs: &[usize]| {
+        let mut group = make_census();
         let mut parser = ScanParser::default();
         let mut scans = Vec::new();
-        if let Some(i) = definition {
-            let (sig, tree) = set_aside::extract_target_sig_with_parser(
-                &mut parser.inner, path, docs[i].1, symbol, container,
-            );
-            sig_slot.publish(sig);
-            // The parser's language cache is still empty: extraction set its own language.
-            scans.push((i, census.scan_file(&mut parser, docs[i], hashes[i], Parse::Definition(tree))));
+        // Publish every signature before classifying a definition that could call a sibling.
+        let mut trees = Vec::new();
+        for &i in defs {
+            let (path, text) = docs[i];
+            let lang = AstLang::from_path(path).filter(|_| text.len() <= MAX_PARSE_BYTES);
+            let tree = lang.and_then(|l| parser.parse(l, text, raw[i].2));
+            for c in group.iter().filter(|c| c.path == path && c.symbol.kind == SymbolKind::Function) {
+                let sig = lang.zip(tree.as_ref()).map_or_else(TargetSig::default, |(lang, tree)| {
+                    let ctx = Ctx { src: text.as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };
+                    set_aside::signature(ctx, tree, c.symbol, c.container)
+                });
+                c.sig_slot.publish(sig);
+            }
+            trees.push((i, tree, lang.is_some()));
+        }
+        for (i, tree, attempted) in trees {
+            let failed = attempted && tree.is_none();
+            let mut results = Census::scan_file(&mut group, &mut parser, docs[i], raw[i].2, Parse::Definition(tree));
+            // Signature extraction may fail even when the word gate skips classification.
+            results[0].transient |= failed;
+            scans.push((i, results));
         }
         while let Some(&i) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            scans.push((i, census.scan_file(&mut parser, docs[i], hashes[i], Parse::Fresh)));
+            scans.push((i, Census::scan_file(&mut group, &mut parser, docs[i], raw[i].2, Parse::Fresh)));
         }
         scans
     };
-    let mut per_file: Vec<_> = (0..docs.len()).map(|_| FileScan::default()).collect();
-    let mut merge = |scans: Vec<(usize, FileScan)>| {
-        for (i, scan) in scans {
-            per_file[i] = scan;
+    let mut per_target: Vec<Vec<FileScan>> = targets.iter()
+        .map(|_| (0..docs.len()).map(|_| FileScan::default()).collect()).collect();
+    let mut transient = false;
+    let mut merge = |scans: Vec<(usize, Vec<FileScan>)>| {
+        for (i, results) in scans {
+            for (files, result) in per_target.iter_mut().zip(results) {
+                transient |= result.transient;
+                files[i] = result;
+            }
         }
     };
     if docs.len() >= 2 && (docs.len() >= 8 || docs.iter().map(|d| d.1.len()).sum::<usize>() >= 16_384) {
         std::thread::scope(|s| {
-            let _guard = SigProducer(&sig_slot);
-            let threads: Vec<_> = (1..docs.len().min(8)).map(|_| s.spawn(|| scan(None))).collect();
-            merge(scan(def_idx));
+            let _guards: Vec<_> = states.iter().map(|(_, sig, ..)| SigProducer(sig)).collect();
+            let threads: Vec<_> = (1..docs.len().min(8)).map(|_| s.spawn(|| scan(&[]))).collect();
+            merge(scan(&definitions));
             for w in threads {
                 merge(w.join().expect("caller census"));
             }
         });
     } else {
-        merge(scan(def_idx));
+        merge(scan(&definitions));
     }
-    make_census().report(&docs, per_file)
+    let reports = make_census().iter().zip(per_target).map(|(c, files)| c.report(&docs, files)).collect();
+    (reports, transient)
 }
 
 enum Parse {
@@ -354,8 +372,9 @@ impl ScanParser {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FileScan {
+    transient: bool,
     unverified_files: usize,
     sites: Vec<(usize, FrontierReason)>,
     omitted: usize,
@@ -444,42 +463,48 @@ impl Census<'_> {
     fn scan_chunk(&mut self, docs: &[(&str, &str)], slots: &mut [FileScan]) {
         let mut parser = ScanParser::default();
         for (&doc, slot) in docs.iter().zip(slots) {
-            *slot = self.scan_file(&mut parser, doc, None, Parse::Fresh);
+            *slot = Self::scan_file(std::slice::from_mut(self), &mut parser, doc, None, Parse::Fresh).remove(0);
         }
     }
 
     fn scan_file(
-        &mut self,
+        group: &mut [Self],
         parser: &mut ScanParser,
         (doc_path, content): (&str, &str),
         precomputed_sha256: Option<[u8; 32]>,
         parse: Parse,
-    ) -> FileScan {
-        self.doc_imports.take();
-        let mut report = FileScan::default();
-        let name = self.symbol.name.as_str();
+    ) -> Vec<FileScan> {
+        for c in &mut *group {
+            c.doc_imports.take();
+        }
+        let mut reports = vec![FileScan::default(); group.len()];
+        let name = group[0].symbol.name.as_str();
         let mut targets = vec![name];
-        if let Some(extra) = self.doc_extra_targets.get(doc_path) {
+        if let Some(extra) = group[0].doc_extra_targets.get(doc_path) {
             targets.extend(extra.iter().map(String::as_str));
         }
         if !targets.iter().any(|t| contains_ident_word(content, t)) {
-            return report;
+            return reports;
         }
         let lang = AstLang::from_path(doc_path);
         if lang.is_none() && super::sfc::is_sfc_path(doc_path) {
-            sfc_census::scan_sfc_file(self, &mut parser.inner, doc_path, content, &targets, &mut report);
+            for (c, report) in group.iter().zip(&mut reports) {
+                sfc_census::scan_sfc_file(c, &mut parser.inner, doc_path, content, &targets, report);
+            }
             parser.last_lang = None;
-            return report;
+            return reports;
         }
         let Some(lang) = lang.filter(|_| content.len() <= MAX_PARSE_BYTES) else {
             let lines = word_lines(content, name);
             if !lines.is_empty() {
-                report.unverified_files += 1;
-                for line in lines {
-                    report.open(line, FrontierReason::MacroOrUnparsed);
+                for report in &mut reports {
+                    report.unverified_files += 1;
+                    for &line in &lines {
+                        report.open(line, FrontierReason::MacroOrUnparsed);
+                    }
                 }
             }
-            return report;
+            return reports;
         };
         let tree = match parse {
             Parse::Fresh => parser.parse(lang, content, precomputed_sha256),
@@ -487,12 +512,15 @@ impl Census<'_> {
         };
         let Some(tree) = tree else {
             let first = word_lines(content, name).first().copied().unwrap_or(0);
-            report.unverified_files += 1;
-            report.open(first, FrontierReason::UnreadableOrDrifted);
-            return report;
+            for report in &mut reports {
+                report.transient = true;
+                report.unverified_files += 1;
+                report.open(first, FrontierReason::UnreadableOrDrifted);
+            }
+            return reports;
         };
         let ctx = Ctx { src: content.as_bytes(), lang, header: doc_path.to_ascii_lowercase().ends_with(".h") };
-        let mut open: BTreeMap<usize, FrontierReason> = BTreeMap::new();
+        let mut open = vec![BTreeMap::new(); group.len()];
         let mut cursor = tree.walk();
         let mut stack = vec![tree.root_node()];
         let mut children = Vec::new();
@@ -506,11 +534,13 @@ impl Census<'_> {
             }
             if NAME_KINDS.contains(&node.kind()) && targets.contains(&ctx.text(node)) {
                 let line = start_line(node);
-                if let std::collections::btree_map::Entry::Vacant(slot) = open.entry(line) {
-                    match self.classify(&ctx, doc_path, node, line) {
-                        MentionStatus::Accounted => {}
-                        MentionStatus::SetAside => report.set_aside_count += 1,
-                        MentionStatus::Open(reason) => { slot.insert(reason); }
+                for ((c, sites), report) in group.iter().zip(&mut open).zip(&mut reports) {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = sites.entry(line) {
+                        match c.classify(&ctx, doc_path, node, line) {
+                            MentionStatus::Accounted => {}
+                            MentionStatus::SetAside => report.set_aside_count += 1,
+                            MentionStatus::Open(reason) => { slot.insert(reason); }
+                        }
                     }
                 }
             }
@@ -525,10 +555,12 @@ impl Census<'_> {
             }
             stack.extend(children.drain(..).rev());
         }
-        for (line, reason) in open {
-            report.open(line, reason);
+        for (sites, report) in open.into_iter().zip(&mut reports) {
+            for (line, reason) in sites {
+                report.open(line, reason);
+            }
         }
-        report
+        reports
     }
 
     /// Classifies the mention at `node` as accounted for, soundly set aside, or open.

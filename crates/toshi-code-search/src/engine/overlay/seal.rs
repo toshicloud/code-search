@@ -14,7 +14,7 @@ impl CodeSearchIndex {
 
     /// Every live doc of both layers as one shard's bytes. The delta's terms keep their ids and its docs theirs;
     /// a live base doc is named past every delta id, and a base term the delta lacks takes the next id.
-    pub(super) fn live_shard_bytes(&self, external_content: bool) -> Option<Vec<u8>> {
+    pub(super) fn live_shard(&self, external_content: bool) -> Option<EncodedShard> {
         let offset = self.next_doc_id;
         let mut base_terms = Vec::new();
         let mut terms: Vec<&str> = (0..self.interner.count()).map(|id| self.interner.term_str(id as TermId)).collect();
@@ -102,13 +102,9 @@ impl CodeSearchIndex {
         }
         let paths = &self.path_to_id;
         let names = Default::default();
-        let graph = self.graph_view(&names).shard_input(offset, |path| paths.get(path).copied())?;
+        let graph = self.graph_view(&names).shard_input(offset, paths)?;
         let compiler_edges = self.encode_live_compiler_edges().ok()?;
         let input = ShardInput { docs, terms, fields: field_inputs, graph };
-        if external_content {
-            write_shard_file_sliced(&input, &compiler_edges).ok()
-        } else {
-            write_shard_with_compiler_edges(&input, &compiler_edges).ok()
-        }
+        encode_shard(&input, compiler_edges, external_content).ok()
     }
 }

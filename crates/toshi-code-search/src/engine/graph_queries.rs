@@ -87,53 +87,141 @@ impl CodeSearchIndex {
         reported: &SymbolGraph,
         allow_path: impl Fn(&str) -> bool,
     ) -> CallerCheckReport {
-        if !allow_path(path) {
+        self.check_callers(path, symbol, reported, Some(&allow_path))
+    }
+
+    /// Check the entire live index without evaluating a path predicate on memo hits.
+    pub fn caller_check_all(&self, path: &str, symbol: &SymbolDef, reported: &SymbolGraph) -> CallerCheckReport {
+        self.check_callers(path, symbol, reported, None)
+    }
+
+    fn check_callers(
+        &self, path: &str, symbol: &SymbolDef, reported: &SymbolGraph, filter: Option<&dyn Fn(&str) -> bool>,
+    ) -> CallerCheckReport {
+        if filter.is_some_and(|allow| !allow(path)) {
             return CallerCheckReport::unverified(None);
         }
-        let present = self
-            .symbols_in(path)
-            .iter()
-            .any(|s| s == symbol || (s.name == symbol.name && s.start_line == symbol.start_line));
-        if symbol.name.is_empty() || !present {
-            return CallerCheckReport::unverified(Some(path.to_owned()));
+        // An opaque predicate may change between calls. Recheck membership, but don't
+        // sort, hash or allocate paths on a full-scope hit. None identifies this
+        // generation's entire live set; filtered scopes use stable layer/doc ids.
+        let mut excluded = Vec::new();
+        if let Some(allow) = filter {
+            for (id, doc) in self.live_docs() {
+                if !allow(doc.path()) {
+                    excluded.push(id);
+                }
+            }
         }
-        let admitted: HashSet<&str> = self.live_docs().map(|(_, d)| d.path()).filter(|p| allow_path(p)).collect();
-        let compiler_edges_guard = self.compiler_edges();
+        let edges = self.compiler_edges();
         let version = self.content_version.load(Ordering::Acquire);
-        let key = CallerCheckCacheKey {
-            path: path.to_owned(),
-            symbol_name: symbol.name.clone(),
-            symbol_kind: symbol.kind,
-            start_line: symbol.start_line,
-            end_line: symbol.end_line,
-            admitted_digest: hash_admitted_paths(&admitted),
-            reported_digest: hash_reported_edges(reported),
+        let scope = if excluded.is_empty() {
+            None
+        } else {
+            let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((v, ids, digest)) = &cache.scope
+                && *v == version && ids == &excluded
+            {
+                Some(*digest)
+            } else {
+                let mut hash = Sha256::new();
+                for id in &excluded {
+                    hash.update(id.to_le_bytes());
+                }
+                let digest = hash.finalize().into();
+                cache.scope = Some((version, excluded.clone(), digest));
+                Some(digest)
+            }
         };
+        let key = CallerCheckCacheKey::new(path, symbol, reported, scope);
         {
             let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(hit) = cache.get(version, &key) {
                 return hit;
             }
-            #[cfg(test)]
-            {
-                cache.misses += 1;
+        }
+        let present = self.symbols_in(path).iter()
+            .any(|s| s == symbol || (s.name == symbol.name && s.start_line == symbol.start_line));
+        if symbol.name.is_empty() || !present {
+            return CallerCheckReport::unverified(Some(path.to_owned()));
+        }
+        #[cfg(test)]
+        {
+            self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).misses += 1;
+        }
+        let excluded: HashSet<_> = excluded.into_iter().collect();
+        let admitted: HashSet<_> = self.live_docs().filter(|(id, _)| !excluded.contains(id)).map(|(_, d)| d.path()).collect();
+        let (texts, shareable, read_failed) = self.census_inputs(path, symbol, reported, &admitted);
+        let names = Default::default();
+        let graph = self.graph_view(&names);
+        let mut siblings = Vec::new();
+        // Trace asks for one definition at a time. Warm only a bounded group with
+        // identical inputs. A different scope or read-back edge set still misses.
+        if shareable && !read_failed {
+            let allow = |p: &str| admitted.contains(p);
+            const MAX_SIBLINGS: usize = 7;
+            let mut defs = graph.sibling_defs(&symbol.name)
+                .filter(|(p, s)| allow(p) && (*p != path || s != symbol)).peekable();
+            let candidates: HashSet<_> = if defs.peek().is_some() {
+                texts.iter().map(|d| d.path.as_str()).collect()
+            } else {
+                HashSet::new()
+            };
+            for (other, def) in defs.take(MAX_SIBLINGS).filter(|(p, _)| candidates.contains(p)) {
+                let caps = GraphCaps { callees: 0, ..GraphCaps::TRACE };
+                let mut g = graph.symbol_graph(other, &def, caps, allow);
+                graph.merge_compiler_edges_into_symbol_graph(&edges, other, &def, caps, &allow, &mut g);
+                if g.callers.iter().chain(&g.tests).all(|e| candidates.contains(e.path.as_str())) {
+                    siblings.push((other, def, g));
+                }
             }
         }
-        // Only the files that can name the symbol are inflated; the census still counts and resolves over every admitted one.
-        let texts = self.census_candidates(path, symbol, reported, &admitted);
+        let mut targets = vec![(path, symbol, reported)];
+        targets.extend(siblings.iter().map(|(p, s, g)| (*p, s, g)));
         let docs = texts.iter().filter(|d| !d.unreadable).map(|d| {
             (d.path.as_str(), &*d.text, self.find(d.path.as_str()).and_then(DocRef::sha256))
         });
-        let mut report = caller_check::census_with_hashes(
-            self.graph_view(&Default::default()), Some(&compiler_edges_guard), path, symbol, reported, &admitted, docs,
+        let (mut reports, parse_failed) = caller_check::census_with_hashes(
+            graph, Some(&edges), &targets, &admitted, docs,
         );
         for d in texts.iter().filter(|d| d.unreadable) {
-            report.mark_unverified(Some(d.path.as_str().to_owned()), 0);
+            reports[0].mark_unverified(Some(d.path.as_str().to_owned()), 0);
         }
-        // Never cache reports with unverified files (including transient external-content read failures).
-        if report.unverified_files == 0 {
-            self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).insert(version, key, report.clone());
+        if !read_failed && !parse_failed {
+            let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            for ((p, s, g), result) in targets.iter().zip(&reports).skip(1) {
+                cache.insert(version, CallerCheckCacheKey::new(p, s, g, scope), result.clone());
+            }
+            cache.insert(version, key, reports[0].clone());
         }
-        report
+        reports.swap_remove(0)
     }
+}
+
+impl CallerCheckCacheKey {
+    fn new(path: &str, symbol: &SymbolDef, reported: &SymbolGraph, scope: Option<[u8; 32]>) -> Self {
+        Self {
+            path: path.to_owned(),
+            symbol_name: symbol.name.clone(),
+            symbol_kind: symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            admitted_digest: scope,
+            reported_digest: hash_reported_edges(reported),
+        }
+    }
+}
+
+fn hash_reported_edges(reported: &SymbolGraph) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for edges in [reported.callers.as_slice(), reported.tests.as_slice()] {
+        let mut pairs: Vec<(&str, usize)> = edges.iter().map(|e| (e.path.as_str(), e.line)).collect();
+        pairs.sort_unstable();
+        h.update((pairs.len() as u64).to_le_bytes());
+        for (path, line) in pairs {
+            h.update((path.len() as u64).to_le_bytes());
+            h.update(path.as_bytes());
+            h.update((line as u64).to_le_bytes());
+        }
+    }
+    h.finalize().into()
 }

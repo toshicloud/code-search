@@ -278,6 +278,56 @@ fn caller_check_report_cache_hits_and_invalidates_on_scope_reported_and_mutation
 }
 
 #[test]
+fn deterministic_partial_report_skips_all_tree_lookups_on_repeat() {
+    use super::{AstLang, parse_cache};
+    let _guard = parse_cache::test_shared_guard();
+    let mut index = CodeSearchIndex::new();
+    let src = "pub fn partial_cached_6521() {}\n";
+    assert!(index.upsert_file("lib.rs", src));
+    assert!(index.upsert_file("README.md", "partial_cached_6521\npartial_cached_6521"));
+    let def = &index.symbols_in("lib.rs")[0];
+    let graph = super::SymbolGraph::default();
+    let first = index.caller_check("lib.rs", def, &graph, |_| true);
+    assert_eq!(first.unverified_files, 1);
+    assert_eq!(first.total_open_sites, 2);
+    assert!(!first.complete);
+    assert_eq!(index.caller_check_all("lib.rs", def, &graph), first);
+    assert_eq!(index.caller_check("lib.rs", def, &graph, |_| true), first);
+    assert_eq!(index.caller_check_cache_stats(), (2, 1));
+    assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, src), Some(0));
+}
+
+#[test]
+fn sibling_definitions_share_one_scan_but_keep_their_own_signatures() {
+    use super::{AstLang, parse_cache};
+    let _guard = parse_cache::test_shared_guard();
+    let mut index = CodeSearchIndex::new();
+    let files = [
+        ("a.rs", "pub fn shared_census_428() {}"),
+        ("b.rs", "pub fn shared_census_428(x: i32) {}"),
+        ("calls.rs", "fn invoke() { shared_census_428(3); }"),
+    ];
+    for (p, src) in files {
+        assert!(index.upsert_file(p, src));
+    }
+    let allowed = files.iter().map(|d| d.0).collect();
+    for (p, _) in &files[..2] {
+        let def = &index.symbols_in(p)[0];
+        let graph = index.symbol_graph(p, def, super::super::GraphCaps::TRACE, |_| true);
+        let got = index.caller_check(p, def, &graph, |_| true);
+        assert_eq!(parse_cache::entry_hits_for_test(AstLang::Rust, files[2].1), Some(0));
+        assert_eq!(got.scanned_files, 3);
+    }
+    assert_eq!(index.caller_check_cache_stats(), (1, 1));
+    for (p, _) in &files[..2] {
+        let def = &index.symbols_in(p)[0];
+        let graph = index.symbol_graph(p, def, super::super::GraphCaps::TRACE, |_| true);
+        let independent = super::census(index.graph_view(&Default::default()), None, p, def, &graph, &allowed, files);
+        assert_eq!(index.caller_check_all(p, def, &graph), independent);
+    }
+}
+
+#[test]
 fn caller_check_never_caches_transient_external_content_read_failure() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

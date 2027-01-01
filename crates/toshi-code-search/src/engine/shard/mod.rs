@@ -57,8 +57,10 @@ mod trigram_tests;
 pub use read::{ImmutableShard, ShardDoc};
 #[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
 pub(crate) use write::{
-    ShardDocInput, ShardFieldInput, ShardInput, write_shard, write_shard_file_sliced, write_shard_with_compiler_edges,
+    EncodedShard, ShardDocInput, ShardFieldInput, ShardInput, encode_shard,
 };
+#[cfg(test)]
+pub(crate) use write::{write_shard, write_shard_file_sliced, write_shard_with_compiler_edges};
 #[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]
 pub(crate) use graph_read::GraphView;
 #[allow(unused_imports, reason = "the index names the shard's types from the next stage on")]

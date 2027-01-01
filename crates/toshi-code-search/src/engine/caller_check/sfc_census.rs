@@ -84,6 +84,7 @@ pub(super) fn scan_sfc_file(
             parsed
         });
         let Some(tree) = tree else {
+            report.transient = true;
             report.unverified_files += 1;
             open.entry(block.start_line)
                 .or_insert(FrontierReason::UnreadableOrDrifted);
@@ -115,6 +116,7 @@ pub(super) fn scan_sfc_file(
             continue;
         }
         let Some(parsed) = sfc::parse_sfc_expression(parser, content, expr, doc.dialect) else {
+            report.transient = true;
             let start_idx = mentions.partition_point(|&(ms, _)| ms < expr.byte_start);
             for &(ms, _) in &mentions[start_idx..] {
                 if ms >= expr.byte_end {

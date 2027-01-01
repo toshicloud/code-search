@@ -13,10 +13,10 @@ use super::super::ast::AstLang;
 use crate::sha256::sha256_bytes;
 
 /// Maximum parsed syntax trees retained in the process-wide caller-check parse cache.
-/// Sized for tree-sitter's ~10-20x C-heap CST expansion (<= ~40-60 MiB worst case).
 pub(super) const MAX_CACHED_TREES: usize = 64;
-/// Maximum cumulative source bytes represented by cached trees (`4 MiB`).
-pub(super) const MAX_CACHED_SRC_BYTES: usize = 4 * 1024 * 1024;
+/// Bound dense syntax independently of the size of the source text.
+pub(super) const MAX_CACHED_CST_NODES: usize = 128_000;
+pub(super) const MAX_CACHED_SRC_BYTES: usize = 2 * 1024 * 1024;
 /// Files larger than this (`512 KiB`) bypass the cache so a single huge file never flushes smaller entries.
 pub(super) const MAX_SINGLE_FILE_BYTES: usize = 512 * 1024;
 
@@ -25,6 +25,7 @@ type CacheKey = ([u8; 32], AstLang);
 struct Entry {
     tree: Tree,
     src_bytes: usize,
+    nodes: usize,
     last_used: u64,
     #[cfg(test)]
     hits: u64,
@@ -33,6 +34,7 @@ struct Entry {
 pub(super) struct TreeLru {
     entries: HashMap<CacheKey, Entry>,
     total_src_bytes: usize,
+    total_nodes: usize,
     clock: u64,
     max_trees: usize,
     max_src_bytes: usize,
@@ -52,6 +54,7 @@ impl TreeLru {
         Self {
             entries: HashMap::new(),
             total_src_bytes: 0,
+            total_nodes: 0,
             clock: 0,
             max_trees,
             max_src_bytes,
@@ -71,7 +74,9 @@ impl TreeLru {
     }
 
     fn insert(&mut self, key: CacheKey, src_bytes: usize, tree: Tree) {
+        let nodes = tree.root_node().descendant_count();
         if self.max_trees == 0
+            || nodes > MAX_CACHED_CST_NODES
             || src_bytes > self.max_single_file_bytes
             || src_bytes > self.max_src_bytes
         {
@@ -83,6 +88,7 @@ impl TreeLru {
             return;
         }
         while self.entries.len() >= self.max_trees
+            || self.total_nodes + nodes > MAX_CACHED_CST_NODES
             || self.total_src_bytes.saturating_add(src_bytes) > self.max_src_bytes
         {
             let Some((&victim, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
@@ -91,15 +97,18 @@ impl TreeLru {
             };
             if let Some(evicted) = self.entries.remove(&victim) {
                 self.total_src_bytes -= evicted.src_bytes;
+                self.total_nodes -= evicted.nodes;
             }
         }
         self.clock += 1;
         self.total_src_bytes += src_bytes;
+        self.total_nodes += nodes;
         self.entries.insert(
             key,
             Entry {
                 tree,
                 src_bytes,
+                nodes,
                 last_used: self.clock,
                 #[cfg(test)]
                 hits: 0,
@@ -111,6 +120,7 @@ impl TreeLru {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.total_src_bytes = 0;
+        self.total_nodes = 0;
     }
 }
 
@@ -370,12 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn dense_trees_hit_node_budget_before_byte_or_file_limits() {
+        let mut lru = TreeLru::new();
+        let src = "fn dense() { x(); }\n".repeat(1000);
+        let tree = parse_rust(&src);
+        let nodes = tree.root_node().descendant_count();
+        let capacity = MAX_CACHED_CST_NODES / nodes;
+        assert!(capacity > 0 && capacity < MAX_CACHED_TREES);
+        assert!((capacity + 1) * src.len() < MAX_CACHED_SRC_BYTES);
+        for i in 0..=capacity {
+            lru.insert(([i as u8; 32], AstLang::Rust), src.len(), tree.clone());
+        }
+        assert_eq!(lru.entries.len(), capacity);
+        assert_eq!(lru.total_nodes, nodes * capacity);
+        assert!(!lru.entries.contains_key(&([0; 32], AstLang::Rust)));
+        lru.clear();
+        assert_eq!(lru.total_nodes, 0);
+    }
+
+    #[test]
     fn default_limits_cap_c_cst_budget() {
         let lru = TreeLru::new();
         assert_eq!(MAX_CACHED_TREES, 64);
-        assert_eq!(MAX_CACHED_SRC_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_CACHED_SRC_BYTES, 2 * 1024 * 1024);
         assert_eq!(lru.max_trees, 64);
-        assert_eq!(lru.max_src_bytes, 4 * 1024 * 1024);
+        assert_eq!(lru.max_src_bytes, 2 * 1024 * 1024);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Doc-level trigram prefilter. A query is a necessary condition, never a proof of a match.
 
+use super::super::casefold::{fold_ascii_lowercase_into, lower};
 use super::*;
 
 pub(super) const TRIGRAM_HEADER_LEN: usize = 40;
@@ -13,9 +14,7 @@ const MAX_PARSE_DEPTH: usize = 32;
 
 #[inline]
 pub(crate) fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
-    ((b0.to_ascii_lowercase() as u32) << 16)
-        | ((b1.to_ascii_lowercase() as u32) << 8)
-        | (b2.to_ascii_lowercase() as u32)
+    u32::from_be_bytes([0, lower(b0), lower(b1), lower(b2)])
 }
 
 #[inline]
@@ -38,17 +37,24 @@ fn is_valid_trigram_key(key: u32) -> bool {
 
 /// All the file's keys or none: a partial index could suppress a live grep match.
 pub(crate) fn extract_doc_trigrams(raw: &[u8], body_truncated: bool) -> Option<Box<[u32]>> {
+    if body_truncated {
+        return None;
+    }
+    let mut folded = Vec::with_capacity(raw.len());
     // Unicode simple folding can match ASCII k and s against these two non-ASCII characters.
-    if body_truncated || raw.windows(3).any(|w| w == "K".as_bytes()) || raw.windows(2).any(|w| w == "ſ".as_bytes()) {
+    if !fold_ascii_lowercase_into(raw, &mut folded)
+        && (raw.windows(3).any(|w| w == "K".as_bytes()) || raw.windows(2).any(|w| w == "ſ".as_bytes()))
+    {
         return None;
     }
     let mut keys = Vec::with_capacity(raw.len());
-    for w in raw.windows(3) {
-        keys.push(pack_trigram(w[0], w[1], w[2]));
+    for (w, f) in raw.windows(3).zip(folded.windows(3)) {
+        keys.push(u32::from_be_bytes([0, f[0], f[1], f[2]]));
         if let Some(exact) = pack_exact_trigram(w[0], w[1], w[2]) {
             keys.push(exact);
         }
     }
+    drop(folded);
     keys.sort_unstable();
     keys.dedup();
     (keys.len() <= MAX_TRIGRAMS_PER_DOC).then(|| keys.into_boxed_slice())

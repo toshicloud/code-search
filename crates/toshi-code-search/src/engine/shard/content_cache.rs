@@ -1,7 +1,7 @@
 //! Verified external file text caching for file-sliced shards.
 //!
 //! [`ExternalContent::for_store`] shares one process-wide `(sha256 -> Arc<str>)` LRU capped at
-//! 32 MiB / 1,024 entries across all mounted worktrees while still verifying per-workspace policy
+//! 8 MiB / 256 entries across all mounted worktrees while still verifying per-workspace policy
 //! and digest via each workspace's [`ContentBacking`] before authorizing access.
 //! [`ExternalContent::new`] keeps an isolated per-instance cache for direct unit tests.
 
@@ -15,14 +15,22 @@ use crate::shard_store::{ContentBacking, IndexShardStore};
 
 const DEFAULT_MAX_CACHED_FILES: usize = 128;
 const DEFAULT_MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CACHED_FILES: usize = 1024;
-const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_FILES: usize = 256;
+const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
+
+// Keys link the recency list directly, so a hit or victim removal touches
+// only its neighbors. No stale touch records accumulate between evictions.
+struct Entry<K> {
+    older: Option<K>,
+    newer: Option<K>,
+    text: Arc<str>,
+}
 
 struct LruCache<K> {
-    // O(1) lookup by key; monotonic `clock` tracks recency for LRU eviction.
-    entries: HashMap<K, (u64, Arc<str>)>,
+    entries: HashMap<K, Entry<K>>,
+    oldest: Option<K>,
+    newest: Option<K>,
     total_bytes: usize,
-    clock: u64,
     max_files: usize,
     max_bytes: usize,
 }
@@ -31,18 +39,45 @@ impl<K: Eq + std::hash::Hash + Copy> LruCache<K> {
     fn with_limits(max_files: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            oldest: None,
+            newest: None,
             total_bytes: 0,
-            clock: 0,
             max_files,
             max_bytes,
         }
     }
 
+    fn unlink(&mut self, older: Option<K>, newer: Option<K>) {
+        if let Some(k) = older {
+            self.entries.get_mut(&k).expect("older entry").newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(k) = newer {
+            self.entries.get_mut(&k).expect("newer entry").older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+
+    fn append(&mut self, key: K) {
+        if let Some(k) = self.newest.replace(key) {
+            self.entries.get_mut(&k).expect("newest entry").newer = Some(key);
+        } else {
+            self.oldest = Some(key);
+        }
+    }
+
     fn get(&mut self, key: &K) -> Option<Arc<str>> {
-        let (stamp, text) = self.entries.get_mut(key)?;
-        self.clock += 1;
-        *stamp = self.clock;
-        Some(Arc::clone(text))
+        let entry = self.entries.get_mut(key)?;
+        let text = Arc::clone(&entry.text);
+        if entry.newer.is_some() {
+            let older = std::mem::replace(&mut entry.older, self.newest);
+            let newer = entry.newer.take();
+            self.unlink(older, newer);
+            self.append(*key);
+        }
+        Some(text)
     }
 
     fn insert(&mut self, key: K, text: Arc<str>) -> Arc<str> {
@@ -56,17 +91,14 @@ impl<K: Eq + std::hash::Hash + Copy> LruCache<K> {
         while self.entries.len() >= self.max_files
             || self.total_bytes.saturating_add(text.len()) > self.max_bytes
         {
-            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp)
-            else {
-                break;
-            };
-            if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
-                self.total_bytes -= evicted.len();
-            }
+            let key = self.oldest.expect("nonempty cache");
+            let evicted = self.entries.remove(&key).expect("oldest entry");
+            self.unlink(None, evicted.newer);
+            self.total_bytes -= evicted.text.len();
         }
-        self.clock += 1;
         self.total_bytes += text.len();
-        self.entries.insert(key, (self.clock, Arc::clone(&text)));
+        self.entries.insert(key, Entry { older: self.newest, newer: None, text: Arc::clone(&text) });
+        self.append(key);
         text
     }
 
@@ -74,11 +106,13 @@ impl<K: Eq + std::hash::Hash + Copy> LruCache<K> {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.total_bytes = 0;
+        self.oldest = None;
+        self.newest = None;
     }
 
     fn heap_bytes(&self) -> usize {
         self.total_bytes
-            + self.entries.capacity() * (size_of::<(K, (u64, Arc<str>))>() + 1)
+            + self.entries.capacity() * (size_of::<(K, Entry<K>)>() + 1)
             + self.entries.len() * size_of::<[usize; 2]>()
     }
 }
@@ -448,12 +482,12 @@ mod tests {
     }
 
     #[test]
-    fn for_store_uses_shared_1024_file_and_32_mib_cache_limits() {
+    fn for_store_uses_shared_256_file_and_8_mib_cache_limits() {
         let store = StoreWithBacking(Arc::new(DummyBacking));
         let external = ExternalContent::for_store(&store, Some("/workspace")).unwrap();
         assert_eq!(external.max_bytes, MAX_CACHED_BYTES);
-        assert_eq!(MAX_CACHED_FILES, 1024);
-        assert_eq!(MAX_CACHED_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_CACHED_FILES, 256);
+        assert_eq!(MAX_CACHED_BYTES, 8 * 1024 * 1024);
 
         let mut cache = LruCache::<[u8; 32]>::with_limits(MAX_CACHED_FILES, MAX_CACHED_BYTES);
         let key = |id: u32| {
@@ -461,19 +495,25 @@ mod tests {
             k[..4].copy_from_slice(&id.to_le_bytes());
             k
         };
-        for id in 0..1024_u32 {
+        for id in 0..256_u32 {
             cache.insert(key(id), Arc::from("x"));
         }
-        assert_eq!(cache.entries.len(), 1024);
-        assert_eq!(cache.total_bytes, 1024);
-        // Promote key 0, then insert 1025th entry -> key 1 evicted, key 0 preserved.
+        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.total_bytes, 256);
+        // Promote key 0, then insert the 257th entry -> key 1 evicted, key 0 preserved.
         assert!(cache.get(&key(0)).is_some());
-        cache.insert(key(1024), Arc::from("y"));
-        assert_eq!(cache.entries.len(), 1024);
+        cache.insert(key(256), Arc::from("y"));
+        assert_eq!(cache.entries.len(), 256);
         assert!(cache.get(&key(0)).is_some());
         assert!(cache.get(&key(1)).is_none());
-        assert!(cache.get(&key(1024)).is_some());
-        assert!(cache.heap_bytes() > 1024);
+        assert!(cache.get(&key(256)).is_some());
+        assert!(cache.heap_bytes() > cache.total_bytes);
+        let full: Arc<str> = Arc::from("x".repeat(MAX_CACHED_BYTES));
+        cache.insert(key(257), full);
+        assert_eq!(cache.total_bytes, MAX_CACHED_BYTES);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.oldest, Some(key(257)));
+        assert_eq!(cache.newest, cache.oldest);
     }
 
     #[test]
