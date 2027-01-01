@@ -429,137 +429,96 @@ pub(super) struct Bp128FieldCursor<'a> {
     bytes: &'a [u8],
     table: SkipTable,
     pos: usize,
-    next_block: usize,
-    doc_buf: [u32; BP128_BLOCK_SIZE],
-    tf_buf: [u32; BP128_BLOCK_SIZE],
-    buf_idx: usize,
-    buf_len: usize,
     remaining: u32,
-    prev: Option<u32>,
+    prev: u32,
+    index: u8,
+    first: bool,
 }
 
 impl<'a> Bp128FieldCursor<'a> {
     pub(super) fn new(bytes: &'a [u8], off: usize, df: u32) -> Option<Self> {
         let table = SkipTable::open(bytes, off, df)?;
-        let pos = table.blocks_off;
-        Some(Self {
-            bytes,
-            table,
-            pos,
-            next_block: 0,
-            doc_buf: [0; BP128_BLOCK_SIZE],
-            tf_buf: [0; BP128_BLOCK_SIZE],
-            buf_idx: 0,
-            buf_len: 0,
-            remaining: df,
-            prev: None,
-        })
+        Some(Self { bytes, pos: table.blocks_off, table, remaining: df, prev: 0, index: 0, first: true })
     }
 
+    pub(super) fn remaining(&self) -> u32 { self.remaining }
+
+    #[cfg(test)]
+    pub(super) fn pos(&self) -> usize { self.pos }
+
+    fn block(&self) -> usize {
+        self.table.num_blocks - (self.remaining as usize).saturating_sub(self.table.total_tail).div_ceil(BP128_BLOCK_SIZE)
+    }
+
+    // Extract just this lane from mapped bytes, including the final lane
+    // of the final block where an eight-byte read might cross the end.
     #[inline]
-    pub(super) fn remaining(&self) -> u32 {
-        self.remaining
+    fn lane(&self, at: usize, width: u8) -> Option<u32> {
+        if width == 0 { return Some(0); }
+        if width > 32 { return None; }
+        let bit = self.index as usize * width as usize;
+        let src = self.bytes.get(at + 1 + bit / 8..)?;
+        let word = if let Some((chunk, _)) = src.split_first_chunk::<8>() {
+            u64::from_le_bytes(*chunk)
+        } else {
+            let mut chunk = [0; 8];
+            chunk[..src.len()].copy_from_slice(src);
+            u64::from_le_bytes(chunk)
+        };
+        Some(((word >> (bit % 8)) & ((1u64 << width) - 1)) as u32)
     }
 
-    #[inline]
-    pub(super) fn pos(&self) -> usize {
-        self.pos
-    }
-
-    fn load_next_block(&mut self) -> Option<()> {
-        if self.next_block >= self.table.num_blocks {
-            return None;
-        }
-        let doc_width = *self.bytes.get(self.pos)?;
-        let doc_bytes = unpack_128(self.bytes.get(self.pos + 1..)?, doc_width, &mut self.doc_buf)?;
-        let tf_at = self.pos.checked_add(1)?.checked_add(doc_bytes)?;
-        let tf_width = *self.bytes.get(tf_at)?;
-        let tf_bytes = unpack_128(self.bytes.get(tf_at + 1..)?, tf_width, &mut self.tf_buf)?;
-        self.pos = tf_at.checked_add(1)?.checked_add(tf_bytes)?;
-        read_varint(self.bytes, &mut self.pos)?;
-        self.next_block += 1;
-        self.buf_idx = 0;
-        self.buf_len = BP128_BLOCK_SIZE;
-        Some(())
-    }
-
-    /// Last doc and maximum frequency of the next complete or partially consumed block.
     pub(super) fn block_bound(&self) -> Option<(u32, u32)> {
-        let block = self.next_block - usize::from(self.buf_idx < self.buf_len);
+        let block = self.block();
         if block >= self.table.num_blocks { return None; }
         let (last, _) = self.table.entry(self.bytes, block)?;
-        let at = self.table.block_start(self.bytes, block)?;
-        let tf_at = at.checked_add(1 + packed_bytes(*self.bytes.get(at)?))?;
-        let mut pos = tf_at.checked_add(1 + packed_bytes(*self.bytes.get(tf_at)?))?;
+        let tf_at = self.pos + 1 + packed_bytes(*self.bytes.get(self.pos)?);
+        let mut pos = tf_at + 1 + packed_bytes(*self.bytes.get(tf_at)?);
         Some((last, read_varint(self.bytes, &mut pos)?))
     }
 
     pub(super) fn next_pair(&mut self) -> Option<(u32, u32)> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let (gap, tf) = if self.buf_idx < self.buf_len {
-            let pair = (self.doc_buf[self.buf_idx], self.tf_buf[self.buf_idx]);
-            self.buf_idx += 1;
-            pair
-        } else if self.next_block < self.table.num_blocks {
-            self.load_next_block()?;
-            let pair = (self.doc_buf[0], self.tf_buf[0]);
-            self.buf_idx = 1;
+        if self.remaining == 0 { return None; }
+        let (gap, tf) = if self.remaining as usize > self.table.total_tail {
+            let width = *self.bytes.get(self.pos)?;
+            let tf_at = self.pos + 1 + packed_bytes(width);
+            let tf_width = *self.bytes.get(tf_at)?;
+            let pair = (self.lane(self.pos, width)?, self.lane(tf_at, tf_width)?);
+            self.index += 1;
+            if self.index as usize == BP128_BLOCK_SIZE {
+                self.index = 0;
+                self.pos = tf_at + 1 + packed_bytes(tf_width);
+                read_varint(self.bytes, &mut self.pos)?;
+            }
             pair
         } else {
-            let gap = read_varint(self.bytes, &mut self.pos)?;
-            let tf = read_varint(self.bytes, &mut self.pos)?;
-            (gap, tf)
+            (read_varint(self.bytes, &mut self.pos)?, read_varint(self.bytes, &mut self.pos)?)
         };
-        let doc = decode_gap(self.prev, gap)?;
-        self.prev = Some(doc);
+        let doc = decode_gap((!self.first).then_some(self.prev), gap)?;
+        self.first = false;
+        self.prev = doc;
         self.remaining -= 1;
         Some((doc, tf))
     }
 
-    /// Advance to the first `(doc_id, tf)` with `doc_id >= target`, skipping full BP128 blocks via the skip table.
-    #[allow(dead_code)]
     pub(super) fn skip_to(&mut self, target: u32) -> Option<(u32, u32)> {
-        if self.remaining == 0 {
-            return None;
-        }
-        if self.buf_idx < self.buf_len {
-            let cur_block = self.next_block.saturating_sub(1);
-            let (last_doc, _) = self.table.entry(self.bytes, cur_block)?;
-            if last_doc >= target {
-                while let Some(pair) = self.next_pair() {
-                    if pair.0 >= target {
-                        return Some(pair);
-                    }
-                }
-                return None;
-            }
-            let skipped = (self.buf_len - self.buf_idx) as u32;
-            self.remaining = self.remaining.checked_sub(skipped)?;
-            self.buf_idx = self.buf_len;
-            self.prev = Some(last_doc);
-        }
-        if self.next_block < self.table.num_blocks {
-            let target_block = self.table.first_block_ge(self.bytes, self.next_block, target)?;
-            if target_block > self.next_block {
-                let (prev_last, prev_end) = self.table.entry(self.bytes, target_block - 1)?;
-                let skip_items = ((target_block - self.next_block) * BP128_BLOCK_SIZE) as u32;
-                self.remaining = self.remaining.checked_sub(skip_items)?;
-                self.pos = self.table.blocks_off.checked_add(prev_end)?;
-                self.prev = Some(prev_last);
-                self.next_block = target_block;
-            }
+        let block = self.block();
+        let next = self.table.first_block_ge(self.bytes, block, target)?;
+        if next > block {
+            let (last, end) = self.table.entry(self.bytes, next - 1)?;
+            let skipped = (next - block) * BP128_BLOCK_SIZE - self.index as usize;
+            self.remaining = self.remaining.checked_sub(skipped as u32)?;
+            self.index = 0;
+            self.pos = self.table.blocks_off.checked_add(end)?;
+            self.prev = last;
+            self.first = false;
         }
         while let Some(pair) = self.next_pair() {
-            if pair.0 >= target {
-                return Some(pair);
-            }
+            if pair.0 >= target { return Some(pair); }
         }
         None
     }
 
-    /// Validate every skip entry, block length, bitwidth, and ascending `< docs` invariant; return end offset.
     pub(super) fn validate(bytes: &'a [u8], off: usize, df: u32, docs: usize) -> Option<usize> {
         let mut cursor = Self::new(bytes, off, df)?;
         let mut prev_end = 0usize;

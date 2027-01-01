@@ -113,9 +113,9 @@ impl CodeSearchIndex {
         let input = ShardInput { docs, terms, fields: field_inputs, graph };
         encode_shard(&input, compiler_edges, external_content, |id| {
             if id < offset {
-                &self.docs[&id].mentions
+                (&self.docs[&id].mentions[..], None)
             } else {
-                base.and_then(|b| b.shard.mentions(id - offset)).unwrap_or_default()
+                base.map(|b| (b.shard.mentions(id - offset).unwrap_or_default(), Some(&b.shard))).unwrap_or_default()
             }
         }).ok()
     }

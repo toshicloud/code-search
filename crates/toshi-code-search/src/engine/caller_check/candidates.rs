@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::Arc;
+use super::super::shard::ImmutableShard;
 use std::collections::{HashMap, HashSet};
 
 use super::super::ast::{ImportEntry, last_segment};
@@ -75,6 +77,7 @@ pub(in super::super) struct CensusDoc<'a> {
     pub(in super::super) path: CensusPath<'a>,
     pub(in super::super) unreadable: bool,
     doc: DocRef<'a>,
+    ids: Arc<HashMap<String, u32>>,
     raw_len: usize,
     bytes: Option<&'a [u8]>,
     text: Option<Cow<'a, str>>,
@@ -86,13 +89,14 @@ pub(in super::super) struct ScanDoc<'a> {
     pub text: Option<&'a str>,
     pub raw_len: usize,
     pub sha256: Option<[u8; 32]>,
+    pub shared: Option<(&'a ImmutableShard, &'a HashMap<String, u32>)>,
     pub bytes: Option<&'a [u8]>,
 }
 
 impl<'a> ScanDoc<'a> {
     #[cfg(test)]
     pub fn raw(path: &'a str, text: &'a str) -> Self {
-        Self { path, text: Some(text), raw_len: text.len(), sha256: None, bytes: None }
+        Self { path, text: Some(text), raw_len: text.len(), sha256: None, shared: None, bytes: None }
     }
 
     pub(super) fn facts(self) -> Option<super::facts::File<'a>> {
@@ -111,7 +115,7 @@ impl<'a> CensusPath<'a> {
 }
 
 impl<'a> CensusDoc<'a> {
-    fn of(index: &'a CodeSearchIndex, doc: DocRef<'a>) -> Self {
+    fn of(index: &'a CodeSearchIndex, doc: DocRef<'a>, ids: Arc<HashMap<String, u32>>) -> Self {
         let path = doc.path();
         let raw_len = doc.raw_len();
         let bytes = match doc {
@@ -121,18 +125,22 @@ impl<'a> CensusDoc<'a> {
         let clean = raw_len <= super::MAX_PARSE_BYTES && super::AstLang::from_path(path).is_some()
             && bytes.and_then(super::facts::File::open).is_some();
         let text = if clean { None } else { index.doc_content(doc) };
-        Self { path: CensusPath(path), doc, raw_len, bytes, unreadable: !clean && text.is_none(), text }
+        Self { path: CensusPath(path), doc, ids, raw_len, bytes, unreadable: !clean && text.is_none(), text }
     }
 
-    fn matches(&self, names: &HashSet<String>) -> bool {
+    fn matches(&self, names: &HashSet<String>, ids: &[u32]) -> bool {
         match &self.text {
             Some(text) => names.iter().any(|n| super::contains_ident_word(text, n)),
-            None => self.bytes.and_then(super::facts::File::open).is_none_or(|f| f.pool_contains_any(names)),
+            None => self.bytes.and_then(super::facts::File::open).is_none_or(|f| f.contains_any(ids)),
         }
     }
 
     pub(in super::super) fn scan(&self) -> ScanDoc<'_> {
         ScanDoc { path: self.path.0, text: self.text.as_deref(), raw_len: self.raw_len,
+            shared: match self.doc {
+                DocRef::Base(base, _) => Some((&base.shard, &self.ids)),
+                DocRef::Delta(_) => None,
+            },
             sha256: self.doc.sha256(), bytes: self.bytes }
     }
 }
@@ -151,11 +159,12 @@ pub(super) struct CandidateRefs<'a> {
 fn inflate_docs<'a>(
     index: &'a CodeSearchIndex,
     refs: &[(DocKey, DocRef<'a>)],
+    ids: Arc<HashMap<String, u32>>,
     keep: impl Fn(DocKey, &CensusDoc<'a>) -> bool + Sync,
 ) -> Vec<CensusDoc<'a>> {
     let inflate = |chunk: &[(DocKey, DocRef<'a>)]| {
         chunk.iter().filter_map(|&(key, doc)| {
-            let doc = CensusDoc::of(index, doc);
+            let doc = CensusDoc::of(index, doc, ids.clone());
             (doc.unreadable || keep(key, &doc)).then_some(doc)
         }).collect::<Vec<_>>()
     };
@@ -286,8 +295,15 @@ impl CodeSearchIndex {
         // Otherwise even a non-mention could change the alias closure for a sibling.
         let can_prefilter = !all_allowed && !names.contains("default");
         let shareable = std::sync::atomic::AtomicBool::new(!forced);
-        let docs = inflate_docs(self, &refs, |key, doc| {
-            if !can_prefilter || doc.matches(&names) {
+        let mut ids = HashMap::new();
+        if let Some(base) = &self.base {
+            for name in &names {
+                ids.insert(name.clone(), base.shard.mention_id(name).unwrap_or(0));
+            }
+        }
+        let filter = ids.values().copied().filter(|&id| id != 0).collect::<Vec<_>>();
+        let docs = inflate_docs(self, &refs, Arc::new(ids), |key, doc| {
+            if !can_prefilter || doc.matches(&names, &filter) {
                 return true;
             }
             if must_keep.contains(&key) {
@@ -452,4 +468,11 @@ pub(super) fn doc_extra_targets<'a>(
         }
     }
     extra
+}
+
+impl ScanDoc<'_> {
+    pub(super) fn target_id(self, name: &str) -> u32 {
+        let Some((shard, ids)) = self.shared else { return 0 };
+        ids.get(name).copied().or_else(|| shard.mention_id(name)).unwrap_or(0)
+    }
 }

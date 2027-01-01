@@ -99,18 +99,23 @@ impl ShardTrigrams {
             let df = frequency(meta) as usize;
             let is_bitset = meta & FLAG_BITSET != 0;
             let is_bp128 = meta & FLAG_BP128 != 0;
-            if (is_bitset && is_bp128)
-                || df == 0
+            if !is_valid_trigram_key(key) || prev.is_some_and(|p| p >= key) {
+                return None;
+            }
+            prev = Some(key);
+            if is_bitset && is_bp128 {
+                if doc_count < 128 || df <= doc_count / 2 || df > doc_count || meta != FLAG_OMITTED_ALL | df as u64 {
+                    return None;
+                }
+                continue;
+            }
+            if df == 0
                 || df > doc_count
                 || (is_bitset && (df <= doc_count / 8 || df < 2))
                 || (is_bp128 && df < bp128::BP128_BLOCK_SIZE)
             {
                 return None;
             }
-            if !is_valid_trigram_key(key) || prev.is_some_and(|p| p >= key) {
-                return None;
-            }
-            prev = Some(key);
             if is_bitset {
                 if meta & META_INLINE != 0 || high != expected_post_off {
                     return None;
@@ -234,7 +239,7 @@ impl ShardTrigrams {
                 let mut metas = Vec::with_capacity(keys.len());
                 for &key in keys {
                     let Some(meta) = self.meta(data, key) else { return Some(Vec::new()) };
-                    metas.push(meta);
+                    if meta & FLAG_OMITTED_ALL != FLAG_OMITTED_ALL { metas.push(meta); }
                 }
                 // Dense no-op lists need no reads once another list supplies the universe.
                 metas.sort_unstable_by_key(|&m| (m & FLAG_BITSET != 0, frequency(m)));

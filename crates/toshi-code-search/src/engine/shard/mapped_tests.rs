@@ -156,11 +156,11 @@ fn mapped_sections_and_first_grep_own_no_search_bytes() {
 }
 
 #[test]
-fn legacy_cache_miss_rebuilds_a_v13_shard() {
+fn legacy_cache_miss_rebuilds_a_v14_shard() {
     use crate::shard_store::{InMemoryShardStore, IndexShardStore};
     let store = InMemoryShardStore::new();
     let mut legacy = sample();
-    put_u32(&mut legacy, 8, 12);
+    put_u32(&mut legacy, 8, 13);
     reseal(&mut legacy);
     assert!(ImmutableShard::prefix_len(&legacy, legacy.len() as u64).is_none());
     store.store_shard("old", &legacy).unwrap();
@@ -168,7 +168,7 @@ fn legacy_cache_miss_rebuilds_a_v13_shard() {
     let mut index = CodeSearchIndex::new();
     assert!(index.upsert_file("a.rs", "fn renewed() {}"));
     assert!(index.seal_to_shard(&store, "old"));
-    assert_eq!(u32_at((*store.load_shard("old").unwrap()).as_ref(), 8), Some(13));
+    assert_eq!(u32_at((*store.load_shard("old").unwrap()).as_ref(), 8), Some(14));
     assert!(index.has_file("a.rs"));
 }
 

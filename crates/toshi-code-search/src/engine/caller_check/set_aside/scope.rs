@@ -321,6 +321,9 @@ impl<'s> Scopes<'s> {
                                 f.ambiguous_import = true;
                             }
                         }
+                        "macro_invocation" | "expression_statement" if rust_may_import(ctx, s, "") => {
+                            f.floor = self.undo.len();
+                        }
                         "function_item" if rust_attached_attrs(ctx, s).is_empty() => {
                             if let Some(name) = fld(s, "name") {
                                 functions.push(unraw(ctx.text(name)));

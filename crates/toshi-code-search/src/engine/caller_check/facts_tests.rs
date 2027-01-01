@@ -26,12 +26,12 @@ fn sealed_reports_match_tree_sitter_for_every_grammar() {
             "def focus(): pass\ndef run():\n    focus()\n    return focus\n",
         ),
         ("go", "package p\nfunc focus() {}\nfunc run(){ focus() }\n"),
-        ("c", "void focus(void) {}\nvoid run(void){ focus(); }"),
+        ("c", "#define INVOKE(x) x()\nvoid focus(void) {}\nvoid run(void){ INVOKE(focus); focus(); }"),
         (
             "java",
             "class Sample { void focus() {}\nvoid run(){ focus(); } }",
         ),
-        ("cpp", "void focus() {}\nvoid run(){ focus(); }"),
+        ("cpp", "#define WRAP(x) x\nvoid focus() {}\nvoid run(){ WRAP(focus()); focus(); }"),
         (
             "cs",
             "class Example { void focus() {}\nvoid run(){ focus(); } }",
@@ -95,15 +95,16 @@ fn sealed_reports_match_tree_sitter_for_every_grammar() {
 fn corrupt_records_and_ambiguous_sources() {
     use crate::engine::ast::analyze_file;
     let src = "fn sample() { one(); two(); }";
-    let bytes = analyze_file("a.rs", src).mentions;
-    assert!(valid(&bytes, src.len(), 1));
-    assert!(!valid(&bytes[..bytes.len() - 1], src.len(), 1));
-    assert!(!valid(&bytes, 1, 1));
+    let mut index = CodeSearchIndex::new();
+    assert!(index.upsert_file("a.rs", src));
+    assert!(index.seal_to_shard(&InMemoryShardStore::new(), "corrupt"));
+    let bytes = index.base.as_ref().unwrap().shard.mentions(0).unwrap();
+    let lengths = [3, 6, 3];
+    assert!(valid(bytes, src.len(), 1, &lengths));
+    assert!(!valid(&bytes[..bytes.len() - 1], src.len(), 1, &lengths));
+    assert!(!valid(bytes, 1, 1, &lengths));
     assert_eq!(analyze_file("a.rs", "fn bad(").mentions, [ERROR]);
-    assert_eq!(
-        analyze_file("a.rs", "fn run(){ invoke!(one()); }").mentions,
-        [MACRO]
-    );
+    assert!(File::open(&analyze_file("a.rs", "fn run(){ invoke!(one()); }").mentions).is_some());
 }
 
 fn parsed<'a>(lang: AstLang, src: &'a str) -> (Ctx<'a>, Tree) {
@@ -129,14 +130,14 @@ fn parsed<'a>(lang: AstLang, src: &'a str) -> (Ctx<'a>, Tree) {
 // happen to share a line (and would be coalesced by a report comparison).
 fn compare_sites(ctx: &Ctx<'_>, tree: &Tree, bytes: &[u8]) {
     let mut count = 0;
-    File::open(bytes)
-        .unwrap()
-        .visit(|site| {
+    let file = File::open(bytes).unwrap();
+    file.visit(|site| {
+            let name = Reader::resolve(file.pool, site.name).unwrap();
             let n = tree
                 .root_node()
-                .named_descendant_for_byte_range(site.byte, site.byte + site.name.len())
+                .named_descendant_for_byte_range(site.byte, site.byte + name.len())
                 .unwrap();
-            assert_eq!(ctx.text(n), site.name);
+            assert_eq!(ctx.text(n), name);
             let (access, expr) = access(n);
             let call = is_call(n, expr);
             let mut flags = 0;
@@ -242,11 +243,11 @@ fn pool_miss_never_reads_the_site_stream() {
     // Reading even the first varint must fail. A miss still succeeds.
     file.sites = Reader(&[0x80]);
     assert!(
-        file.visit_targets(&["missing"], |_| unreachable!())
+        file.visit_targets(&[], |_| unreachable!())
             .is_some()
     );
     assert!(
-        file.visit_targets(&["present"], |_| unreachable!())
+        file.visit_targets(&[1], |_| unreachable!())
             .is_none()
     );
     assert!(file.visit(|_| unreachable!()).is_none());
@@ -258,8 +259,11 @@ fn filtered_scan_matches_full_scan_with_aliases_and_optional_fields() {
         "fn run() {{\n obj.{}(1,2);\n focus();\n pkg::alias();\n let focus = alias;\n focus();\n}}",
         "x".repeat(150)
     );
-    let bytes = crate::engine::ast::analyze_file("run.rs", &src).mentions;
-    let file = File::open(&bytes).unwrap();
+    let mut sealed = CodeSearchIndex::new();
+    assert!(sealed.upsert_file("run.rs", &src));
+    assert!(sealed.seal_to_shard(&InMemoryShardStore::new(), "ids"));
+    let shard = &sealed.base.as_ref().unwrap().shard;
+    let file = File::open(shard.mentions(0).unwrap()).unwrap();
     let mut index = CodeSearchIndex::new();
     assert!(index.upsert_file("lib.rs", "fn focus() {}"));
     let sig_slot = TargetSigSlot::default();
@@ -281,11 +285,13 @@ fn filtered_scan_matches_full_scan_with_aliases_and_optional_fields() {
         polymorphism: &Polymorphism::default(),
     };
     for targets in [&["absent"][..], &["focus"], &["focus", "alias", "focus"]] {
+        let targets = targets.iter().filter_map(|t| shard.mention_id(t)).collect::<Vec<_>>();
         let mut actual = FileScan::default();
         file.scan(
             AstLang::Rust,
             "run.rs",
-            targets,
+            &targets,
+            shard,
             std::slice::from_ref(&c),
             std::slice::from_mut(&mut actual),
         );
@@ -297,7 +303,7 @@ fn filtered_scan_matches_full_scan_with_aliases_and_optional_fields() {
                     .last()
                     .is_none_or(|(line, _)| *line != site.line)
             {
-                match site.classify(&c, AstLang::Rust, "run.rs") {
+                match site.classify(&c, AstLang::Rust, "run.rs", shard) {
                     MentionStatus::Accounted => {}
                     MentionStatus::SetAside => expected.set_aside_count += 1,
                     MentionStatus::Open(reason) => expected.open(site.line, reason),
@@ -335,4 +341,56 @@ fn wide_blocks_do_not_rescan_preceding_declarations() {
         );
         compare_sites(&ctx, &tree, &bytes);
     }
+}
+
+#[test]
+fn rust_macro_facts_match_live_census_including_transcriber_exceptions() {
+    let _guard = parse_cache::test_shared_guard();
+    for body in [
+        r#"fn run(){ format!("{}", 42); focus(); assert_eq!(1, 1); }"#,
+        r#"fn run(){ format!("{}", focus()); println!("{:?}", focus); }"#,
+        "fn run(){ let _ = vec![focus(), focus()]; }",
+        "fn run(){ assert_eq!(focus(), 1); }",
+        "fn run(){ invoke!(focus()); }",
+        "fn run(){ focus();\n invoke!(focus);\n focus(1);\n invoke!(focus()); }",
+        "fn run(){ invoke!(focus(), focus); focus(); }",
+        "fn run(focus: F){ inject! { use crate::focus; } focus(); }",
+        "#[derive(focus)] struct Thing;\nfn run(){ focus(); }",
+        "macro_rules! gen { () => { fn focus() {}\n #[focus] fn attr() {}\n obj.focus();\n focus(); }; }",
+        "macro_rules! nested { () => { invoke!(focus()); }; }",
+    ] {
+        let path = "macro_sites.rs";
+        let src = format!("fn focus() {{}}\n{body}\n");
+        let mut index = CodeSearchIndex::new();
+        assert!(index.upsert_file(path, &src));
+        let target = index.symbols_in(path).iter().find(|s| s.name == "focus").unwrap().clone();
+        let graph = index.symbol_graph(path, &target, GraphCaps::TRACE, |_| true);
+        assert!(index.seal_to_shard(&InMemoryShardStore::new(), "macro"));
+        let shard = &index.base.as_ref().unwrap().shard;
+        assert!(File::open(shard.mentions(0).unwrap()).is_some(), "{body}");
+        for reported in [&SymbolGraph::default(), &graph] {
+            let expected = census(index.graph_view(&Default::default()), None, path, &target,
+                reported, &HashSet::from([path]), [(path, src.as_str())]);
+            assert_eq!(index.caller_check_all(path, &target, reported), expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn resealing_remaps_existing_and_new_names_into_one_sorted_pool() {
+    let mut index = CodeSearchIndex::new();
+    let store = InMemoryShardStore::new();
+    assert!(index.upsert_file("a.rs", "fn target() {}"));
+    assert!(index.upsert_file("b.rs", "fn work() { target(); }"));
+    assert!(index.seal_to_shard(&store, "base"));
+    assert!(index.upsert_file("c.rs", "fn ahead() { target(); }"));
+    assert!(index.seal_to_shard(&store, "merged"));
+    let shard = &index.base.as_ref().unwrap().shard;
+    assert_eq!(shard.mention_id("target"), Some(2));
+    assert_eq!(shard.mention_name(4), None);
+    for id in 0..3 {
+        assert!(File::open(shard.mentions(id).unwrap()).unwrap().contains_any(&[2]));
+    }
+    let report = index.caller_check_all("a.rs", &index.symbols_in("a.rs")[0], &SymbolGraph::default());
+    assert_eq!(report.total_open_sites, 2);
 }

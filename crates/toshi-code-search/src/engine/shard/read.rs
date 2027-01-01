@@ -106,6 +106,7 @@ pub struct ImmutableShard {
     graph: ShardGraph,
     trigrams: ShardTrigrams,
     mentions: (usize, usize),
+    mention_names: StringTable,
     compiler_edges: Arc<CompilerEdgeStore>,
 }
 
@@ -328,6 +329,11 @@ impl ImmutableShard {
         if records_len > docs.1 {
             return None;
         }
+        let directory = doc_count.checked_add(1)?.checked_mul(4)?;
+        if mentions.1 < directory || u32_at(data, mentions.0)? != 0 { return None; }
+        let split = directory.checked_add(u32_at(data, mentions.0 + doc_count * 4)? as usize)?;
+        let mention_names = StringTable::open(data, mentions.0 + split, mentions.1.checked_sub(split)?)?;
+        let lengths = mention_names.lengths(data)?;
         let mut shard = Self {
             open_id: next_open_id()?,
             doc_count,
@@ -349,17 +355,15 @@ impl ImmutableShard {
             fields: Self::open_fields(data, fields, doc_count, terms.count())?,
             graph: ShardGraph::open(data, graph.0, graph.1, doc_count)?,
             trigrams,
-            mentions,
+            mentions: (mentions.0, split),
+            mention_names,
             compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
             bytes: bytes.clone(),
         };
         let mut tail_len = 0;
-        let directory = doc_count.checked_add(1)?.checked_mul(4)?;
-        if mentions.1 < directory || u32_at(data, mentions.0)? != 0
-            || u32_at(data, mentions.0 + doc_count * 4)? as usize != mentions.1 - directory { return None; }
         (shard.check_symbols()
             && (1..doc_count as u32).all(|id| shard.path(id - 1) < shard.path(id))
-            && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len))
+            && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len, &lengths))
             && tail_len == shard.custom_hashes.len())
         .then_some(shard)
     }
@@ -382,29 +386,14 @@ impl ImmutableShard {
             let entries = start.checked_add(usize_at(data, head + 16)?)?;
             let postings = start.checked_add(usize_at(data, head + 24)?)?;
             let postings_len = usize_at(data, head + 32)?;
-            let entries_end = entries.checked_add(entry_count.checked_mul(ENTRY_LEN)?)?;
-            if entries != next.next_multiple_of(SECTION_ALIGN) || entries_end != postings {
+            if entries != next.next_multiple_of(SECTION_ALIGN) || entries > postings {
                 return None;
             }
             next = postings.checked_add(postings_len)?;
             if next > end {
                 return None;
             }
-            let bytes = &data[postings..next];
-            let mut offset = 0;
-            let mut prev: Option<u32> = None;
-            for entry in 0..entry_count {
-                let term = u32_at(data, entries + entry * ENTRY_LEN)?;
-                let meta = u64_at(data, entries + entry * ENTRY_LEN + 4)?;
-                offset = PostingCursor::validate_in(bytes, meta, docs, offset)?;
-                if term as usize >= terms || prev.is_some_and(|prev| prev >= term) {
-                    return None;
-                }
-                prev = Some(term);
-            }
-            if offset != bytes.len() {
-                return None;
-            }
+            field_dir::validate(&data[entries..postings], entry_count, &data[postings..next], docs, terms)?;
             let doc_count = u32_at(data, head + 8)?;
             if doc_count as usize > docs {
                 return None;
@@ -492,7 +481,7 @@ impl ImmutableShard {
 
     /// The doc's record: known flags, its content inside [`SEC_CONTENT`] (UTF-8 where raw), its symbols in range,
     /// its custom hash text packed in record order, without gaps or overlaps.
-    fn check_doc(&mut self, doc: usize, tail_len: &mut usize) -> bool {
+    fn check_doc(&mut self, doc: usize, tail_len: &mut usize, names: &[usize]) -> bool {
         let Some(record) = self.doc(doc as u32) else {
             return false;
         };
@@ -503,7 +492,7 @@ impl ImmutableShard {
             *tail_len += text.len();
         }
         if !self.mentions(doc as u32).is_some_and(|bytes| {
-            super::super::caller_check::facts::valid(bytes, record.raw_len, record.total_lines)
+            super::super::caller_check::facts::valid(bytes, record.raw_len, record.total_lines, names)
         }) { return false; }
         let copy = !record.class.is_handwritten();
         let lengths = record.field_lens;
@@ -708,6 +697,14 @@ impl ImmutableShard {
     }
 
     /// The file's caller census, including ambiguity flags, borrowed in place.
+    pub(crate) fn mention_name(&self, id: u32) -> Option<Cow<'_, str>> {
+        self.mention_names.get(self.data(), id.checked_sub(1)?)
+    }
+
+    pub(crate) fn mention_id(&self, name: &str) -> Option<u32> {
+        self.mention_names.lookup(self.data(), name)?.checked_add(1)
+    }
+
     pub(crate) fn mentions(&self, id: u32) -> Option<&[u8]> {
         if id as usize >= self.doc_count { return None; }
         let bytes = slice_at(self.data(), self.mentions.0, self.mentions.1)?;
@@ -728,18 +725,7 @@ impl ImmutableShard {
     /// The `meta` of `term` in `field`, by binary search over its entries.
     fn meta(&self, field: usize, term: u32) -> Option<u64> {
         let f = self.fields.get(field)?;
-        let data = self.data();
-        let (mut lo, mut hi) = (0usize, f.entry_count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let at = f.entries + mid * ENTRY_LEN;
-            match u32_at(data, at)?.cmp(&term) {
-                std::cmp::Ordering::Equal => return u64_at(data, at + 4),
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        None
+        field_dir::lookup(&self.data()[f.entries..f.postings], f.entry_count, term)
     }
 
     /// How many docs hold `term` in `field`.

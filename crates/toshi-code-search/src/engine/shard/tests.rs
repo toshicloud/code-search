@@ -354,7 +354,7 @@ fn shard_open_refuses_invalid_utf8_and_out_of_bounds_offsets() {
     let mut far_doc = good.clone();
     let (fields, _) = section(&far_doc, SEC_FIELDS);
     let entries = fields + usize_at(&far_doc, fields + 16).unwrap();
-    far_doc[entries + 4..entries + 12].copy_from_slice(&(META_INLINE | (7u64 << 32) | 1).to_le_bytes());
+    far_doc[entries + 8 + 8 + 2] = 7; // split, posting base, zero gap, singleton tag, doc
     reseal(&mut far_doc);
     assert!(open(far_doc).is_none(), "an inline posting naming no doc");
 
@@ -525,10 +525,12 @@ fn shard_graph_open_refuses_every_malformed_part() {
     refuses(&good, "an import module of id 0", |b| b[imps + 3] = 0);
     refuses(&good, "an import name past the pool", |b| b[imps + 2] = 7);
     refuses(&good, "unconsumed import bytes", |b| b[imps + 1] |= 2);
-    refuses(&good, "a receiver past the pool", |b| b[refs + 2] = 7);
-    refuses(&good, "an enclosing symbol past its file", |b| b[refs + 3] = 3);
-    refuses(&good, "redundant enclosing id", |b| b[refs + 3] = 0);
-    refuses(&good, "negative reference line", |b| b[refs + 4] = 1 << 3);
+    refuses(&good, "uninitialized target slot", |b| b[refs + 1] |= 8);
+    refuses(&good, "uninitialized receiver slot", |b| b[refs + 1] |= 64);
+    refuses(&good, "a receiver past the pool", |b| b[refs + 3] = 7);
+    refuses(&good, "an enclosing symbol past its file", |b| b[refs + 5] = 3);
+    refuses(&good, "redundant enclosing id", |b| b[refs + 5] = 0);
+    refuses(&good, "negative reference line", |b| b[refs + 4] = 3);
     refuses(&good, "non-monotonic symbol offsets", |b| put_u32(b, sym_offsets + 8, 11));
     refuses(&good, "symbol offsets not starting at 0", |b| put_u32(b, sym_offsets, 1));
     refuses(&good, "records under a doc with no graph", |b| b[bits] &= !0b10);
@@ -615,11 +617,11 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v12_shards_at_v13() {
-    assert_eq!(VERSION, 13);
+fn shard_open_rejects_v6_through_v13_and_unknown_shards_at_v14() {
+    assert_eq!(VERSION, 14);
     let current = sample_with(graph_input());
     assert!(open(current.clone()).unwrap().compiler_edges().is_empty());
-    for version in [6, 7, 8, 9, 10, 11, 12] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 99] {
         refuses(&current, "old shard header", |b| put_u32(b, 8, version));
     }
 }
@@ -686,7 +688,7 @@ fn graph_checkpoints_restart_the_stream_exactly() {
         refuses(&bytes, "bad skip offset", |b| b[first] ^= 1);
     }
     let first = graph_part(&bytes, GP_REF_OFFSETS + 1).0 + 2;
-    for at in [4, 8, 12] {
+    for at in 4..8 {
         refuses(&bytes, "bad ref checkpoint", |b| b[first + at] ^= 1);
     }
 }
@@ -759,3 +761,6 @@ fn shard_compiler_edges_round_trip_and_reject_corrupt_section() {
 
 #[path = "mapped_tests.rs"]
 mod mapped;
+
+#[path = "v14_tests.rs"]
+mod v14;

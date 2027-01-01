@@ -196,7 +196,7 @@ fn stream_intersections_and_unions_across_words_and_multibyte_deltas() {
     let (a, b, c) = (tg("abc"), tg("def"), tg("ghi"));
     assert_eq!(index.trigram_unindexed_count(), 4);
     assert_eq!(index.trigram_df(a), 296);
-    assert_eq!(index.trigram_candidates(&All(vec![a, b, c])), Some(vec![0, 63, 64, 299, 300]));
+    assert_eq!(index.trigram_candidates(&All(vec![a, b, c])), Some(vec![0, 63, 64, 131, 299, 300]));
     let union = Any(vec![All(vec![a, c]), All(vec![b, c])]);
     assert_eq!(index.trigram_candidates(&union), Some(vec![0, 63, 64, 131, 199, 299, 300]));
     let both = And(vec![union, All(vec![b]), All(vec![])]);
@@ -329,11 +329,12 @@ fn dense_sparse_and_mixed_lists_match_exact_document_sets() {
             if meta & FLAG_BP128 != 0 { assert!(df >= 128); }
         }
         for keys in [&["abc", "def"][..], &["ghi", "abc"], &["jkl", "abc", "def"], &["ghi"], &["def"]] {
+            let selective = keys.iter().filter(|word| n < 128 || texts.iter().filter(|s| s.contains(**word)).count() <= n / 2).collect::<Vec<_>>();
             let expected: Vec<_> = texts.iter().enumerate()
-                .filter(|(_, s)| keys.iter().all(|word| s.contains(word)))
+                .filter(|(_, s)| selective.iter().copied().all(|word| s.contains(word)))
                 .map(|(i, _)| i as u32).collect();
             let query = All(keys.iter().map(|key| tg(key)).collect());
-            assert_eq!(shard.trigram_candidates(&query), Some(expected), "{n} {keys:?}");
+            assert_eq!(shard.trigram_candidates(&query), (!selective.is_empty()).then_some(expected), "{n} {keys:?}");
         }
     }
 }
@@ -476,7 +477,7 @@ fn split_directory_and_mixed_codecs_match_brute_force() {
         let query = extract_trigram_query(pattern, literal, true).unwrap();
         let re = regex::Regex::new(pattern).unwrap();
         let matches = |id: &u32| re.is_match(&corpus[*id as usize]);
-        let actual: Vec<_> = index.trigram_candidates(&query).unwrap().into_iter().filter(matches).collect();
+        let actual: Vec<_> = index.trigram_candidates(&query).unwrap_or_else(|| (0..1600).collect()).into_iter().filter(matches).collect();
         let expected: Vec<_> = (0..1600).filter(matches).collect();
         assert_eq!(actual, expected);
     }
@@ -668,4 +669,25 @@ fn regex_matches_are_a_subset_of_candidates() {
             }
         }
     }
+}
+
+#[test]
+fn omitted_is_match_all_not_absent() {
+    let raw = bytes(&["abc"; 128], |_| {});
+    let (off, _) = section(&raw);
+    assert_eq!(usize_at(&raw, off + 24), Some(0));
+    let exact = shard(&["AbC"; 128]);
+    assert_eq!(exact.trigram_candidates(&All(vec![exact_tg("AbC")])), None);
+    assert_eq!(exact.trigram_candidates(&All(vec![exact_tg("ABC")])), Some(vec![]));
+    let mut docs = vec!["abc"; 128];
+    docs[3] = "abc xyz";
+    docs[9] = "zzz";
+    let index = shard(&docs);
+    let common = All(vec![tg("abc")]);
+    let rare = All(vec![tg("xyz")]);
+    assert_eq!(index.trigram_candidates(&common), None);
+    assert_eq!(index.trigram_candidates(&All(vec![tg("abc"), tg("xyz")])), Some(vec![3]));
+    assert_eq!(index.trigram_candidates(&And(vec![common.clone(), rare.clone()])), Some(vec![3]));
+    assert_eq!(index.trigram_candidates(&Any(vec![common, rare])), None);
+    assert_eq!(index.trigram_candidates(&All(vec![tg("nop")])), Some(vec![]));
 }

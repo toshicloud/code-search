@@ -88,7 +88,8 @@ impl Directory {
         let meta = if self.width == 9 {
             let word = u64_at(data, end - 8)? >> 16;
             let flag = match word >> 15 & 3 {
-                3 => META_INLINE,
+                3 if word & 0x7fff == 1 => META_INLINE,
+                3 => FLAG_OMITTED_ALL,
                 codec => codec << 30,
             };
             (word >> 17) << 32 | flag | (word & 0x7fff)

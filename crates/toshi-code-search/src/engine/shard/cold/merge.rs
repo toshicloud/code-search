@@ -1,4 +1,4 @@
-//! v13 puts offsets before data. Spool payloads while computing their
+//! v14 puts offsets before data. Spool payloads while computing their
 //! directories, then concatenate the parts in wire order without seeking.
 use std::io;
 
@@ -47,6 +47,7 @@ pub(super) fn fields(
     let mut streams = (0..FIELD_COUNT)
         .map(|_| PostingStream::new(store))
         .collect::<io::Result<Vec<_>>>()?;
+    let mut directories = std::array::from_fn::<_, FIELD_COUNT, _>(|_| super::super::field_dir::Encoder::default());
     let mut terms = Spill::new(store)?;
     let mut restarts = Vec::new();
     let mut prev = String::new();
@@ -79,8 +80,10 @@ pub(super) fn fields(
         }
         let stream = &mut streams[field as usize];
         let meta = stream.emit(adaptive::List::Field(&pairs), docs, &mut buf)?;
-        stream.directory.append(&(count - 1).to_le_bytes())?;
-        stream.directory.append(&meta.to_le_bytes())?;
+        let len = buf.len();
+        buf.clear();
+        directories[field as usize].push(&mut buf, count - 1, meta, len).map_err(io::Error::other)?;
+        stream.directory.append(&buf)?;
     }
     let base = 4 + restarts.len() * 4;
     let mut offsets = count.to_le_bytes().to_vec();
@@ -94,7 +97,7 @@ pub(super) fn fields(
     let mut headers = Vec::with_capacity(FIELD_COUNT * FIELD_HEADER_LEN);
     let mut end = FIELD_COUNT * FIELD_HEADER_LEN;
     let mut parts = Vec::new();
-    for (stream, (tokens, nonempty)) in streams.into_iter().zip(stats) {
+    for ((stream, (tokens, nonempty)), dir) in streams.into_iter().zip(stats).zip(directories) {
         let start = end.next_multiple_of(SECTION_ALIGN);
         headers.extend(
             write::field_header(
@@ -102,20 +105,23 @@ pub(super) fn fields(
                 nonempty,
                 stream.count,
                 start as u64,
+                dir.splits.len() + stream.directory.len,
                 stream.postings.len,
             )
             .map_err(io::Error::other)?,
         );
-        end = start + stream.directory.len + stream.postings.len;
+        end = start + dir.splits.len() + stream.directory.len + stream.postings.len;
         parts.push((
             start,
+            dir.splits,
             stream.directory.part(store)?,
             stream.postings.part(store)?,
         ));
     }
     let mut body = Section::from(headers);
-    for (start, entries, postings) in parts {
+    for (start, splits, entries, postings) in parts {
         body.push(Part::Bytes(vec![0; start - body.len()]));
+        body.push(Part::Bytes(splits));
         body.push(entries);
         body.push(postings);
     }
@@ -131,7 +137,7 @@ pub(super) fn trigrams(
     let mut stream = PostingStream::new(store)?;
     let mut buf = Vec::new();
     let mut ids = Vec::new();
-    // At STEP entries v13 switches directory widths. Delay only the
+    // At STEP entries v14 switches directory widths. Delay only the
     // first block until we know whether this is a split directory.
     let mut pending = Vec::new();
     let mut splits = Vec::new();

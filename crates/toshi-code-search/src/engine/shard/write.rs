@@ -14,6 +14,7 @@ use super::super::symbols::SymbolDef;
 use super::graph_write::{ShardGraphInput, graph_section};
 use super::trigram::{TRIGRAM_HEADER_LEN, extract_doc_trigrams};
 use super::*;
+use super::super::caller_check::facts::{Dictionary, Source};
 
 /// One document as the index holds it, named by its live doc id, which the postings name it by too.
 pub(crate) struct ShardDocInput<'a> {
@@ -69,7 +70,7 @@ pub(crate) fn write_shard_with_compiler_edges(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    encode_shard(input, compiler_edges.to_vec(), false, |_| &[]).map(EncodedShard::into_bytes)
+    encode_shard(input, compiler_edges.to_vec(), false, |_| (&[], None)).map(EncodedShard::into_bytes)
 }
 
 #[cfg(test)]
@@ -77,14 +78,14 @@ pub(crate) fn write_shard_file_sliced(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    encode_shard(input, compiler_edges.to_vec(), true, |_| &[]).map(EncodedShard::into_bytes)
+    encode_shard(input, compiler_edges.to_vec(), true, |_| (&[], None)).map(EncodedShard::into_bytes)
 }
 
 pub(crate) fn encode_shard<'a>(
     input: &ShardInput<'_>,
     compiler_edges: Vec<u8>,
     external_content: bool,
-    facts: impl Fn(u32) -> &'a [u8],
+    facts: impl Fn(u32) -> Source<'a>,
 ) -> Result<EncodedShard, &'static str> {
     if !compiler_edges.is_empty() {
         CompilerEdgeStore::decode(&compiler_edges)?;
@@ -146,14 +147,22 @@ pub(super) fn mention_blob<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
     }
 }
 
-fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> &'a [u8]) -> Result<Vec<u8>, &'static str> {
+fn mentions_section<'a>(order: &[&ShardDocInput<'_>], facts: impl Fn(u32) -> Source<'a>) -> Result<Vec<u8>, &'static str> {
+    let source = |doc: &ShardDocInput<'_>| {
+        let (bytes, shard) = facts(doc.doc_id);
+        (mention_blob(doc.path, bytes), shard)
+    };
+    let mut dictionary = Dictionary::default();
+    for doc in order { dictionary.collect(source(doc))?; }
+    let table = dictionary.assign()?;
     let mut mentions = vec![0; (order.len() + 1) * 4];
     let start = mentions.len();
     for (i, doc) in order.iter().enumerate() {
-        mentions.extend_from_slice(mention_blob(doc.path, facts(doc.doc_id)));
+        dictionary.append(source(doc), &mut mentions)?;
         let end = to_u32(mentions.len() - start, "mentions past u32")?;
         mentions[i*4+4..i*4+8].copy_from_slice(&end.to_le_bytes());
     }
+    mentions.extend(table);
     Ok(mentions)
 }
 
@@ -209,7 +218,7 @@ impl Section {
     }
 }
 
-/// v13 places the directory first. Stage only the encoded bodies, then emit
+/// v14 places the directory first. Stage only the encoded bodies, then emit
 /// each once in directory order, hashing the exact padding and bytes written.
 pub(crate) struct EncodedShard {
     header: [u8; HEADER_LEN],
@@ -342,8 +351,8 @@ pub(super) fn trigram_header(count: usize, words: usize, postings: usize, len: u
     out
 }
 
-pub(super) fn field_header(total_tokens: usize, doc_count: usize, entry_count: u32, entries_off: u64, len: usize) -> Result<Vec<u8>, &'static str> {
-    let postings_off = entries_off + u64::from(entry_count) * ENTRY_LEN as u64;
+pub(super) fn field_header(total_tokens: usize, doc_count: usize, entry_count: u32, entries_off: u64, directory_len: usize, len: usize) -> Result<Vec<u8>, &'static str> {
+    let postings_off = entries_off + directory_len as u64;
     let mut head = Vec::with_capacity(FIELD_HEADER_LEN);
     head.extend_from_slice(&(total_tokens as u64).to_le_bytes());
     head.extend_from_slice(&to_u32(doc_count, "field doc count past u32")?.to_le_bytes());
@@ -366,7 +375,7 @@ pub(super) fn strings_section<'a>(strings: impl ExactSizeIterator<Item = &'a str
     Ok([offsets, buf].concat())
 }
 
-/// Accumulate v13 records in base id order. Cold builds can release each
+/// Accumulate v14 records in base id order. Cold builds can release each
 /// document as soon as its record and fallback symbols have been copied.
 #[derive(Default)]
 pub(super) struct DocSections {
@@ -479,7 +488,8 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
         if terms.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err("duplicate term in a field");
         }
-        let mut entries = Vec::with_capacity(terms.len() * ENTRY_LEN);
+        let mut entries = Vec::with_capacity(terms.len() * 4);
+        let mut directory = field_dir::Encoder::default();
         let mut postings = Vec::new();
         let mut pairs = Vec::new();
         let mut entry_count = 0u32;
@@ -495,16 +505,16 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
             if pairs.is_empty() { continue; }
             let off = postings.len();
             let meta = adaptive::encode(adaptive::List::Field(&pairs), input.docs.len(), &mut postings, off)?;
-            entries.extend_from_slice(&term.to_le_bytes());
-            entries.extend_from_slice(&meta.to_le_bytes());
+            directory.push(&mut entries, term, meta, postings.len() - off)?;
             entry_count += 1;
         }
         out.resize(out.len().next_multiple_of(SECTION_ALIGN), 0);
         let entries_off = out.len() as u64;
+        out.extend_from_slice(&directory.splits);
         out.extend_from_slice(&entries);
         out.extend_from_slice(&postings);
         let header = at * FIELD_HEADER_LEN;
-        let head = field_header(field.total_tokens, field.doc_count, entry_count, entries_off, postings.len())?;
+        let head = field_header(field.total_tokens, field.doc_count, entry_count, entries_off, directory.splits.len() + entries.len(), postings.len())?;
         out[header..header + FIELD_HEADER_LEN].copy_from_slice(&head);
     }
     Ok(out)
