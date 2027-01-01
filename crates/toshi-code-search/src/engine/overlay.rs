@@ -44,6 +44,8 @@ pub(super) fn base_key(id: u32) -> DocKey {
 /// A sealed shard and which of its docs are gone: their bits, and what they added to each field's statistics.
 pub(crate) struct BaseLayer {
     pub(super) shard: ImmutableShard,
+    /// Keeps the store's `Weak<ImmutableShard>` alive while this worktree mounts the shard.
+    _opened_pin: Option<Arc<ImmutableShard>>,
     /// One bit per base doc, set once it is replaced or removed.
     tombstones: Vec<u64>,
     tombstoned_count: usize,
@@ -71,8 +73,9 @@ impl ShardTrigramSnapshot {
 }
 
 impl BaseLayer {
-    /// `shard` with every doc live.
-    pub(super) fn new(shard: ImmutableShard) -> Self {
+    /// Mount `opened` with a per-worktree external content handle, pinning the shared `Arc`.
+    pub(super) fn new_pinned(opened: Arc<ImmutableShard>, external: Option<Arc<ExternalContent>>) -> Self {
+        let shard = (*opened).clone().with_external_content(external);
         let docs = shard.doc_count() as usize;
         Self {
             tombstones: vec![0; docs.div_ceil(64)],
@@ -80,6 +83,7 @@ impl BaseLayer {
             tombstoned_field_tokens: [0; FIELD_COUNT],
             tombstoned_field_docs: [0; FIELD_COUNT],
             shard,
+            _opened_pin: Some(opened),
         }
     }
 
@@ -584,22 +588,7 @@ impl CodeSearchIndex {
         self.seal_to_shard_in(store, key, None)
     }
 
-    /// Seal all live docs under their exact key and drop the delta. Failure leaves the index unchanged.
-    pub fn seal_to_shard_in(&mut self, store: &dyn IndexShardStore, key: &str, workspace_root: Option<&str>) -> bool {
-        let live = self.len();
-        if live == 0 {
-            return false;
-        }
-        let external = ExternalContent::for_store(store, workspace_root);
-        let usable = |s: &ImmutableShard| s.doc_count() as usize == live
-            && (external.is_some() || !s.has_external_content()) && !shard_holds_denied_path(s);
-        let kept = store.load_shard(key).and_then(ImmutableShard::open).filter(usable);
-        let shard = kept.or_else(|| {
-            let bytes = self.live_shard_bytes(external.is_some())?;
-            store.store_shard(key, &bytes).and_then(ImmutableShard::open_fresh).filter(usable)
-        });
-        let Some(shard) = shard else { return false };
-        self.base = Some(BaseLayer::new(shard.with_external_content(external)));
+    fn clear_unsealed_state(&mut self) {
         self.path_to_id = HashMap::default();
         self.docs = HashMap::default();
         self.interner = Default::default();
@@ -609,6 +598,40 @@ impl CodeSearchIndex {
         self.doc_header_index = FieldIndex::default();
         self.body_index = FieldIndex::default();
         self.graph = CallGraph::default();
+        self.clear_caller_check_cache();
+    }
+
+    /// Seal all live docs under their exact key and drop the delta. Failure leaves the index unchanged.
+    pub fn seal_to_shard_in(&mut self, store: &dyn IndexShardStore, key: &str, workspace_root: Option<&str>) -> bool {
+        let live = self.len();
+        if live == 0 {
+            return false;
+        }
+        let external = ExternalContent::for_store(store, workspace_root);
+        let usable = |s: &ImmutableShard| s.doc_count() as usize == live
+            && (external.is_some() || !s.has_external_content()) && !shard_holds_denied_path(s);
+        let opened = if let Some(kept) = store.load_opened_shard(key).filter(|s| usable(s)) {
+            self.clear_unsealed_state();
+            kept
+        } else {
+            let Some(bytes) = self.live_shard_bytes(external.is_some()) else {
+                return false;
+            };
+            // Persist raw bytes first so a failing store leaves the live index intact, then drop
+            // the serialized buffer and unsealed maps BEFORE inflating the newly sealed shard.
+            let Some(stored) = store.store_shard(key, &bytes) else {
+                return false;
+            };
+            drop(bytes);
+            self.base = None;
+            self.clear_unsealed_state();
+            let Some(opened) = ImmutableShard::open_fresh(stored).filter(usable).map(Arc::new) else {
+                return false;
+            };
+            store.cache_opened_shard(key, &opened);
+            opened
+        };
+        self.base = Some(BaseLayer::new_pinned(opened, external));
         self.bump_content_version();
         true
     }
@@ -694,17 +717,18 @@ impl CodeSearchIndex {
         }
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         for (_, _, _, key, full_bytes) in ranked {
-            let Some(bytes) = full_bytes.or_else(|| store.load_shard(key)) else {
+            let Some(opened) = (if let Some(bytes) = full_bytes {
+                ImmutableShard::open(bytes).map(Arc::new)
+            } else {
+                store.load_opened_shard(key)
+            }) else {
                 continue;
             };
-            let Some(shard) = ImmutableShard::open(bytes) else {
-                continue;
-            };
-            let base_docs = shard.doc_count() as usize;
-            if base_docs < min_files || (!allow_external && shard.has_external_content()) || shard_holds_denied_path(&shard) {
+            let base_docs = opened.doc_count() as usize;
+            if base_docs < min_files || (!allow_external && opened.has_external_content()) || shard_holds_denied_path(&opened) {
                 continue;
             }
-            let mut base = BaseLayer::new(shard.with_external_content(external.clone()));
+            let mut base = BaseLayer::new_pinned(opened, external.clone());
             let mut matched_paths = HashSet::new();
             let mut live_base_bytes = 0usize;
             for id in 0..base.shard.doc_count() {
@@ -741,16 +765,16 @@ impl CodeSearchIndex {
         if !self.is_empty() || files.keys().any(|path| super::ingest_guard::is_denied_secret_path(path)) {
             return false;
         }
-        let Some(shard) = store.load_shard(key).and_then(ImmutableShard::open) else {
+        let Some(opened) = store.load_opened_shard(key) else {
             return false;
         };
         let holds = |(path, hex): (&String, &String)| {
-            shard.doc_id_by_path(path).and_then(|id| shard.doc(id)).is_some_and(|doc| doc.matches_sha256_hex(hex))
+            opened.doc_id_by_path(path).and_then(|id| opened.doc(id)).is_some_and(|doc| doc.matches_sha256_hex(hex))
         };
-        if shard.has_external_content() || shard.doc_count() as usize != files.len() || shard_holds_denied_path(&shard) || !files.iter().all(holds) {
+        if opened.has_external_content() || opened.doc_count() as usize != files.len() || shard_holds_denied_path(&opened) || !files.iter().all(holds) {
             return false;
         }
-        self.base = Some(BaseLayer::new(shard));
+        self.base = Some(BaseLayer::new_pinned(opened, None));
         self.bump_content_version();
         true
     }

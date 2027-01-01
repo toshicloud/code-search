@@ -126,6 +126,7 @@ fn caller_check_follows_a_default_reexport_to_a_function_value_on_a_sealed_shard
 fn caller_check_hits_parse_cache_on_repeat_and_misses_on_content_change() {
     use super::super::ast::AstLang;
     use super::parse_cache;
+    let _guard = parse_cache::test_shared_guard();
 
     let def_src = "// unique_caller_parse_cache_test_def_7419\npub fn target_cached_7419(v: usize) -> usize { v + 1 }\n";
     let caller_a = "// unique_caller_parse_cache_test_a_7419\nfn invoke_a() -> usize { target_cached_7419(1) }\n";

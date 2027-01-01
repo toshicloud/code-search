@@ -40,7 +40,8 @@ mod symbols;
 pub use caller_check::multilevel::{
     CallerResolve, CallerTarget, LevelOpen, MultiLevelCallerCheck, is_docs_path, run_multilevel,
 };
-pub use caller_check::{CallerCheckReport, FrontierReason, FrontierSite};
+pub use caller_check::{CallerCheckReport, FrontierReason, FrontierSite, clear_caller_parse_cache};
+pub use shard::content_cache::clear_shared_content_cache;
 pub use ingest_guard::is_denied_secret_path;
 use compiler_edges::CompilerEdgeStore;
 pub use compiler_edges::{CompilerEdge, CompilerEdgeKind, EdgeSource};
@@ -61,7 +62,7 @@ use overlay::{BaseLayer, DocRef};
 
 #[cfg(test)]
 use symbols::{strip_comments_and_strings, strip_comments_and_strings_owned};
-pub use ast::{AstFileAnalysis, AstLang, analyze_file};
+pub use ast::{AstFileAnalysis, AstLang, analyze_file, clear_thread_parsers};
 pub use ast::{is_c_header, is_test_path};
 pub use symbols::{SymbolDef, SymbolKind, extract_symbols};
 
@@ -672,9 +673,10 @@ impl CodeSearchIndex {
         (cache.hits, cache.misses)
     }
 
-    #[cfg(test)]
     pub(super) fn clear_caller_check_cache(&self) {
-        self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner).entries.clear();
+        let mut cache = self.caller_check_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
     }
 
     pub fn record_compiler_edges(&self, edges: impl IntoIterator<Item = CompilerEdge>) -> usize {

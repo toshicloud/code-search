@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tree_sitter::Tree;
@@ -11,9 +13,10 @@ use super::super::ast::AstLang;
 use crate::sha256::sha256_bytes;
 
 /// Maximum parsed syntax trees retained in the process-wide caller-check parse cache.
-pub(super) const MAX_CACHED_TREES: usize = 512;
-/// Maximum cumulative source bytes represented by cached trees (`32 MiB`).
-pub(super) const MAX_CACHED_SRC_BYTES: usize = 32 * 1024 * 1024;
+/// Sized for tree-sitter's ~10-20x C-heap CST expansion (<= ~40-60 MiB worst case).
+pub(super) const MAX_CACHED_TREES: usize = 64;
+/// Maximum cumulative source bytes represented by cached trees (`4 MiB`).
+pub(super) const MAX_CACHED_SRC_BYTES: usize = 4 * 1024 * 1024;
 /// Files larger than this (`512 KiB`) bypass the cache so a single huge file never flushes smaller entries.
 pub(super) const MAX_SINGLE_FILE_BYTES: usize = 512 * 1024;
 
@@ -103,6 +106,12 @@ impl TreeLru {
             },
         );
     }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_src_bytes = 0;
+    }
 }
 
 static CACHE: OnceLock<Mutex<TreeLru>> = OnceLock::new();
@@ -111,9 +120,28 @@ static CACHE: OnceLock<Mutex<TreeLru>> = OnceLock::new();
 static TEST_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_MISSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_CACHE_LOCK: RwLock<()> = RwLock::new(());
+
+#[cfg(test)]
+pub(super) fn test_shared_guard() -> RwLockReadGuard<'static, ()> {
+    TEST_CACHE_LOCK.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+fn test_exclusive_guard() -> RwLockWriteGuard<'static, ()> {
+    TEST_CACHE_LOCK.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn global_cache() -> &'static Mutex<TreeLru> {
     CACHE.get_or_init(|| Mutex::new(TreeLru::new()))
+}
+
+/// Drops every cached tree-sitter CST from the process-wide caller-check parse cache.
+pub fn clear_caller_parse_cache() {
+    if let Some(cache) = CACHE.get() {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
 }
 
 /// Look up `(sha256, lang)` in the bounded parse cache, reusing `precomputed_sha256` when supplied
@@ -282,6 +310,7 @@ mod tests {
 
     #[test]
     fn parse_cached_separates_languages_and_never_caches_none() {
+        let _guard = test_shared_guard();
         let shared = "function unique_parse_cache_lang_split_9182() { return 1; }\n";
         let failed = "pub fn unique_parse_cache_none_9182() {}\n";
 
@@ -313,6 +342,7 @@ mod tests {
 
     #[test]
     fn parse_cached_with_hash_reuses_same_entry_as_computed_hash() {
+        let _guard = test_shared_guard();
         let src = "pub fn precomputed_hash_cache_entry_7419() -> u32 { 7 }\n";
         let digest = sha256_bytes(src.as_bytes());
         let mut parses = 0usize;
@@ -337,5 +367,45 @@ mod tests {
         assert_eq!(entry_hits_for_test(AstLang::Rust, src), Some(2));
         assert_eq!(first.root_node().kind(), second.root_node().kind());
         assert_eq!(second.root_node().kind(), third.root_node().kind());
+    }
+
+    #[test]
+    fn default_limits_cap_c_cst_budget() {
+        let lru = TreeLru::new();
+        assert_eq!(MAX_CACHED_TREES, 64);
+        assert_eq!(MAX_CACHED_SRC_BYTES, 4 * 1024 * 1024);
+        assert_eq!(lru.max_trees, 64);
+        assert_eq!(lru.max_src_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tree_lru_clear_drops_entries_and_resets_bytes() {
+        let a = "pub fn clear_test_a() {}\n";
+        let b = "pub fn clear_test_b() {}\n";
+        let ka = (sha256_bytes(a.as_bytes()), AstLang::Rust);
+        let kb = (sha256_bytes(b.as_bytes()), AstLang::Rust);
+        let mut lru = TreeLru::with_limits(8, 1024, 1024);
+        lru.insert(ka, a.len(), parse_rust(a));
+        lru.insert(kb, b.len(), parse_rust(b));
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.total_src_bytes, a.len() + b.len());
+
+        lru.clear();
+        assert!(lru.entries.is_empty());
+        assert_eq!(lru.total_src_bytes, 0);
+        assert!(lru.get(&ka).is_none());
+        assert!(lru.get(&kb).is_none());
+    }
+
+    #[test]
+    fn clear_caller_parse_cache_empties_global_cache() {
+        let _guard = test_exclusive_guard();
+        let src = "pub fn unique_clear_global_parse_cache_9921() -> usize { 1 }\n";
+        let parsed = parse_cached(AstLang::Rust, src, || Some(parse_rust(src)));
+        assert!(parsed.is_some());
+        assert_eq!(entry_hits_for_test(AstLang::Rust, src), Some(0));
+
+        clear_caller_parse_cache();
+        assert_eq!(entry_hits_for_test(AstLang::Rust, src), None);
     }
 }

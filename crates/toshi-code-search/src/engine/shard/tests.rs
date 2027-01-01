@@ -678,7 +678,25 @@ fn deflated_sections_are_bounded_and_only_for_search_data() {
     for id in [SEC_TERMS, SEC_FIELDS, SEC_GRAPH, SEC_TRIGRAMS] {
         plain = unpack(plain, id);
     }
-    assert_eq!(open(plain.clone()).unwrap().mapping_identity().1, plain.len());
+    let shared_bytes: crate::shard_store::ShardBytes = Arc::new(bytes.clone());
+    let opened_a = ImmutableShard::open(shared_bytes.clone()).expect("open a");
+    let opened_b = ImmutableShard::open(shared_bytes.clone()).expect("open b");
+    let cloned_a = opened_a.clone().with_external_content(None);
+    assert!(opened_a.shares_buffers_with(&cloned_a));
+    assert_eq!(opened_a.mapping_identity(), cloned_a.mapping_identity());
+    assert!(!opened_a.shares_buffers_with(&opened_b));
+    assert_ne!(
+        opened_a.mapping_identity().0,
+        opened_b.mapping_identity().0,
+        "independent opens of compressed bytes must not collide behind the raw ShardBytes pointer"
+    );
+    assert_eq!(opened_a.mapping_identity().1, opened_b.mapping_identity().1);
+
+    let plain_shared: crate::shard_store::ShardBytes = Arc::new(plain.clone());
+    let plain_a = ImmutableShard::open(plain_shared.clone()).unwrap();
+    let plain_b = ImmutableShard::open(plain_shared).unwrap();
+    assert_eq!(plain_a.mapping_identity().1, plain.len());
+    assert_eq!(plain_a.mapping_identity(), plain_b.mapping_identity());
 }
 
 #[test]

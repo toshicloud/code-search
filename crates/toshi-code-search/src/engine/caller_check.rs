@@ -31,6 +31,8 @@ mod candidates;
 pub mod multilevel;
 #[path = "caller_check/parse_cache.rs"]
 mod parse_cache;
+
+pub use parse_cache::clear_caller_parse_cache;
 #[cfg(test)]
 #[path = "caller_check/census_tests.rs"]
 mod census_tests;

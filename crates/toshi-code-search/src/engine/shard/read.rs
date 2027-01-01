@@ -166,6 +166,14 @@ impl SectionBuf {
             Self::Owned(bytes) => bytes.len(),
         }
     }
+
+    /// Stable allocation address when this section owns an `Arc` buffer, `None` when mapped.
+    fn identity_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Mapped { .. } => None,
+            Self::Owned(bytes) => Some(Arc::as_ptr(bytes).cast::<u8>() as usize),
+        }
+    }
 }
 
 /// A deflated section verified at open time whose temporary inflated buffer is dropped immediately,
@@ -234,6 +242,15 @@ impl LazySectionBuf {
             }
         }
     }
+
+    /// Stable shared `OnceLock` address when deflated (constant across clones and before/after
+    /// lazy materialization), `None` when mapped.
+    fn identity_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Mapped { .. } => None,
+            Self::Deflated { inflated, .. } => Some(Arc::as_ptr(inflated) as usize),
+        }
+    }
 }
 
 /// A shard opened over its bytes, every section's place checked and kept.
@@ -261,7 +278,7 @@ pub struct ImmutableShard {
     fields: [Field; FIELD_COUNT],
     graph: ShardGraph,
     trigrams: ShardTrigrams,
-    compiler_edges: CompilerEdgeStore,
+    compiler_edges: Arc<CompilerEdgeStore>,
 }
 
 /// One doc's record.
@@ -463,7 +480,7 @@ impl ImmutableShard {
     }
 
     /// Always verify the seal and every trigram posting on a persisted shard.
-    pub(crate) fn open(bytes: ShardBytes) -> Option<Self> {
+    pub fn open(bytes: ShardBytes) -> Option<Self> {
         let data: &[u8] = AsRef::<[u8]>::as_ref(&*bytes);
         let body_len = data.len().checked_sub(DIGEST_LEN)?;
         if body_len < HEADER_LEN || sha256_bytes(&data[..body_len])[..] != data[body_len..] {
@@ -473,7 +490,7 @@ impl ImmutableShard {
     }
 
     /// Only for bytes just produced by our writer, never for a cache or disk lookup.
-    pub(crate) fn open_fresh(bytes: ShardBytes) -> Option<Self> {
+    pub fn open_fresh(bytes: ShardBytes) -> Option<Self> {
         Self::open_sections(bytes, ShardTrigrams::open_trusted)
     }
 
@@ -532,7 +549,7 @@ impl ImmutableShard {
             fields_buf,
             graph_buf,
             trigrams_buf,
-            compiler_edges: CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?,
+            compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
             bytes: bytes.clone(),
         };
         let mut tail_len = 0;
@@ -610,7 +627,12 @@ impl ImmutableShard {
         self.trigrams.unindexed_count
     }
 
-    /// Where the shard's bytes lie and how many are charged to one shared mapping, inflated section buffers included.
+    /// Identity key and total byte count (raw shard bytes plus owned inflated sections).
+    ///
+    /// Clones of the same opened shard share every `Arc`-backed section buffer and produce the
+    /// same identity so budget trackers count them once; independent opens of compressed bytes
+    /// allocate distinct section buffers and produce distinct identities so duplicated inflation
+    /// is never hidden behind the raw `ShardBytes` pointer.
     pub(crate) fn mapping_identity(&self) -> (usize, usize) {
         let data = self.data();
         let owned = self
@@ -619,7 +641,39 @@ impl ImmutableShard {
             .saturating_add(self.fields_buf.owned_bytes())
             .saturating_add(self.graph_buf.owned_bytes())
             .saturating_add(self.trigrams_buf.owned_bytes());
-        (data.as_ptr() as usize, data.len().saturating_add(owned))
+        let ptrs = [
+            self.terms_buf.identity_ptr(),
+            self.fields_buf.identity_ptr(),
+            self.graph_buf.identity_ptr(),
+            self.trigrams_buf.identity_ptr(),
+        ];
+        let id = if ptrs.iter().all(Option::is_none) {
+            data.as_ptr() as usize
+        } else {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            let mut mix = |v: usize| {
+                for b in (v as u64).to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            mix(data.as_ptr() as usize);
+            for p in ptrs {
+                mix(p.unwrap_or(0));
+            }
+            h as usize
+        };
+        (id, data.len().saturating_add(owned))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_buffers_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.hash_texts, &other.hash_texts)
+            && Arc::ptr_eq(&self.compiler_edges, &other.compiler_edges)
+            && self.terms_buf.identity_ptr() == other.terms_buf.identity_ptr()
+            && self.fields_buf.identity_ptr() == other.fields_buf.identity_ptr()
+            && self.graph_buf.identity_ptr() == other.graph_buf.identity_ptr()
+            && self.trigrams_buf.identity_ptr() == other.trigrams_buf.identity_ptr()
     }
 
     /// Retained heap bytes owned by this shard: inflated section buffers (lazy trigrams count
