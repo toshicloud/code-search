@@ -1,19 +1,17 @@
-//! Single-pass external-content build. Only document metadata and the compact
-//! call graph survive a batch; neither posting direction lives in the index.
+//! External-content build. Spill postings and per-document graph records;
+//! only the graph string dictionary and document metadata survive a batch.
+mod graph;
 mod merge;
 mod runs;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use super::super::{
-    CodeSearchIndex, CompressedContent, PrecomputedTrigrams, PreparedDoc, graph, overlay,
-};
+use super::super::{CodeSearchIndex, CompressedContent, PrecomputedTrigrams, PreparedDoc, overlay};
 use super::content_cache::ExternalContent;
-use super::{EncodedShard, FIELD_COUNT, ImmutableShard, MAX_ADDRESS, graph_write, write};
+use super::{EncodedShard, FIELD_COUNT, ImmutableShard, MAX_ADDRESS, write};
 use crate::shard_store::IndexShardStore;
 use runs::{Field, Runs, Spill, Trigram};
 
@@ -25,7 +23,7 @@ pub struct ColdShardBuilder {
     records: write::DocSections,
     mentions: Spill,
     mention_lengths: Vec<u32>,
-    graph: graph::CallGraph,
+    graph: graph::GraphSpill,
     fields: Runs<Field>,
     stats: [(usize, usize); FIELD_COUNT],
     trigrams: Runs<Trigram>,
@@ -38,13 +36,14 @@ impl ColdShardBuilder {
     pub fn new(store: Arc<dyn IndexShardStore>, budget: usize) -> Option<Self> {
         store.content_backing()?;
         let mentions = Spill::new(store.as_ref()).ok()?;
+        let graph = graph::GraphSpill::new(store.as_ref(), budget).ok()?;
         Some(Self {
             store,
             files: Vec::new(),
             records: write::DocSections::external(),
             mentions,
             mention_lengths: Vec::new(),
-            graph: graph::CallGraph::default(),
+            graph,
             fields: Runs::new(budget / 2),
             stats: [(0, 0); FIELD_COUNT],
             trigrams: Runs::new(budget / 2),
@@ -78,7 +77,10 @@ impl ColdShardBuilder {
         }
         let store = self.store.as_ref();
         let id = self.files.len() as u32;
-        doc.attach_graph(&mut self.graph, analysis);
+        let mut local = super::super::graph::CallGraph::default();
+        doc.attach_graph(&mut local, analysis);
+        self.graph.push(&local, &doc.path)?;
+        drop(local);
         doc.content = CompressedContent::External {
             raw_len: doc.content.raw_len(),
         };
@@ -101,8 +103,7 @@ impl ColdShardBuilder {
             self.stats[i].0 += lengths[i];
             self.stats[i].1 += usize::from(lengths[i] != 0);
             for (term, tf) in terms {
-                let bytes = term.capacity();
-                self.fields.push(store, (term, i as u8, id, tf), bytes)?;
+                self.fields.field(store, &term, i as u8, id, tf)?;
             }
         }
         if id.is_multiple_of(64) {
@@ -111,7 +112,7 @@ impl ColdShardBuilder {
         match std::mem::take(&mut doc.trigrams) {
             PrecomputedTrigrams::Ready(keys) => {
                 for key in keys {
-                    self.trigrams.push(store, (key, id), 0)?;
+                    self.trigrams.push(store, (key, id))?;
                 }
             }
             _ => self.unindexed[id as usize / 64] |= 1 << (id % 64),
@@ -141,11 +142,11 @@ impl ColdShardBuilder {
         let mut mentions = write::Section::from(offsets);
         mentions.push(self.mentions.part(store)?);
 
-        // Move paths into the graph lookup rather than cloning every string.
-        // The graph and lookup both drop before opening the merge readers.
+        // Release the path list and graph dictionary before merging postings.
         let paths = write::strings_section(self.files.iter().map(|(path, _)| path.as_str()))
             .map_err(io::Error::other)?;
-        let graph = encode_graph(self.graph, self.files).map_err(io::Error::other)?;
+        drop(self.files);
+        let graph = self.graph.encode(store, count)?;
         let (docs, symbols, content) = self.records.finish().map_err(io::Error::other)?;
         let (terms, fields) = merge::fields(store, self.fields.merge(store)?, count, self.stats)?;
         let trigrams = merge::trigrams(store, self.trigrams.merge(store)?, count, self.unindexed)?;
@@ -158,7 +159,7 @@ impl ColdShardBuilder {
                 content.into(),
                 terms,
                 fields,
-                graph.into(),
+                graph,
                 trigrams,
                 Default::default(),
                 mentions,
@@ -191,21 +192,4 @@ impl ColdShardBuilder {
         index.bump_content_version();
         Ok(())
     }
-}
-
-fn encode_graph(
-    graph: graph::CallGraph,
-    files: Vec<(String, [u8; 32])>,
-) -> Result<Vec<u8>, &'static str> {
-    let count = files.len();
-    let names = Default::default();
-    let paths: HashMap<_, _> = files
-        .into_iter()
-        .enumerate()
-        .map(|(id, (path, _))| (path, id as u32))
-        .collect();
-    let view = graph::GraphView::with_names(None, &graph, &names);
-    let input = view.shard_input(0, &paths).ok_or("missing graph path")?;
-    let ids = (0..count as u32).map(|id| (id, id)).collect();
-    graph_write::graph_section(&input, &ids, count)
 }

@@ -340,6 +340,16 @@ impl<'a> File<'a> {
         })
     }
 
+    pub(super) fn pool_contains_any(self, names: &HashSet<String>) -> bool {
+        let mut pool = Reader(self.pool);
+        while let Some(bytes) = pool.slice() {
+            if std::str::from_utf8(bytes).is_ok_and(|name| names.contains(name)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn signatures(
         self,
         lang: AstLang,

@@ -50,7 +50,7 @@ mod sfc_census_tests;
 
 #[cfg(test)]
 pub(super) use candidates::target_names;
-use candidates::KnownTypeCache;
+use candidates::{KnownTypeCache, ScanDoc};
 use set_aside::{MentionStatus, SigProducer, TargetSig, TargetSigSlot};
 
 /// How many open sites a report lists; the rest are only counted.
@@ -248,7 +248,7 @@ pub(super) fn census<'d>(
 ) -> CallerCheckReport {
     census_with_hashes(
         graph, compiler_edges, &[(path, symbol, reported)], allowed,
-        docs.into_iter().map(|(p, text)| (p, text, None, None)),
+        docs.into_iter().map(|(p, text)| ScanDoc::raw(p, text)),
     ).0.remove(0)
 }
 
@@ -259,18 +259,17 @@ pub(super) fn census_with_hashes<'d>(
     compiler_edges: Option<&CompilerEdgeStore>,
     targets: &[(&str, &SymbolDef, &SymbolGraph)],
     allowed: &HashSet<&'d str>,
-    docs: impl IntoIterator<Item = (&'d str, &'d str, Option<[u8; 32]>, Option<&'d [u8]>)>,
+    docs: impl IntoIterator<Item = ScanDoc<'d>>,
 ) -> (Vec<CallerCheckReport>, bool) {
-    let mut raw: Vec<_> = docs.into_iter().collect();
-    raw.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let docs: Vec<_> = raw.iter().map(|&(p, text, ..)| (p, text)).collect();
+    let mut docs: Vec<_> = docs.into_iter().collect();
+    docs.sort_unstable_by_key(|d| d.path);
     let extra = candidates::doc_extra_targets(graph, targets[0].1, &docs);
     let method_containers = graph.method_containers(&targets[0].1.name, &|p| allowed.contains(p));
     let mut definitions = Vec::new();
     let states: Vec<_> = targets.iter().map(|&(path, symbol, reported)| {
         let container = graph.container_of(path, symbol);
         let sig = TargetSigSlot::default();
-        if symbol.kind == SymbolKind::Function && let Ok(i) = docs.binary_search_by_key(&path, |d| d.0) {
+        if symbol.kind == SymbolKind::Function && let Ok(i) = docs.binary_search_by_key(&path, |d| d.path) {
             if !definitions.contains(&i) {
                 definitions.push(i);
             }
@@ -288,7 +287,7 @@ pub(super) fn census_with_hashes<'d>(
     }).collect::<Vec<_>>();
 
     let mut work_order: Vec<_> = (0..docs.len()).filter(|i| !definitions.contains(i)).collect();
-    work_order.sort_unstable_by_key(|&i| std::cmp::Reverse(docs[i].1.len()));
+    work_order.sort_unstable_by_key(|&i| std::cmp::Reverse(docs[i].raw_len));
     let next = AtomicUsize::new(0);
     let scan = |defs: &[usize]| {
         let mut group = make_census();
@@ -297,16 +296,17 @@ pub(super) fn census_with_hashes<'d>(
         // Publish every signature before classifying a definition that could call a sibling.
         let mut trees = Vec::new();
         for &i in defs {
-            let (path, text) = docs[i];
-            let lang = AstLang::from_path(path).filter(|_| text.len() <= MAX_PARSE_BYTES);
-            let facts = raw[i].3.and_then(facts::File::open);
-            parser.ephemeral = raw[i].3.is_some();
-            let tree = lang.filter(|_| facts.is_none()).and_then(|l| parser.parse(l, text, raw[i].2));
+            let doc = docs[i];
+            let path = doc.path;
+            let lang = AstLang::from_path(path).filter(|_| doc.raw_len <= MAX_PARSE_BYTES);
+            let facts = doc.facts();
+            parser.ephemeral = doc.bytes.is_some();
+            let tree = lang.filter(|_| facts.is_none()).and_then(|l| parser.parse(l, doc.text?, doc.sha256));
             for c in group.iter().filter(|c| c.path == path && c.symbol.kind == SymbolKind::Function) {
                 let sig = if let Some((lang, facts)) = lang.zip(facts) {
                     facts.signature(lang, c.symbol, c.container)
                 } else { lang.zip(tree.as_ref()).map_or_else(TargetSig::default, |(lang, tree)| {
-                    let ctx = Ctx { src: text.as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };
+                    let ctx = Ctx { src: doc.text.unwrap().as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };
                     set_aside::signature(ctx, tree, c.symbol, c.container)
                 }) };
                 c.sig_slot.publish(sig);
@@ -315,13 +315,13 @@ pub(super) fn census_with_hashes<'d>(
         }
         for (i, tree, attempted) in trees {
             let failed = attempted && tree.is_none();
-            let mut results = Census::scan_file(&mut group, &mut parser, docs[i], (raw[i].2,raw[i].3), Parse::Definition(tree));
+            let mut results = Census::scan_file(&mut group, &mut parser, docs[i], Parse::Definition(tree));
             // Signature extraction may fail even when the word gate skips classification.
             results[0].transient |= failed;
             scans.push((i, results));
         }
         while let Some(&i) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            scans.push((i, Census::scan_file(&mut group, &mut parser, docs[i], (raw[i].2,raw[i].3), Parse::Fresh)));
+            scans.push((i, Census::scan_file(&mut group, &mut parser, docs[i], Parse::Fresh)));
         }
         scans
     };
@@ -336,7 +336,7 @@ pub(super) fn census_with_hashes<'d>(
             }
         }
     };
-    if docs.len() >= 2 && (docs.len() >= 8 || docs.iter().map(|d| d.1.len()).sum::<usize>() >= 16_384) {
+    if docs.len() >= 2 && (docs.len() >= 8 || docs.iter().map(|d| d.raw_len).sum::<usize>() >= 16_384) {
         std::thread::scope(|s| {
             let _guards: Vec<_> = states.iter().map(|(_, sig, ..)| SigProducer(sig)).collect();
             let threads: Vec<_> = (1..docs.len().min(8)).map(|_| s.spawn(|| scan(&[]))).collect();
@@ -348,7 +348,7 @@ pub(super) fn census_with_hashes<'d>(
     } else {
         merge(scan(&definitions));
     }
-    let reports = make_census().iter().zip(per_target).map(|(c, files)| c.report(&docs, files)).collect();
+    let reports = make_census().iter().zip(per_target).map(|(c, files)| c.report_paths(docs.iter().map(|d| d.path), files)).collect();
     (reports, transient)
 }
 
@@ -451,10 +451,15 @@ pub(super) enum Access<'t> {
 }
 
 impl Census<'_> {
+    #[cfg(test)]
     fn report(&self, docs: &[(&str, &str)], per_file: Vec<FileScan>) -> CallerCheckReport {
+        self.report_paths(docs.iter().map(|d| d.0), per_file)
+    }
+
+    fn report_paths<'a>(&self, paths: impl Iterator<Item = &'a str>, per_file: Vec<FileScan>) -> CallerCheckReport {
         let mut report = CallerCheckReport::empty();
         report.scanned_files = self.allowed.len();
-        for (&(path, _), file) in docs.iter().zip(per_file) {
+        for (path, file) in paths.zip(per_file) {
             report.unverified_files += file.unverified_files;
             report.total_open_sites += file.omitted;
             report.set_aside_count += file.set_aside_count;
@@ -470,30 +475,35 @@ impl Census<'_> {
     fn scan_chunk(&mut self, docs: &[(&str, &str)], slots: &mut [FileScan]) {
         let mut parser = ScanParser::default();
         for (&doc, slot) in docs.iter().zip(slots) {
-            *slot = Self::scan_file(std::slice::from_mut(self), &mut parser, doc, (None,None), Parse::Fresh).remove(0);
+            *slot = Self::scan_file(std::slice::from_mut(self), &mut parser, ScanDoc::raw(doc.0, doc.1), Parse::Fresh).remove(0);
         }
     }
 
     fn scan_file(
         group: &mut [Self],
         parser: &mut ScanParser,
-        (doc_path, content): (&str, &str),
-        (precomputed_sha256, bytes): (Option<[u8; 32]>, Option<&[u8]>),
+        doc: ScanDoc<'_>,
         parse: Parse,
     ) -> Vec<FileScan> {
         for c in &mut *group {
             c.doc_imports.take();
         }
         let mut reports = vec![FileScan::default(); group.len()];
+        let doc_path = doc.path;
         let name = group[0].symbol.name.as_str();
         let mut targets = vec![name];
         if let Some(extra) = group[0].doc_extra_targets.get(doc_path) {
             targets.extend(extra.iter().map(String::as_str));
         }
+        let lang = AstLang::from_path(doc_path);
+        if let Some((lang, facts)) = lang.filter(|_| doc.raw_len <= MAX_PARSE_BYTES).zip(doc.facts()) {
+            facts.scan(lang, doc_path, &targets, group, &mut reports);
+            return reports;
+        }
+        let content = doc.text.expect("fallback has verified content");
         if !targets.iter().any(|t| contains_ident_word(content, t)) {
             return reports;
         }
-        let lang = AstLang::from_path(doc_path);
         if lang.is_none() && super::sfc::is_sfc_path(doc_path) {
             for (c, report) in group.iter().zip(&mut reports) {
                 sfc_census::scan_sfc_file(c, &mut parser.inner, doc_path, content, &targets, report);
@@ -513,13 +523,9 @@ impl Census<'_> {
             }
             return reports;
         };
-        if let Some(facts) = bytes.and_then(facts::File::open) {
-            facts.scan(lang, doc_path, &targets, group, &mut reports);
-            return reports;
-        }
-        parser.ephemeral = bytes.is_some();
+        parser.ephemeral = doc.bytes.is_some();
         let tree = match parse {
-            Parse::Fresh => parser.parse(lang, content, precomputed_sha256),
+            Parse::Fresh => parser.parse(lang, content, doc.sha256),
             Parse::Definition(tree) => tree,
         };
         let Some(tree) = tree else {

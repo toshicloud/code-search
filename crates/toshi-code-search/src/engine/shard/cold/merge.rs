@@ -53,24 +53,29 @@ pub(super) fn fields(
     let mut count = 0u32;
     let mut pairs = Vec::new();
     let mut buf = Vec::new();
-    while let Some((term, field, doc, tf)) = rows.pop()? {
+    while let Some((term, field, ..)) = rows.peek() {
+        let field = *field;
+        let term = std::str::from_utf8(term).map_err(io::Error::other)?;
         if count == 0 || term != prev {
             if (count as usize).is_multiple_of(front::RESTART) {
                 restarts.push(terms.len);
             }
             buf.clear();
-            front::append_term(&mut buf, count as usize, &prev, &term).map_err(io::Error::other)?;
+            front::append_term(&mut buf, count as usize, &prev, term).map_err(io::Error::other)?;
             terms.append(&buf)?;
-            prev = term;
+            prev.clear();
+            prev.push_str(term);
             count = count
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("too many terms"))?;
         }
         pairs.clear();
-        pairs.push((doc, tf));
-        while rows.peek().is_some_and(|r| r.0 == prev && r.1 == field) {
-            let (_, _, id, freq) = rows.pop()?.unwrap();
-            pairs.push((id, freq));
+        while let Some(r) = rows
+            .peek()
+            .filter(|r| r.0 == prev.as_bytes() && r.1 == field)
+        {
+            pairs.push((r.2, r.3));
+            rows.advance()?;
         }
         let stream = &mut streams[field as usize];
         let meta = stream.emit(adaptive::List::Field(&pairs), docs, &mut buf)?;
@@ -131,11 +136,11 @@ pub(super) fn trigrams(
     let mut pending = Vec::new();
     let mut splits = Vec::new();
     let mut written = 0;
-    while let Some((key, doc)) = rows.pop()? {
+    while let Some(&(key, _)) = rows.peek() {
         ids.clear();
-        ids.push(doc);
-        while rows.peek().is_some_and(|r| r.0 == key) {
-            ids.push(rows.pop()?.unwrap().1);
+        while let Some(&(_, doc)) = rows.peek().filter(|r| r.0 == key) {
+            ids.push(doc);
+            rows.advance()?;
         }
         let meta = stream.emit(adaptive::List::Docs(&ids), docs, &mut buf)?;
         pending.push((key, meta));

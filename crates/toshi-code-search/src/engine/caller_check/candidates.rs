@@ -70,12 +70,34 @@ fn name_tokens(name: &str) -> Option<Vec<String>> {
     (!tokens.is_empty() && !tokens.iter().any(|t| is_hex_hash_token(t))).then_some(tokens)
 }
 
-/// A file the census must read, of either layer: its path, borrowed from the index, its text, and
-/// whether reading its content failed (e.g. a transient external-content read miss).
+/// A borrowed shard candidate, or the verified text of a fallback candidate.
 pub(in super::super) struct CensusDoc<'a> {
     pub(in super::super) path: CensusPath<'a>,
-    pub(in super::super) text: Cow<'a, str>,
     pub(in super::super) unreadable: bool,
+    doc: DocRef<'a>,
+    raw_len: usize,
+    bytes: Option<&'a [u8]>,
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) struct ScanDoc<'a> {
+    pub path: &'a str,
+    pub text: Option<&'a str>,
+    pub raw_len: usize,
+    pub sha256: Option<[u8; 32]>,
+    pub bytes: Option<&'a [u8]>,
+}
+
+impl<'a> ScanDoc<'a> {
+    #[cfg(test)]
+    pub fn raw(path: &'a str, text: &'a str) -> Self {
+        Self { path, text: Some(text), raw_len: text.len(), sha256: None, bytes: None }
+    }
+
+    pub(super) fn facts(self) -> Option<super::facts::File<'a>> {
+        self.bytes.and_then(super::facts::File::open)
+    }
 }
 
 /// A census file's path, which outlives the [`CensusDoc`] it is read from.
@@ -90,20 +112,32 @@ impl<'a> CensusPath<'a> {
 
 impl<'a> CensusDoc<'a> {
     fn of(index: &'a CodeSearchIndex, doc: DocRef<'a>) -> Self {
-        let (text, unreadable) = match index.doc_content(doc) {
-            Some(text) => (text, false),
-            None => (Cow::Borrowed(""), true),
+        let path = doc.path();
+        let raw_len = doc.raw_len();
+        let bytes = match doc {
+            DocRef::Base(base, id) => base.shard.mentions(id),
+            DocRef::Delta(_) => index.base.as_ref().map(|_| &[][..]),
         };
-        Self {
-            path: CensusPath(doc.path()),
-            text,
-            unreadable,
+        let clean = raw_len <= super::MAX_PARSE_BYTES && super::AstLang::from_path(path).is_some()
+            && bytes.and_then(super::facts::File::open).is_some();
+        let text = if clean { None } else { index.doc_content(doc) };
+        Self { path: CensusPath(path), doc, raw_len, bytes, unreadable: !clean && text.is_none(), text }
+    }
+
+    fn matches(&self, names: &HashSet<String>) -> bool {
+        match &self.text {
+            Some(text) => names.iter().any(|n| super::contains_ident_word(text, n)),
+            None => self.bytes.and_then(super::facts::File::open).is_none_or(|f| f.pool_contains_any(names)),
         }
+    }
+
+    pub(in super::super) fn scan(&self) -> ScanDoc<'_> {
+        ScanDoc { path: self.path.0, text: self.text.as_deref(), raw_len: self.raw_len,
+            sha256: self.doc.sha256(), bytes: self.bytes }
     }
 }
 
-/// The index must admit unindexed files. Only after inflation can we exclude a false positive
-/// by checking its actual text for every spelling.
+/// Include unindexed files until the facts or fallback text rule out every spelling.
 pub(super) struct CandidateRefs<'a> {
     pub(super) refs: Vec<(DocKey, DocRef<'a>)>,
     names: HashSet<String>,
@@ -117,12 +151,12 @@ pub(super) struct CandidateRefs<'a> {
 fn inflate_docs<'a>(
     index: &'a CodeSearchIndex,
     refs: &[(DocKey, DocRef<'a>)],
-    keep: impl Fn(DocKey, &str) -> bool + Sync,
+    keep: impl Fn(DocKey, &CensusDoc<'a>) -> bool + Sync,
 ) -> Vec<CensusDoc<'a>> {
     let inflate = |chunk: &[(DocKey, DocRef<'a>)]| {
         chunk.iter().filter_map(|&(key, doc)| {
             let doc = CensusDoc::of(index, doc);
-            (doc.unreadable || keep(key, &doc.text)).then_some(doc)
+            (doc.unreadable || keep(key, &doc)).then_some(doc)
         }).collect::<Vec<_>>()
     };
     if refs.len() < 32 {
@@ -252,8 +286,8 @@ impl CodeSearchIndex {
         // Otherwise even a non-mention could change the alias closure for a sibling.
         let can_prefilter = !all_allowed && !names.contains("default");
         let shareable = std::sync::atomic::AtomicBool::new(!forced);
-        let docs = inflate_docs(self, &refs, |key, text| {
-            if !can_prefilter || names.iter().any(|n| super::contains_ident_word(text, n)) {
+        let docs = inflate_docs(self, &refs, |key, doc| {
+            if !can_prefilter || doc.matches(&names) {
                 return true;
             }
             if must_keep.contains(&key) {
@@ -403,9 +437,9 @@ pub(in super::super) fn target_names(graph: GraphView<'_>, symbol: &SymbolDef, a
 /// Keep local spellings per file (including non-plain import names), reusing the imports
 /// already read to compute the transitive set of plain aliases.
 pub(super) fn doc_extra_targets<'a>(
-    graph: GraphView<'_>, symbol: &SymbolDef, docs: &[(&'a str, &str)],
+    graph: GraphView<'_>, symbol: &SymbolDef, docs: &[ScanDoc<'a>],
 ) -> HashMap<&'a str, Vec<String>> {
-    let Aliases { names: aliases, imports, .. } = alias_names(graph, &symbol.name, |_| docs.iter().map(|d| d.0));
+    let Aliases { names: aliases, imports, .. } = alias_names(graph, &symbol.name, |_| docs.iter().map(|d| d.path));
     let mut extra = HashMap::<_, Vec<String>>::new();
     for (path, entries) in imports {
         for imp in entries {
