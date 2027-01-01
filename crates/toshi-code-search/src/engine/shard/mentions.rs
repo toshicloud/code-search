@@ -1,9 +1,11 @@
 //! v15 caller records. Only the directory and front-coded dictionary are hot.
 //! The seal includes SHA-256 commitments to the blocks, checked on demand.
+use super::scratch::{BlockSlot, Frame};
 use super::*;
 use crate::engine::caller_check::facts;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::sync::Arc;
 
 const DOCS: usize = 16;
 const HEADER: usize = 48;
@@ -149,36 +151,44 @@ impl Directory {
         (pos == raw.len()).then_some(Block { raw, spans })
     }
 
-    pub(super) fn get<'a>(&self, data: &[u8], id: u32, cache: &'a mut Cache) -> Option<&'a [u8]> {
+    pub(super) fn get<'a>(
+        &self,
+        data: &[u8],
+        id: u32,
+        shard: u64,
+        blocks: &BlockSlot<Block>,
+        cache: &'a mut Cache,
+    ) -> Option<&'a [u8]> {
         let doc = id as usize;
         if doc >= self.count {
             return None;
         }
-        let block = doc / DOCS;
-        if cache.number != Some(block) {
-            cache.value = self.decode(data, block);
-            cache.number = Some(block);
-        }
-        let block = cache.value.as_ref()?;
+        let number = doc / DOCS;
+        cache.0 = blocks.get(shard, number, || self.decode(data, number));
+        let block = cache.0.as_ref()?;
         block.raw.get(block.spans.get(doc % DOCS)?.clone())
     }
 }
 
-struct Block {
+#[derive(Debug, Default)]
+pub(super) struct Block {
     raw: Vec<u8>,
     spans: Vec<Range<usize>>,
 }
 
-/// Single-shard scratch, owned by a census or reseal worker, never the shard.
-#[derive(Default)]
-pub(in crate::engine) struct Cache {
-    number: Option<usize>,
-    value: Option<Block>,
+impl Frame for Block {
+    fn bytes(&self) -> usize {
+        self.raw.capacity() + self.spans.capacity() * size_of::<Range<usize>>()
+    }
 }
+
+/// Pin the current borrow even if another reader evicts or clears the frame.
+#[derive(Default)]
+pub(in crate::engine) struct Cache(Option<Arc<Block>>);
 
 #[cfg(test)]
 impl Cache {
     pub(in crate::engine) fn probed(&self) -> bool {
-        self.number.is_some()
+        self.0.is_some()
     }
 }

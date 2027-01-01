@@ -1,5 +1,5 @@
-//! Which documents are generated code or fixtures, told by a few conservative path and header rules, and when a query
-//! asks for them: such a copy ranks below hand-written code unless it is what the caller wants.
+//! Generated code and fixtures are classified at ingest. Preferences for
+//! change records, specifications and checks apply only while ranking.
 
 use super::tokenize_code;
 
@@ -23,6 +23,10 @@ const GENERATED_WORDS: &[&str] =
 pub struct DocClass {
     pub generated: bool,
     pub fixture: bool,
+    /// Query or scope preferences only, never persisted in shard flags.
+    pub changes: bool,
+    pub specs: bool,
+    pub checks: bool,
 }
 
 impl DocClass {
@@ -42,6 +46,7 @@ impl DocClass {
                 || file.ends_with("_pb2.py")
                 || file.ends_with(".g.dart"),
             fixture: file.ends_with(".golden") || segments.any(|dir| FIXTURE_DIRS.contains(&dir)),
+            ..Self::default()
         }
     }
 
@@ -52,7 +57,9 @@ impl DocClass {
         // A prefix may name a file, or a folder whose own name is the last segment.
         let prefixes = prefix.into_iter().flat_map(|p| [p.to_owned(), format!("{p}/")]);
         for at in prefixes.chain(globs.into_iter().map(str::to_owned)) {
-            asked = asked.or(Self::of_path(&at));
+            if !at.starts_with('!') {
+                asked = asked.or(Self::of_path(&at)).or(Self::path_intent(&tokenize_code(&at)));
+            }
         }
         asked
     }
@@ -61,11 +68,48 @@ impl DocClass {
     pub(super) fn asked_by_query(query: &str, wants_tests: bool) -> Self {
         let tokens = tokenize_code(query);
         let names = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
-        Self { generated: names(GENERATED_WORDS), fixture: wants_tests || names(FIXTURE_WORDS) }
+        Self { generated: names(GENERATED_WORDS), fixture: wants_tests || names(FIXTURE_WORDS), ..Self::path_intent(&tokens) }
+    }
+
+    fn path_intent(tokens: &[String]) -> Self {
+        let names = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
+        Self {
+            changes: names(&["change", "changes", "migration"])
+                || tokens.iter().any(|t| t.starts_with("changelog")),
+            specs: names(&["spec", "specs", "chapter", "chapters", "rfc", "rfcs", "requirement", "requirements", "doc", "docs"]),
+            checks: names(&["guard", "guards", "check", "checks", "lint", "linter", "linters", "spec"]),
+            ..Self::default()
+        }
+    }
+
+    /// Apply only to multi-word searches. Keep path evidence out of persisted doc classes.
+    pub(super) fn path_weight(self, path: &str) -> f64 {
+        let mut parts = path.split(['/', '\\']);
+        let file = parts.next_back().unwrap_or(path);
+        if file.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("changelog")) {
+            return if self.changes { 1.0 } else { 0.45 };
+        }
+        let mut parent = "";
+        for dir in parts {
+            match (parent, dir) {
+                (_, "changes") => return if self.changes { 1.0 } else { 0.45 },
+                ("spec", "chapters") | ("docs", "rfc") | (_, "specs" | "rfcs") =>
+                    return if self.specs { 1.0 } else { 0.65 },
+                (_, "checks" | "linters") => return if self.checks { 1.0 } else { 0.60 },
+                _ => parent = dir,
+            }
+        }
+        1.0
     }
 
     pub(super) fn or(self, other: Self) -> Self {
-        Self { generated: self.generated || other.generated, fixture: self.fixture || other.fixture }
+        Self {
+            generated: self.generated || other.generated,
+            fixture: self.fixture || other.fixture,
+            changes: self.changes || other.changes,
+            specs: self.specs || other.specs,
+            checks: self.checks || other.checks,
+        }
     }
 
     pub(super) fn is_handwritten(self) -> bool {
@@ -123,7 +167,7 @@ mod tests {
     #[test]
     fn only_conservative_paths_and_unquoted_header_comments_class_a_file() {
         let class = |path: &str, text: &str| {
-            let DocClass { generated, fixture } = DocClass::of(path, text);
+            let DocClass { generated, fixture, .. } = DocClass::of(path, text);
             (generated, fixture)
         };
         for path in ["api/user.pb.go", "web/schema.generated.ts", "py/user_pb2.py", "lib/model.g.dart"] {

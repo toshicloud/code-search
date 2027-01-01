@@ -41,8 +41,8 @@ impl QueryPlan {
         self.content_mask.count_ones() >= 3
     }
 
-    pub(super) fn expand_concepts(&mut self, words: &[&str]) {
-        if words.iter().filter(|w| !is_prose_stopword(w)).count() < 3 || self.concepts.len() > 64 {
+    pub(super) fn expand_concepts(&mut self) {
+        if self.concepts.len() > 64 {
             return;
         }
         for (i, concept) in self.concepts.iter().enumerate() {
@@ -116,11 +116,15 @@ impl QueryPlan {
                 total += *df;
             }
         }
-        let prefer_source = !self.exact.iter().any(|word| {
-            META.contains(&word.as_str())
-                || META.contains(&word.trim_end_matches('s'))
-                || matches!(word.as_str(), "benches" | "benchmark" | "benchmarks")
-        });
+        let targeting_meta = self
+            .path_intent
+            .is_some_and(|asked| asked.changes || asked.specs || asked.checks);
+        let prefer_source = !targeting_meta
+            && !self.exact.iter().any(|word| {
+                META.contains(&word.as_str())
+                    || META.contains(&word.trim_end_matches('s'))
+                    || matches!(word.as_str(), "benches" | "benchmark" | "benchmarks")
+            });
         Some(Coverage {
             weights,
             total: total.max(1.0),
@@ -155,6 +159,14 @@ impl QueryPlan {
         // A single named symbol is weak evidence for a sentence. Keep
         // its exact boost proportional to how much of the request it explains.
         let mut factor = (0.25 + 0.75 * share * share) * (1.0 + (exact - 1.0) * share) / exact;
+        // A short file can collect large path and symbol BM25 scores from
+        // just one or two terms. Require a majority of direct (including stem)
+        // hits for full weight and path synergy. Keep the existing weighting
+        // between majority matches, e.g. two production terms vs three in a test.
+        let majority = (mask & self.content_mask).count_ones() * 2 > self.content_mask.count_ones();
+        if !majority {
+            factor *= 0.2;
+        }
         let mut dirs = path.rsplit(['/', '\\']);
         let file = dirs.next().unwrap_or(path);
         let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -187,7 +199,7 @@ impl QueryPlan {
             };
         }
         let count = path_mask.count_ones();
-        if count >= 2 {
+        if count >= 2 && majority {
             factor *= 1.0 + 0.25 * f64::from(count.min(4) - 1);
             if leaf {
                 factor *= if exact > 1.0 { 1.4 } else { 1.25 };

@@ -1,5 +1,5 @@
 //! [`ShardGraph`]: hot graph records are validated in place on open. Cold frames are
-//! authenticated and decoded only in query-local scratch.
+//! authenticated on demand and retained in bounded per-shard caches.
 //!
 //! Records decode to the call graph's own compact types; their ids name strings in the shard's symbol pool
 //! ([`GraphView::sym_str`]), not a live [`super::super::graph::SymPool`], and a [`GlobalRefSite::file_id`] is a
@@ -30,6 +30,7 @@ pub(crate) struct GraphView<'a> {
     graph: &'a ShardGraph,
     open_id: u64,
     names: &'a TextSlots,
+    blocks: &'a TextSlots,
     data: &'a [u8],
 }
 
@@ -205,7 +206,8 @@ impl ShardGraph {
         let sites = graph_blocks::Stream::open(data, parts[GP_REFS_INDEX + 1], range(GP_SITE_FRAMES), graph_blocks::GROUPS,
             parts[GP_REFS_INDEX].1 / GRAPH_INDEX_LEN)?;
         let graph = Self { pool, doc_count, parts, refs, sites, end };
-        graph.view(data, &TextSlots::default(), 0).check().then_some(graph)
+        let scratch = TextSlots::default();
+        graph.view(data, &scratch, &scratch, 0).check().then_some(graph)
     }
 
     pub(super) fn payload(&self) -> std::ops::Range<usize> {
@@ -219,8 +221,8 @@ impl ShardGraph {
     }
 
     /// The graph read over `data`, the bytes it was opened on.
-    pub(crate) fn view<'a>(&'a self, data: &'a [u8], names: &'a TextSlots, open_id: u64) -> GraphView<'a> {
-        GraphView { graph: self, data, names, open_id }
+    pub(crate) fn view<'a>(&'a self, data: &'a [u8], names: &'a TextSlots, blocks: &'a TextSlots, open_id: u64) -> GraphView<'a> {
+        GraphView { graph: self, data, names, blocks, open_id }
     }
 }
 
@@ -527,7 +529,7 @@ impl<'a> GraphView<'a> {
         let block = doc as usize / graph_blocks::DOCS;
         let first = block * graph_blocks::DOCS;
         let base = self.range(GP_REF_OFFSETS, first as u32)?.0;
-        let raw = self.names.refs.get(self.open_id, block, || {
+        let raw = self.blocks.refs.get(self.open_id, block, || {
             if first + graph_blocks::DOCS >= self.graph.doc_count && self.graph.sites.frames.payload.is_empty() {
                 self.graph.check_padding(self.data)?;
             }
@@ -596,7 +598,7 @@ impl<'a> GraphView<'a> {
         let first = block * graph_blocks::GROUPS;
         let last = (first + graph_blocks::GROUPS).min(self.part(GP_REFS_INDEX).1 / GRAPH_INDEX_LEN);
         let base = self.group_range(GP_REFS_INDEX, first)?.start;
-        let raw = self.names.sites.get(self.open_id, block, || {
+        let raw = self.blocks.sites.get(self.open_id, block, || {
             if last == self.part(GP_REFS_INDEX).1 / GRAPH_INDEX_LEN {
                 self.graph.check_padding(self.data)?;
             }

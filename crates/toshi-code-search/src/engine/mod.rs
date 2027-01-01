@@ -571,7 +571,7 @@ impl CodeSearchIndex {
 
     /// Approximate heap bytes held by the docs, term and field indexes and the call graph: map buckets and
     /// capacities, each doc's path, content, hash, symbols and term-id vecs, and the sub-indexes' own counts, plus
-    /// a base's tombstones, requested digest text and external content cache (never the shard's own bytes, which its store backs).
+    /// base tombstones, borrowed digest text, decoded frames and external content (excluding shard backing).
     /// A fresh index computes `0`; an emptied one still counts the heap its interner, pools and maps retain.
     pub fn estimated_heap_bytes(&self) -> usize {
         let mut total = self.base_heap_bytes().saturating_add(self

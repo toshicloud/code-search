@@ -65,6 +65,28 @@ pub(super) fn bad_checkpoint(good: &[u8], part: usize, at: usize) {
 }
 
 #[test]
+fn decoded_frames_are_shared_accounted_and_released_on_idle() {
+    let shard = open(sample_with(graph_input())).unwrap();
+    let clone = shard.clone();
+    assert_eq!(shard.owned_bytes(), 0);
+    let names = Default::default();
+    let view = shard.graph(&names);
+    assert!(view.file_ref(1, 0).is_some());
+    let refs = clone.owned_bytes();
+    assert!(refs > 0);
+    assert!((1..=view.sym_count()).any(|id| view.refs_by_name(id).next().is_some()));
+    let graph = clone.owned_bytes();
+    assert!(graph > refs);
+    let mut borrow = Default::default();
+    let bytes = shard.mentions_cached(1, &mut borrow).unwrap();
+    assert!(clone.owned_bytes() > graph);
+    clone.clear_decoded_caches();
+    assert_eq!(shard.owned_bytes(), 0);
+    assert_eq!(shard.mentions(1).unwrap(), bytes);
+    assert!(shard.owned_bytes() > 0);
+}
+
+#[test]
 fn graph_frames_authenticate_only_on_demand() {
     use crate::shard_store::{InMemoryShardStore, IndexShardStore};
     let store = InMemoryShardStore::new();

@@ -162,6 +162,96 @@ fn multi_segment_leaf_and_distinct_terms_beat_repetition() {
 }
 
 #[test]
+fn conceptual_breadth_beats_short_filename_matches() {
+    let long = format!(
+        "fn assemble() {{\n{}    // prompt cache prefix stabilize\n}}\n",
+        "    work();\n".repeat(792)
+    );
+    let short = format!("fn prompt() {{\n{}}}\n", "    cache();\n".repeat(186));
+    let mut idx = index(&[
+        ("src/assemble.rs", &long),
+        ("src/prompt.rs", &short),
+        ("src/wire_cache.rs", &short),
+    ]);
+    let check = |idx: &CodeSearchIndex| {
+        for query in [
+            "prompt cache prefix stability",
+            "prompt cache prefix stable",
+            "prompt cache prefix renewal",
+        ] {
+            top(idx, query, "src/assemble.rs");
+        }
+    };
+    check(&idx);
+    assert!(idx.seal_to_shard(&InMemoryShardStore::new(), "breadth"));
+    check(&idx);
+    assert!(idx.upsert_file("src/assemble.rs", &long.replace("stabilize", "stable")));
+    check(&idx);
+    top(&idx, "prompt cache prefix stabilize", "src/assemble.rs");
+}
+
+#[test]
+fn stability_variants_share_one_concept_on_existing_postings() {
+    for query in [
+        "cache prefix stable",
+        "cache prefix stabilize",
+        "cache prefix stability stabilized",
+    ] {
+        let plan = super::plan_query(query);
+        assert_eq!(plan.concepts.len(), 3);
+        for key in ["~stabl", "~stabiliz"] {
+            assert!(
+                plan.terms
+                    .iter()
+                    .any(|term| term.key == key && term.concept == 2)
+            );
+        }
+    }
+}
+
+#[test]
+fn path_demotions_respect_scope_and_single_identifiers() {
+    use crate::engine::DocClass;
+    for (path, factor, keyword) in [
+        ("spec/changes/old.md", 0.45, "migration"),
+        ("docs/changes/history.md", 0.45, "changes"),
+        ("CHANGELOG-v2.md", 0.45, "changelog"),
+        ("spec/chapters/intro.md", 0.65, "chapter"),
+        ("specs/intro.md", 0.65, "doc"),
+        ("rfcs/intro.md", 0.65, "rfc"),
+        ("docs/rfc/intro.md", 0.65, "requirement"),
+        ("tools/spec/checks/rule.py", 0.60, "guard"),
+        ("checks/rule.py", 0.60, "spec"),
+        ("linters/rule.py", 0.60, "lint"),
+    ] {
+        let idx = index(&[(path, "def refresh_token():\n    pass\n")]);
+        let score = |query, asked| idx.search_scoped(query, 1, asked, |_| true)[0].score;
+        let plain = DocClass::default();
+        let prefix = DocClass::asked_by_scope(Some(path), []);
+        let glob = DocClass::asked_by_scope(None, [format!("**/{path}").as_str()]);
+        let excluded = DocClass::asked_by_scope(None, [format!("!{path}").as_str()]);
+        let raw = score("refresh token", prefix);
+        assert!(raw > 0.0);
+        assert_eq!(raw, score("refresh token", glob));
+        assert_eq!(
+            score("refresh token", plain),
+            score("refresh token", excluded)
+        );
+        assert!(
+            (score("refresh token", plain) / raw - factor).abs() < 1e-10,
+            "{path}"
+        );
+        for query in [
+            "refresh_token",
+            "refresh",
+            &format!("{keyword} refresh token"),
+        ] {
+            assert_eq!(score(query, plain), score(query, prefix), "{path}: {query}");
+        }
+    }
+}
+
+#[test]
 fn synonym_is_weak_bidirectional_evidence_not_an_extra_concept() {
     let idx = index(&[("a.rs", "fn scrub() {}\n"), ("z.rs", "fn redact() {}\n")]);
     for (query, expected) in [
