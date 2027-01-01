@@ -178,7 +178,13 @@ impl CodeSearchIndex {
         let mut targets = vec![(path, symbol, reported)];
         targets.extend(siblings.iter().map(|(p, s, g)| (*p, s, g)));
         let docs = texts.iter().filter(|d| !d.unreadable).map(|d| {
-            (d.path.as_str(), &*d.text, self.find(d.path.as_str()).and_then(DocRef::sha256))
+            let doc = self.find(d.path.as_str());
+            let facts = match doc {
+                Some(DocRef::Base(base, id)) => base.shard.mentions(id),
+                _ if self.base.is_some() => Some(&[][..]),
+                _ => None,
+            };
+            (d.path.as_str(), &*d.text, doc.and_then(DocRef::sha256), facts)
         });
         let (mut reports, parse_failed) = caller_check::census_with_hashes(
             graph, Some(&edges), &targets, &admitted, docs,

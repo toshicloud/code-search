@@ -84,12 +84,15 @@ pub struct ImmutableShard {
     content: usize,
     content_len: usize,
     has_external_content: bool,
+    pub(crate) has_copies: bool,
+    pub(crate) min_lengths: [usize; FIELD_COUNT],
     external: Option<Arc<ExternalContent>>,
 
     terms: StringTable,
     fields: [Field; FIELD_COUNT],
     graph: ShardGraph,
     trigrams: ShardTrigrams,
+    mentions: (usize, usize),
     compiler_edges: Arc<CompilerEdgeStore>,
 }
 
@@ -295,7 +298,7 @@ impl ImmutableShard {
         }
         let data = &data[..body_len];
         let (doc_count, ranges) = Self::parse_header_directory(data, Some(body_len))?;
-        let [paths, docs, syms, content, terms, fields, graph, trigrams, edges] = ranges;
+        let [paths, docs, syms, content, terms, fields, graph, trigrams, edges, mentions] = ranges;
 
         let paths_buf = paths.0.checked_add(doc_count.checked_add(1)?.checked_mul(4)?)?;
         let paths = Strings::open(data, doc_count, paths.0, paths_buf, (paths.0 + paths.1).checked_sub(paths_buf)?)?;
@@ -325,15 +328,21 @@ impl ImmutableShard {
             content: content.0,
             content_len: content.1,
             has_external_content: false,
+            has_copies: false,
+            min_lengths: [usize::MAX; FIELD_COUNT],
             external: None,
             terms,
             fields: Self::open_fields(data, fields, doc_count, terms.count())?,
             graph: ShardGraph::open(data, graph.0, graph.1, doc_count)?,
             trigrams,
+            mentions,
             compiler_edges: Arc::new(CompilerEdgeStore::decode(slice_at(data, edges.0, edges.1)?).ok()?),
             bytes: bytes.clone(),
         };
         let mut tail_len = 0;
+        let directory = doc_count.checked_add(1)?.checked_mul(4)?;
+        if mentions.1 < directory || u32_at(data, mentions.0)? != 0
+            || u32_at(data, mentions.0 + doc_count * 4)? as usize != mentions.1 - directory { return None; }
         (shard.check_symbols()
             && (1..doc_count as u32).all(|id| shard.path(id - 1) < shard.path(id))
             && (0..doc_count).all(|doc| shard.check_doc(doc, &mut tail_len))
@@ -437,9 +446,14 @@ impl ImmutableShard {
             && Arc::ptr_eq(&self.digests, &other.digests)
     }
 
+    /// Bytes in lazily populated per-shard caches, excluding shared backing.
+    pub fn owned_bytes(&self) -> usize {
+        self.hash_cache_bytes() + self.external_cache_bytes()
+    }
+
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.hash_cache_bytes() + self.external_cache_bytes()
+        self.owned_bytes()
     }
 
     /// Every symbol record's name in range and on character boundaries, its kind known, its flag a bool.
@@ -474,6 +488,11 @@ impl ImmutableShard {
             }
             *tail_len += text.len();
         }
+        if !self.mentions(doc as u32).is_some_and(|bytes| {
+            super::super::caller_check::facts::valid(bytes, record.raw_len, record.total_lines)
+        }) { return false; }
+        let copy = !record.class.is_handwritten();
+        let lengths = record.field_lens;
         if record.sym_start.checked_add(record.sym_count).is_none_or(|end| end > self.sym_count) {
             return false;
         }
@@ -481,17 +500,22 @@ impl ImmutableShard {
             if record.content_off != 0 || record.content_len != 0 {
                 return false;
             }
+            self.min_lengths = std::array::from_fn(|i| self.min_lengths[i].min(lengths[i]));
+            self.has_copies |= copy;
             self.has_external_content = true;
             return true;
         }
         let content = self.content.checked_add(record.content_off)
             .and_then(|off| slice_at(self.data(), off, record.content_len))
             .filter(|_| record.content_off.saturating_add(record.content_len) <= self.content_len);
-        match content {
+        let valid = match content {
             None => false,
             Some(_) if record.content_deflated => true,
             Some(raw) => record.raw_len == raw.len() && std::str::from_utf8(raw).is_ok(),
-        }
+        };
+        self.min_lengths = std::array::from_fn(|i| self.min_lengths[i].min(lengths[i]));
+        self.has_copies |= copy;
+        valid
     }
 
     pub(crate) fn has_external_content(&self) -> bool {
@@ -669,7 +693,15 @@ impl ImmutableShard {
         self.terms.lookup(self.data(), term)
     }
 
-    /// The call graph the shard holds, read in place.
+    /// The file's caller census, including ambiguity flags, borrowed in place.
+    pub(crate) fn mentions(&self, id: u32) -> Option<&[u8]> {
+        if id as usize >= self.doc_count { return None; }
+        let bytes = slice_at(self.data(), self.mentions.0, self.mentions.1)?;
+        let at = id as usize * 4;
+        let payload = bytes.get((self.doc_count + 1) * 4..)?;
+        payload.get(u32_at(bytes, at)? as usize..u32_at(bytes, at + 4)? as usize)
+    }
+
     pub(crate) fn graph<'a>(&'a self, names: &'a TextSlots) -> GraphView<'a> {
         self.graph.view(self.data(), names)
     }
@@ -706,6 +738,6 @@ impl ImmutableShard {
     pub(crate) fn postings(&self, field: usize, term: u32) -> Option<PostingCursor<'_>> {
         let meta = self.meta(field, term)?;
         let f = self.fields[field];
-        Some(PostingCursor::new(slice_at(self.data(), f.postings, f.postings_len)?, meta))
+        Some(PostingCursor::new(slice_at(self.data(), f.postings, f.postings_len)?, meta, self.doc_count))
     }
 }

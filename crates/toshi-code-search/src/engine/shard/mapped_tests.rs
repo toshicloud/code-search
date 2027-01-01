@@ -141,13 +141,13 @@ fn mapped_sections_and_first_grep_own_no_search_bytes() {
     assert_eq!(shard.mapping_identity(), identity);
     assert_eq!(other.mapping_identity(), identity);
     assert!(shard.shares_buffers_with(&shard.clone()));
-    assert_eq!(shard.heap_bytes(), 0);
+    assert_eq!(shard.owned_bytes(), 0);
     assert_eq!(shard.lookup_term(&terms[99]), Some(102));
     assert_eq!(shard.term(102).as_deref(), Some(terms[99].as_str()));
     assert_eq!(shard.graph(&Default::default()).file_ref_count(1), 2);
     let query = trigram::extract_trigram_query("greet", true, true).unwrap();
     assert!(shard.trigram_candidates(&query).unwrap().contains(&1));
-    assert_eq!(shard.heap_bytes(), 0);
+    assert_eq!(shard.owned_bytes(), 0);
     assert_eq!(shard.mapping_identity(), identity);
     assert_eq!(shard.sha256_text_borrowed(0), Some("not-a-hex-digest"));
     assert_eq!(shard.hash_cache_bytes(), 0);
@@ -156,11 +156,11 @@ fn mapped_sections_and_first_grep_own_no_search_bytes() {
 }
 
 #[test]
-fn legacy_cache_miss_rebuilds_a_v12_shard() {
+fn legacy_cache_miss_rebuilds_a_v13_shard() {
     use crate::shard_store::{InMemoryShardStore, IndexShardStore};
     let store = InMemoryShardStore::new();
     let mut legacy = sample();
-    put_u32(&mut legacy, 8, 11);
+    put_u32(&mut legacy, 8, 12);
     reseal(&mut legacy);
     assert!(ImmutableShard::prefix_len(&legacy, legacy.len() as u64).is_none());
     store.store_shard("old", &legacy).unwrap();
@@ -168,7 +168,7 @@ fn legacy_cache_miss_rebuilds_a_v12_shard() {
     let mut index = CodeSearchIndex::new();
     assert!(index.upsert_file("a.rs", "fn renewed() {}"));
     assert!(index.seal_to_shard(&store, "old"));
-    assert_eq!(u32_at((*store.load_shard("old").unwrap()).as_ref(), 8), Some(12));
+    assert_eq!(u32_at((*store.load_shard("old").unwrap()).as_ref(), 8), Some(13));
     assert!(index.has_file("a.rs"));
 }
 
@@ -207,6 +207,8 @@ fn field_posting_streams_reject_bad_offsets_counts_deltas_and_tfs() {
     refuses(&raw, "wrong offset", |b| put_u32(b, entry + 8, 1));
     refuses(&raw, "wrong count", |b| put_u32(b, entry + 4, 2));
     refuses(&raw, "out-of-range doc", |b| b[first] = 3);
-    refuses(&raw, "duplicate doc", |b| b[first + 3] = 0);
+    refuses(&raw, "bitmap padding", |b| b[first] = 0b1011);
+    // Duplicate deltas are invalid in VByte, whereas a bitmap cannot repeat a doc.
+    assert!(postings::PostingCursor::validate_in(&[0, 1, 0, 2], 2, 16, 0).is_none());
     refuses(&raw, "unterminated tf", |b| b[end - 1] = 0x80);
 }

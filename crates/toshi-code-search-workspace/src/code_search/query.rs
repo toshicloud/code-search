@@ -294,6 +294,13 @@ impl WorkspaceCodeSearch {
     }
     /// Check `reported` against the lexical census of `symbol` over allowed files ([`CodeSearchIndex::caller_check`]).
     /// Unverified, never complete, while root ignore rules are unavailable.
+    pub(crate) fn caller_check_all(
+        &self, path: &str, symbol: &SymbolDef, graph: &SymbolGraph,
+    ) -> CallerCheckReport {
+        if self.gitignore_unreadable { return CallerCheckReport::unverified(None); }
+        self.index.caller_check_all(path, symbol, graph)
+    }
+
     pub fn caller_check(
         &self,
         rel_path: &str,

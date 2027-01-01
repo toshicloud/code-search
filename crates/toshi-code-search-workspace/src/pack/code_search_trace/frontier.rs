@@ -132,8 +132,9 @@ fn caller_check_of_admitted(
     if name.is_empty() {
         return CallerCheckReport::unverified(None);
     }
-    let admitted = scope.admitted_paths(search);
-    if admitted.len() <= max_confirm_files {
+    let capped = scope.unrestricted() && search.indexed_files() > max_confirm_files;
+    if !capped && scope.admitted_paths(search).len() <= max_confirm_files {
+        let admitted = scope.admitted_paths(search);
         scope.confirm(search, admitted.iter().map(String::as_str));
         let mut failed: Option<HashSet<&str>> = None;
         for rel in admitted.iter().map(String::as_str) {
@@ -142,7 +143,7 @@ fn caller_check_of_admitted(
             }
         }
         let mut report = match failed.as_ref() {
-            None => search.caller_check(rel_path, symbol, reported, |rel| scope.allows(search, rel)),
+            None => scope.caller_check(search, rel_path, symbol, reported),
             Some(failed_set) => search.caller_check(rel_path, symbol, reported, |rel| {
                 scope.allows(search, rel) && !failed_set.contains(rel)
             }),
@@ -155,7 +156,7 @@ fn caller_check_of_admitted(
         return report;
     }
     let mut report =
-        search.caller_check(rel_path, symbol, reported, |rel| scope.allows(search, rel));
+        scope.caller_check(search, rel_path, symbol, reported);
     let mut candidates: Vec<&str> = Vec::new();
     for site in report.frontier.iter().chain(&report.frontier_candidates) {
         if candidates.len() < CAPPED_CONFIRM_PATHS && !candidates.contains(&site.path.as_str()) {

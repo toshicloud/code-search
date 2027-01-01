@@ -105,6 +105,12 @@ impl CodeSearchIndex {
         let graph = self.graph_view(&names).shard_input(offset, paths)?;
         let compiler_edges = self.encode_live_compiler_edges().ok()?;
         let input = ShardInput { docs, terms, fields: field_inputs, graph };
-        encode_shard(&input, compiler_edges, external_content).ok()
+        encode_shard(&input, compiler_edges, external_content, |id| {
+            if id < offset {
+                &self.docs[&id].mentions
+            } else {
+                base.and_then(|b| b.shard.mentions(id - offset)).unwrap_or_default()
+            }
+        }).ok()
     }
 }

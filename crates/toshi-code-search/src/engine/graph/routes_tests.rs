@@ -235,6 +235,7 @@ fn full_node_budget_drops_the_last_branch_and_reports_truncation() {
     // Eight branches fan out to 512 leaves. The last leaf would reach finish.
     let mut g = CallGraph::default();
     let mut file = AstFileAnalysis {
+        mentions: vec![],
         symbols: vec![],
         imports: vec![],
         refs: vec![],

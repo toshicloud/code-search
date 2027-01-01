@@ -68,7 +68,7 @@ pub(crate) fn write_shard_with_compiler_edges(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    encode_shard(input, compiler_edges.to_vec(), false).map(EncodedShard::into_bytes)
+    encode_shard(input, compiler_edges.to_vec(), false, |_| &[]).map(EncodedShard::into_bytes)
 }
 
 #[cfg(test)]
@@ -76,13 +76,14 @@ pub(crate) fn write_shard_file_sliced(
     input: &ShardInput<'_>,
     compiler_edges: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    encode_shard(input, compiler_edges.to_vec(), true).map(EncodedShard::into_bytes)
+    encode_shard(input, compiler_edges.to_vec(), true, |_| &[]).map(EncodedShard::into_bytes)
 }
 
-pub(crate) fn encode_shard(
+pub(crate) fn encode_shard<'a>(
     input: &ShardInput<'_>,
     compiler_edges: Vec<u8>,
     external_content: bool,
+    facts: impl Fn(u32) -> &'a [u8],
 ) -> Result<EncodedShard, &'static str> {
     if !compiler_edges.is_empty() {
         CompilerEdgeStore::decode(&compiler_edges)?;
@@ -123,11 +124,23 @@ pub(crate) fn encode_shard(
     let terms = terms_section(&canon_terms)?;
     let paths = paths_section(&order)?;
     let (docs, symbols, content) = doc_sections(&order, external_content)?;
-    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges];
+    let mut mentions = vec![0; (order.len() + 1) * 4];
+    let start = mentions.len();
+    for (i, doc) in order.iter().enumerate() {
+        let bytes = facts(doc.doc_id);
+        if bytes.is_empty() && super::super::sfc::is_sfc_path(doc.path) {
+            mentions.push(super::super::caller_check::facts::SFC);
+        } else {
+            mentions.extend_from_slice(bytes);
+        }
+        let end = to_u32(mentions.len() - start, "mentions past u32")?;
+        mentions[i*4+4..i*4+8].copy_from_slice(&end.to_le_bytes());
+    }
+    let sections = [paths, docs, symbols, content, terms, fields, graph, trigrams, compiler_edges, mentions];
     Ok(EncodedShard::new(order.len() as u32, sections))
 }
 
-/// v12 places the directory first. Stage only the encoded bodies, then emit
+/// v13 places the directory first. Stage only the encoded bodies, then emit
 /// each once in directory order, hashing the exact padding and bytes written.
 pub(crate) struct EncodedShard {
     header: [u8; HEADER_LEN],
@@ -229,56 +242,16 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
     }
     let mut entries: Vec<_> = lists.into_iter().collect();
     entries.sort_unstable_by_key(|&(key, _)| key);
-    let postings = TRIGRAM_HEADER_LEN + entries.len() * ENTRY_LEN;
+    let dir = splits::Directory::new(entries.len(), order.len());
+    let postings = TRIGRAM_HEADER_LEN + dir.len();
     let mut out = vec![0; postings];
     out[..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
     out[4..8].copy_from_slice(&(unindexed.len() as u32).to_le_bytes());
     out[8..16].copy_from_slice(&(TRIGRAM_HEADER_LEN as u64).to_le_bytes());
     out[16..24].copy_from_slice(&(postings as u64).to_le_bytes());
     for (i, (key, docs)) in entries.into_iter().enumerate() {
-        let meta = if !order.is_empty() && docs.len() > order.len() / 8 {
-            let offset = out.len() - postings;
-            if offset > MAX_ADDRESS {
-                return Err("trigram postings past 31 bits");
-            }
-            if docs.len() > META_DF_MASK as usize {
-                return Err("trigram df past 30 bits");
-            }
-            let start = out.len();
-            out.resize(start + order.len().div_ceil(8), 0);
-            for &doc in &docs {
-                out[start + doc as usize / 8] |= 1 << (doc % 8);
-            }
-            FLAG_BITSET | ((offset as u64) << 32) | docs.len() as u64
-        } else if let [doc] = docs.as_slice() {
-            META_INLINE | (u64::from(*doc) << 32) | 1
-        } else if docs.len() >= bp128::BP128_BLOCK_SIZE {
-            let offset = out.len() - postings;
-            if offset > MAX_ADDRESS {
-                return Err("trigram postings past 31 bits");
-            }
-            if docs.len() > META_DF_MASK as usize {
-                return Err("trigram df past 30 bits");
-            }
-            let meta = FLAG_BP128 | ((offset as u64) << 32) | docs.len() as u64;
-            bp128::encode_doc_list(&docs, &mut out)?;
-            meta
-        } else {
-            let offset = out.len() - postings;
-            if offset > MAX_ADDRESS {
-                return Err("trigram postings past 31 bits");
-            }
-            let meta = ((offset as u64) << 32) | docs.len() as u64;
-            let mut prev = 0;
-            for doc in docs {
-                push_varint(&mut out, doc - prev);
-                prev = doc;
-            }
-            meta
-        };
-        let at = TRIGRAM_HEADER_LEN + i * ENTRY_LEN;
-        out[at..at + 4].copy_from_slice(&key.to_le_bytes());
-        out[at + 4..at + ENTRY_LEN].copy_from_slice(&meta.to_le_bytes());
+        let meta = adaptive::encode(adaptive::List::Docs(&docs), order.len(), &mut out, postings)?;
+        dir.put(&mut out[TRIGRAM_HEADER_LEN..postings], i, key, meta);
     }
     let bits = out.len();
     out[24..32].copy_from_slice(&((bits - postings) as u64).to_le_bytes());
@@ -419,34 +392,8 @@ fn fields_section(input: &ShardInput<'_>, base_of: &HashMap<u32, u32>, old_to_ne
             if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
                 return Err("duplicate doc in a posting");
             }
-            let meta = match pairs.as_slice() {
-                [] => continue,
-                [(doc, tf)] => META_INLINE | (u64::from(*doc) << 32) | u64::from(*tf),
-                many if many.len() >= bp128::BP128_BLOCK_SIZE => {
-                    if postings.len() > MAX_ADDRESS {
-                        return Err("postings past 31 bits");
-                    }
-                    if many.len() > META_DF_MASK as usize {
-                        return Err("posting df past 30 bits");
-                    }
-                    let meta = FLAG_BP128 | ((postings.len() as u64) << 32) | many.len() as u64;
-                    bp128::encode_field_list(many, &mut postings)?;
-                    meta
-                }
-                many => {
-                    if postings.len() > MAX_ADDRESS {
-                        return Err("postings past 31 bits");
-                    }
-                    let meta = ((postings.len() as u64) << 32) | many.len() as u64;
-                    let mut prev = 0u32;
-                    for (i, &(doc, tf)) in many.iter().enumerate() {
-                        push_varint(&mut postings, if i == 0 { doc } else { doc - prev });
-                        push_varint(&mut postings, tf);
-                        prev = doc;
-                    }
-                    meta
-                }
-            };
+            if pairs.is_empty() { continue; }
+            let meta = adaptive::encode(adaptive::List::Field(&pairs), input.docs.len(), &mut postings, 0)?;
             entries.extend_from_slice(&term.to_le_bytes());
             entries.extend_from_slice(&meta.to_le_bytes());
             entry_count += 1;

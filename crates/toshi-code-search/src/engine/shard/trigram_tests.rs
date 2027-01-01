@@ -141,31 +141,31 @@ fn fresh_and_strict_open_return_identical_records_and_candidates() {
 fn tight_layout_dense_bitsets_and_v3_rejection() {
     let raw = bytes(&["ABC", "abc", "def", "a"], |_| {});
     assert_eq!(u32_at(&raw, 8), Some(VERSION));
-    assert_eq!(u32_at(&raw, 16), Some(9));
+    assert_eq!(u32_at(&raw, 16), Some(10));
     assert!(edited(&raw, 8, &3u32.to_le_bytes()).is_none());
     assert!(edited(&raw, 8, &4u32.to_le_bytes()).is_none());
     assert!(edited(&raw, 8, &5u32.to_le_bytes()).is_none());
     let (off, len) = section(&raw);
-    assert_eq!(len, 40 + 36 + 3 + 8);
+    assert_eq!(len, 40 + 36 + 1 + 8);
     let s = &raw[off..off + len];
     assert_eq!(u32_at(s, 0), Some(3));
     assert_eq!(u32_at(s, 4), Some(1));
     for (at, value) in [
         (8, 40),
         (16, 76),
-        (24, 3),
-        (32, 79),
+        (24, 1),
+        (32, 77),
         (44, FLAG_BITSET | 2),
-        (56, FLAG_BITSET | (1 << 32) | 1),
-        (68, FLAG_BITSET | (2 << 32) | 1),
-        (79, 0),
+        (56, META_INLINE | (2 << 32) | 1),
+        (68, META_INLINE | 1),
+        (77, 0),
     ] {
         assert_eq!(u64_at(s, at), Some(value));
     }
     assert_eq!(u32_at(s, 40), Some(0x616263));
     assert_eq!(u32_at(s, 52), Some(tg("def")));
     assert_eq!(u32_at(s, 64), Some(exact_tg("ABC")));
-    assert_eq!(&s[76..79], &[3, 4, 1]);
+    assert_eq!(&s[76..77], &[3]);
     let index = ImmutableShard::open(Arc::new(raw)).unwrap().clone();
     assert_eq!(index.trigram_section_len(), len);
     assert_eq!(index.trigram_entry_count(), 3);
@@ -273,13 +273,13 @@ fn refuses_malformed_headers_keys_metas_and_padding_even_when_resealed() {
         (8, 41),
         (16, 77),
         (24, u64::MAX),
-        (32, 77),
+        (32, 79),
         (44, 1),
         (44, 4),
         (44, (2 << 32) | 2),
         (56, META_INLINE | 2),
         (56, META_INLINE | (3 << 32) | 1),
-        (79, 1 << 3),
+        (77, 1 << 3),
     ] {
         assert!(edited(&raw, off + at, &n.to_le_bytes()).is_none(), "offset {at}, value {n}");
     }
@@ -324,7 +324,9 @@ fn dense_sparse_and_mixed_lists_match_exact_document_sets() {
             let at = off + trigram::TRIGRAM_HEADER_LEN + i * ENTRY_LEN;
             let meta = u64_at(&raw, at + 4).unwrap();
             let df = shard.trigram_df(u32_at(&raw, at).unwrap()) as usize;
-            assert_eq!(meta & FLAG_BITSET != 0, df > n / 8);
+            assert_eq!(meta & META_INLINE != 0, df == 1);
+            if meta & FLAG_BITSET != 0 { assert!(df > n / 8 && df >= 2); }
+            if meta & FLAG_BP128 != 0 { assert!(df >= 128); }
         }
         for keys in [&["abc", "def"][..], &["ghi", "abc"], &["jkl", "abc", "def"], &["ghi"], &["def"]] {
             let expected: Vec<_> = texts.iter().enumerate()
@@ -456,6 +458,29 @@ fn exact_case_trigrams_filter_mismatched_case_while_case_insensitive_matches_all
     assert_eq!(index.trigram_candidates(&mixed), Some(vec![0, 4]));
     let mixed_from_ci = extract_trigram_query("(?-i:Search)(?i:Fence)", false, false).unwrap();
     assert_eq!(index.trigram_candidates(&mixed_from_ci), Some(vec![0, 4]));
+}
+
+#[test]
+fn split_directory_and_mixed_codecs_match_brute_force() {
+    let corpus: Vec<_> = (0..1600).map(|id| {
+        let marker = if id % 3 == 0 { "Global" } else { "local" };
+        format!("α{id:04} {marker} shared {}", if id < 150 { "needle" } else { "ordinary" })
+    }).collect();
+    let raw = bytes(&corpus.iter().map(String::as_str).collect::<Vec<_>>(), |_| {});
+    let index = ImmutableShard::open(Arc::new(raw.clone())).unwrap();
+    let (offset, _) = section(&raw);
+    assert!(index.trigram_entry_count() > 1024);
+    assert!(usize_at(&raw, offset + 16).unwrap() < index.trigram_entry_count() * 10);
+    assert!(edited(&raw, offset + 44, &u32::MAX.to_le_bytes()).is_none());
+    for (pattern, literal) in [("α123",true), ("Global shared needle",true), ("(local|Global).*needle",false), ("shared.*ordinary",false)] {
+        let query = extract_trigram_query(pattern, literal, true).unwrap();
+        let re = regex::Regex::new(pattern).unwrap();
+        let matches = |id: &u32| re.is_match(&corpus[*id as usize]);
+        let actual: Vec<_> = index.trigram_candidates(&query).unwrap().into_iter().filter(matches).collect();
+        let expected: Vec<_> = (0..1600).filter(matches).collect();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(index.heap_bytes(), 0);
 }
 
 #[test]

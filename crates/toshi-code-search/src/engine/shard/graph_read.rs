@@ -50,25 +50,18 @@ impl Decoder<'_> {
     }
 }
 
-/// A checkpoint is the state immediately before the next record, relative to the payload.
-#[derive(Clone, Copy, PartialEq)]
-struct Checkpoint {
-    pos: usize,
-    line: u32,
-    enclosing: u32,
-}
-
 struct Records<'a> {
     count: u32,
     skips: &'a [u8],
-    width: usize,
+    slot: usize,
+    names: [u32; GRAPH_SKIP_STRIDE],
     payload: Decoder<'a>,
     line: u32,
     enclosing: u32,
 }
 
 impl<'a> Records<'a> {
-    fn open(bytes: &'a [u8], offsets: usize) -> Option<Self> {
+    fn open(bytes: &'a [u8]) -> Option<Self> {
         let mut pos = 0;
         let count = if bytes.is_empty() { 0 } else {
             let count = read_varint(bytes, &mut pos)?;
@@ -77,21 +70,13 @@ impl<'a> Records<'a> {
             }
             count
         };
-        let width = if offsets == GP_REF_OFFSETS { 12 } else { 4 };
         let n = count.saturating_sub(1) as usize / GRAPH_SKIP_STRIDE;
-        let (skips, payload) = bytes[pos..].split_at_checked(n.checked_mul(width)?)?;
-        Some(Self { count, skips, width, payload: Decoder { bytes: payload, pos: 0 }, line: 0, enclosing: NO_ENCLOSING })
+        let (skips, payload) = bytes[pos..].split_at_checked(n.checked_mul(4)?)?;
+        Some(Self { count, skips, slot: 0, names: [0; GRAPH_SKIP_STRIDE], payload: Decoder { bytes: payload, pos: 0 }, line: 0, enclosing: NO_ENCLOSING })
     }
 
-    fn checkpoint(&self, block: usize) -> Option<Checkpoint> {
-        let at = (block - 1).checked_mul(self.width)?;
-        let pos = u32_at(self.skips, at)? as usize;
-        let (line, enclosing) = if self.width == 12 {
-            (u32_at(self.skips, at + 4)?, u32_at(self.skips, at + 8)?)
-        } else {
-            (0, NO_ENCLOSING)
-        };
-        Some(Checkpoint { pos, line, enclosing })
+    fn checkpoint(&self, block: usize) -> Option<usize> {
+        Some(u32_at(self.skips, (block - 1).checked_mul(4)?)? as usize)
     }
 
     fn get<T>(mut self, idx: u32, decode: fn(&mut Self) -> Option<T>) -> Option<T> {
@@ -100,10 +85,7 @@ impl<'a> Records<'a> {
         }
         let block = idx as usize / GRAPH_SKIP_STRIDE;
         if block > 0 {
-            let state = self.checkpoint(block)?;
-            self.payload.pos = state.pos;
-            self.line = state.line;
-            self.enclosing = state.enclosing;
+            self.payload.pos = self.checkpoint(block)?;
         }
         for _ in 0..idx as usize % GRAPH_SKIP_STRIDE {
             decode(&mut self)?;
@@ -145,7 +127,22 @@ impl<'a> Records<'a> {
     fn reference(&mut self) -> Option<CompactRef> {
         let r = &mut self.payload;
         let tag = r.tag()?;
-        let target_name = SymId::new(u32::try_from(tag >> 2).ok()?)?;
+        if self.slot == GRAPH_SKIP_STRIDE {
+            self.slot = 0;
+            self.line = 0;
+            self.enclosing = NO_ENCLOSING;
+        }
+        let code = tag >> 2;
+        let id = if (self.count as usize) < GRAPH_SKIP_STRIDE {
+            u32::try_from(code).ok()?
+        } else if code <= GRAPH_SKIP_STRIDE as u64 {
+            *self.names[..self.slot].get((code as usize).checked_sub(1)?)?
+        } else {
+            u32::try_from(code - GRAPH_SKIP_STRIDE as u64).ok()?
+        };
+        self.names[self.slot] = id;
+        self.slot += 1;
+        let target_name = SymId::new(id)?;
         let receiver = r.optional_id(tag & 2 != 0)?;
         if tag & 1 == 0 {
             let enclosing = r.word()?.checked_sub(1).unwrap_or(NO_ENCLOSING);
@@ -208,12 +205,44 @@ struct Rows<'a> {
     cursor: Decoder<'a>,
     prev: Option<(u32, u32)>,
     index: usize,
+    packed: Option<PackedRows<'a>>,
+}
+
+struct PackedRows<'a> {
+    skips: &'a [u8],
+    count: usize,
+    at: usize,
+    ids: (Option<SymId>, Option<SymId>),
 }
 
 impl Iterator for Rows<'_> {
     type Item = GlobalRefSite;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(rows) = &mut self.packed {
+            let restart = rows.at.is_multiple_of(ROW_STRIDE);
+            if rows.at == rows.count || (restart && rows.at != 0
+                && u32_at(rows.skips, (rows.at / ROW_STRIDE - 1) * 4)? as usize != self.cursor.pos) {
+                return None;
+            }
+            let tag = self.cursor.tag()?;
+            let gap = u32::try_from(tag >> 4).ok()?;
+            let delta = if tag & 8 == 0 { 0 } else { self.cursor.word().filter(|&d| d != 0)? };
+            if tag & 4 == 0 {
+                rows.ids = (self.cursor.optional_id(tag & 2 != 0)?, self.cursor.optional_id(tag & 1 != 0)?);
+            } else if restart || tag & 3 != 0 {
+                return None;
+            }
+            let pair = match self.prev {
+                Some((d, i)) if !restart && delta == 0 => (d, i.checked_add(1)?.checked_add(gap)?),
+                Some((d, _)) if !restart => (d.checked_add(delta)?, gap),
+                _ => (delta, gap),
+            };
+            if self.prev.is_some_and(|p| p >= pair) { return None; }
+            self.prev = Some(pair);
+            rows.at += 1;
+            return Some(GlobalRefSite { file_id: pair.0, ref_idx: pair.1, receiver: rows.ids.0, import_module_path: rows.ids.1 });
+        }
         let delta = self.cursor.word()?;
         let (value, receiver, import_module_path) = if self.index == GP_REFS_INDEX {
             let tag = self.cursor.tag()?;
@@ -274,11 +303,9 @@ impl<'a> GraphView<'a> {
     fn check_records(&self, r: &mut Records<'_>, offsets: usize, symbols: u32) -> Option<()> {
         let valid = |id: SymId| self.is_sym(id.get());
         for idx in 0..r.count as usize {
-            if idx != 0 && idx.is_multiple_of(GRAPH_SKIP_STRIDE) {
-                let state = Checkpoint { pos: r.payload.pos, line: r.line, enclosing: r.enclosing };
-                if r.checkpoint(idx / GRAPH_SKIP_STRIDE)? != state {
-                    return None;
-                }
+            if idx != 0 && idx.is_multiple_of(GRAPH_SKIP_STRIDE)
+                && r.checkpoint(idx / GRAPH_SKIP_STRIDE)? != r.payload.pos {
+                return None;
             }
             let ok = match offsets {
                 GP_SYM_OFFSETS => {
@@ -358,6 +385,7 @@ impl<'a> GraphView<'a> {
                     _ => {}
                 }
             }
+            if rows.packed.is_some_and(|r| r.at != r.count) { return None; }
         }
         Some(())
     }
@@ -375,7 +403,7 @@ impl<'a> GraphView<'a> {
         let (lo, hi) = self.range(offsets, doc)?;
         let (start, len) = self.part(offsets + 1);
         let bytes = self.data[start..start + len].get(lo as usize..hi as usize)?;
-        Records::open(bytes, offsets)
+        Records::open(bytes)
     }
 
     fn count(&self, offsets: usize, doc: u32) -> u32 {
@@ -463,7 +491,16 @@ impl<'a> GraphView<'a> {
             return None;
         }
         let bytes = self.data[rows..rows + rows_len].get(from..end)?;
-        Some(Rows { index, cursor: Decoder { bytes, pos: 0 }, prev: None })
+        let (bytes, packed) = if index == GP_REFS_INDEX && bytes.starts_with(&[0x80, 0]) {
+            let mut pos = 2;
+            let count = read_varint(bytes, &mut pos)? as usize;
+            if count < 5 { return None; }
+            let (skips, payload) = bytes[pos..].split_at_checked((count - 1) / ROW_STRIDE * 4)?;
+            (payload, Some(PackedRows { skips, count, at: 0, ids: (None, None) }))
+        } else {
+            (bytes, None)
+        };
+        Some(Rows { index, cursor: Decoder { bytes, pos: 0 }, prev: None, packed })
     }
 
     /// The rows indexed under `sym` in a by-name part, by binary search over its index.

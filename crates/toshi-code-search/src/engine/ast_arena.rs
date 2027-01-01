@@ -103,12 +103,13 @@ pub struct CompactAstAnalysis {
     pub symbols: Box<[ArenaSymbol]>,
     pub imports: Box<[ArenaImport]>,
     pub refs: Box<[ArenaRef]>,
+    pub mentions: Box<[u8]>,
 }
 
 impl CompactAstAnalysis {
     /// Lower an [`AstFileAnalysis`] into a compact deduplicated arena with exact roundtrip fidelity.
     pub fn from_analysis(analysis: &AstFileAnalysis) -> Self {
-        if analysis.symbols.is_empty() && analysis.imports.is_empty() && analysis.refs.is_empty() {
+        if analysis.symbols.is_empty() && analysis.imports.is_empty() && analysis.refs.is_empty() && analysis.mentions.is_empty() {
             return Self::default();
         }
         let mut builder = CompactAstBuilder::with_capacity(
@@ -146,7 +147,9 @@ impl CompactAstAnalysis {
                 site.is_implements,
             );
         }
-        builder.finish()
+        let mut compact = builder.finish();
+        compact.mentions = analysis.mentions.clone().into_boxed_slice();
+        compact
     }
 
     /// Reconstruct an owned [`AstFileAnalysis`] for callers requiring the legacy representation.
@@ -189,7 +192,7 @@ impl CompactAstAnalysis {
                 is_implements: site.is_implements(),
             })
             .collect();
-        AstFileAnalysis { symbols, imports, refs }
+        AstFileAnalysis { symbols, imports, refs, mentions: self.mentions.to_vec() }
     }
 
     /// Borrow the UTF-8 slice for `span`, returning `""` if out of bounds or [`StrSpan::NONE`].
@@ -221,6 +224,7 @@ impl CompactAstAnalysis {
             .len()
             .saturating_add(std::mem::size_of_val(&*self.symbols))
             .saturating_add(std::mem::size_of_val(&*self.imports))
+            .saturating_add(self.mentions.len())
             .saturating_add(std::mem::size_of_val(&*self.refs))
     }
 
@@ -379,6 +383,7 @@ impl CompactAstBuilder {
             symbols: self.symbols.into_boxed_slice(),
             imports: self.imports.into_boxed_slice(),
             refs: self.refs.into_boxed_slice(),
+            mentions: Box::default(),
         }
     }
 }
@@ -422,6 +427,7 @@ mod tests {
     #[test]
     fn roundtrips_exact_semantics_including_empty_strings_and_none_sentinels() {
         let analysis = AstFileAnalysis {
+            mentions: Vec::new(),
             symbols: vec![
                 IndexedSymbol {
                     def: SymbolDef { name: "Handler".into(), kind: SymbolKind::Struct, start_line: 1, end_line: 40 },

@@ -1,4 +1,4 @@
-//! Borrowed reference streams for v12 graph encoding.
+//! Borrowed reference streams for v13 graph encoding.
 use super::*;
 
 impl<'a> GraphView<'a> {

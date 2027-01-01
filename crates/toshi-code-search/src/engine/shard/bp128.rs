@@ -6,7 +6,7 @@
 //! - Packed blocks: `num_blocks` full 128-element blocks.
 //!   - Doc-only block (`SEC_TRIGRAMS`): `doc_width: u8` (`<= 32`), then `16 * doc_width` packed bytes.
 //!   - Field `(doc, tf)` block (`SEC_FIELDS`): `doc_width: u8`, `16 * doc_width` packed bytes,
-//!     `tf_width: u8`, `16 * tf_width` packed bytes.
+//!     `tf_width: u8`, `16 * tf_width` packed bytes, then the block's maximum TF (LEB128).
 //! - Tail: `rem` entries encoded as LEB128 varints (doc gaps as `doc - prev - 1`, and raw `tf` for fields).
 //!
 //! Doc gap convention: the very first doc ID of the whole list is stored as `doc`; every subsequent doc ID
@@ -170,6 +170,8 @@ pub(super) fn encode_field_list(pairs: &[(u32, u32)], out: &mut Vec<u8>) -> Resu
         pack_128(&gaps, doc_width, out);
         out.push(tf_width);
         pack_128(&tfs, tf_width, out);
+        // Store an actual maximum (including zero), never a sentinel.
+        push_varint(out, *tfs.iter().max().expect("full block"));
         let end_off = u32::try_from(out.len() - blocks_start).map_err(|_| "bp128 block offset past u32")?;
         let last_doc = block[BP128_BLOCK_SIZE - 1].0;
         let at = skip_start + b * SKIP_ENTRY_LEN;
@@ -474,13 +476,24 @@ impl<'a> Bp128FieldCursor<'a> {
         let tf_width = *self.bytes.get(tf_at)?;
         let tf_bytes = unpack_128(self.bytes.get(tf_at + 1..)?, tf_width, &mut self.tf_buf)?;
         self.pos = tf_at.checked_add(1)?.checked_add(tf_bytes)?;
+        read_varint(self.bytes, &mut self.pos)?;
         self.next_block += 1;
         self.buf_idx = 0;
         self.buf_len = BP128_BLOCK_SIZE;
         Some(())
     }
 
-    /// Yield the next decoded `(doc_id, tf)` pair, returning `None` on exhaustion or malformed encoding.
+    /// Last doc and maximum frequency of the next complete or partially consumed block.
+    pub(super) fn block_bound(&self) -> Option<(u32, u32)> {
+        let block = self.next_block - usize::from(self.buf_idx < self.buf_len);
+        if block >= self.table.num_blocks { return None; }
+        let (last, _) = self.table.entry(self.bytes, block)?;
+        let at = self.table.block_start(self.bytes, block)?;
+        let tf_at = at.checked_add(1 + packed_bytes(*self.bytes.get(at)?))?;
+        let mut pos = tf_at.checked_add(1 + packed_bytes(*self.bytes.get(tf_at)?))?;
+        Some((last, read_varint(self.bytes, &mut pos)?))
+    }
+
     pub(super) fn next_pair(&mut self) -> Option<(u32, u32)> {
         if self.remaining == 0 {
             return None;
@@ -566,21 +579,20 @@ impl<'a> Bp128FieldCursor<'a> {
             if tf_width > 32 {
                 return None;
             }
-            let expected_block_len = 2usize
-                .checked_add(packed_bytes(doc_width))?
-                .checked_add(packed_bytes(tf_width))?;
-            if end_off - prev_end != expected_block_len {
-                return None;
-            }
+            let mut end = tf_at.checked_add(1 + packed_bytes(tf_width))?;
+            let bound = read_varint(bytes, &mut end)?;
+            if end != cursor.table.blocks_off.checked_add(end_off)? { return None; }
             let mut last_doc = 0u32;
+            let mut max_tf = 0;
             for _ in 0..BP128_BLOCK_SIZE {
-                let (doc, _) = cursor.next_pair()?;
+                let (doc, tf) = cursor.next_pair()?;
+                max_tf = max_tf.max(tf);
                 if doc as usize >= docs {
                     return None;
                 }
                 last_doc = doc;
             }
-            if last_doc != expected_last
+            if max_tf != bound || last_doc != expected_last
                 || prev_last.is_some_and(|p| p >= last_doc)
                 || cursor.pos != cursor.table.blocks_off.checked_add(end_off)?
             {
