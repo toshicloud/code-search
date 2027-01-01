@@ -1,9 +1,10 @@
-//! Stdio and Unix domain socket entry point for the warm code-search service.
+//! Command line, stdio and Unix domain socket entry point for the warm code-search service.
 
 use std::path::PathBuf;
 
 pub use toshi_code_search_workspace as workspace;
 
+mod cli;
 pub mod disk;
 pub mod outline;
 mod process_exit;
@@ -212,7 +213,12 @@ fn install_parent_death_signal() -> bool {
 /// This is a process's whole `main`: once `serve` is told to stop, the process is exited within a fixed time even where
 /// a thread is stuck. Use [`server::serve_with_config`] to serve inside a process that goes on.
 pub fn run() -> i32 {
-    let (config, parent_pid) = match parse_args(std::env::args_os().skip(1)) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let first = args.peek().and_then(|arg| arg.to_str());
+    if !matches!(first, None | Some("serve" | "--version" | "-V")) {
+        return cli::run(args);
+    }
+    let (config, parent_pid) = match parse_args(args) {
         Some(Command::Version) => {
             println!("toshi-code-search {}", env!("CARGO_PKG_VERSION"));
             return 0;

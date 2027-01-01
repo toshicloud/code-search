@@ -1,5 +1,29 @@
 # toshi-code-search-server
 
+Use `toshi-code-search help` for all commands and options. For example:
+
+```sh
+toshi-code-search search -g '*.rs' prompt cache prefix
+toshi-code-search trace --diff working --direction callers
+toshi-code-search skeleton -C project src/lib.rs --json
+toshi-code-search status --standalone
+toshi-code-search ping --no-spawn
+```
+
+On Unix, the CLI connects to `--socket PATH`, `TOSHI_CODE_SEARCH_SOCKET`, or
+`$XDG_RUNTIME_DIR/toshi-index/v1.sock`, starting a daemon with a 600-second idle
+timeout as needed. Use a private socket directory (0700). Without a usable
+default socket, commands run locally. Use `--standalone` or set
+`TOSHI_CODE_SEARCH_SHARED_DAEMON=0` to skip automatic discovery. An explicit
+socket never silently falls back. `ping` requires a daemon; `prewarm` queues a
+background walk on the daemon and waits for the walk when run locally.
+
+`--json` prints the RPC result (including the session token for `ping`).
+`status` uses `git_snapshot`. Exit codes: 0 success, 1 execution error, 2 usage
+or invalid arguments.
+
+## Service
+
 Run `toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]
 [--parent-pid PID]` to keep a workspace index warm. The default idle timeout is `300` seconds (`0` disables idle
 exit). The library exposes the same entry point as `toshi_code_search_server::run()`,
