@@ -99,6 +99,8 @@ impl PoolInner {
                                 did_work = false;
                                 drop(state);
                                 toshi_code_search::engine::ast::clear_thread_parsers();
+                                super::pinned::clear_scan_read_scratch();
+                                crate::workspace::pack::code_search::clear_lazy_scan_scratch();
                                 crate::notify_worker_thread_idle();
                                 state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
                                 continue;
@@ -116,6 +118,8 @@ impl PoolInner {
                                     state.live_workers -= 1;
                                     drop(state);
                                     toshi_code_search::engine::ast::clear_thread_parsers();
+                                    super::pinned::clear_scan_read_scratch();
+                                    crate::workspace::pack::code_search::clear_lazy_scan_scratch();
                                     crate::notify_worker_thread_idle();
                                     return;
                                 }
@@ -143,6 +147,8 @@ impl PoolInner {
                 }
                 if did_work {
                     toshi_code_search::engine::ast::clear_thread_parsers();
+                    super::pinned::clear_scan_read_scratch();
+                    crate::workspace::pack::code_search::clear_lazy_scan_scratch();
                 }
                 crate::notify_worker_thread_idle();
             })

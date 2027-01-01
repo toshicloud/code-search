@@ -1,28 +1,110 @@
 //! Memory-compact sorted path map with a small dirty overlay for incremental freshness snapshots.
 //!
-//! In steady state (clean after baseline capture), all entries live in a single contiguous
-//! `Arc<[(Box<str>, V)]>` with exact-sized `Box<str>` keys, binary-searched lookups, zero
-//! tree-node pointers, and an empty (zero-heap) overlay. Incremental edits write into the
-//! overlay in O(1) without cloning the baseline slice; once the overlay reaches
-//! [`COMPACT_OVERLAY_THRESHOLD`], it compacts back into a fresh sorted slice and frees overlay
-//! heap memory.
+//! In steady state (clean after baseline capture), keys and values live in parallel immutable
+//! slices (`keys: Arc<[Box<str>]>`, `vals: Arc<[V]>`) with exact-sized `Box<str>` keys,
+//! binary-searched lookups, zero tree-node pointers, and an empty (zero-heap) `BTreeMap` overlay.
+//! Identical sorted key tables across sibling worktrees are deduplicated via a process-wide
+//! `Weak`-backed interner so each extra worktree pays only for its own `vals` slice.
+//!
+//! Incremental edits write into the overlay in O(log n) without cloning the baseline slices;
+//! once the overlay reaches [`COMPACT_OVERLAY_THRESHOLD`], it compacts back into fresh sorted
+//! slices and frees all overlay nodes.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-/// Overlay mutation count that triggers compaction back into the sorted baseline slice.
+/// Overlay mutation count that triggers compaction back into the sorted baseline slices.
 const COMPACT_OVERLAY_THRESHOLD: usize = 64;
+
+/// Process-wide table count above which dead `Weak` buckets are pruned opportunistically.
+const INTERNER_PRUNE_THRESHOLD: usize = 16;
+
+type InternedTables = HashMap<u64, Vec<Weak<[Box<str>]>>>;
+
+static INTERNED_PATH_TABLES: OnceLock<Mutex<InternedTables>> = OnceLock::new();
+
+fn empty_keys() -> Arc<[Box<str>]> {
+    static EMPTY: OnceLock<Arc<[Box<str>]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn hash_key_table(keys: &[Box<str>]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    keys.len().hash(&mut hasher);
+    for key in keys {
+        key.len().hash(&mut hasher);
+        key.as_bytes().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn prune_interned_locked(table: &mut InternedTables) {
+    table.retain(|_, bucket| {
+        bucket.retain(|weak| weak.strong_count() > 0);
+        !bucket.is_empty()
+    });
+    if table.is_empty() || table.capacity() > table.len().saturating_mul(2) + 8 {
+        table.shrink_to_fit();
+    }
+}
+
+fn intern_keys(keys: Vec<Box<str>>) -> Arc<[Box<str>]> {
+    if keys.is_empty() {
+        return empty_keys();
+    }
+    let hash = hash_key_table(&keys);
+    let mut table = INTERNED_PATH_TABLES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(bucket) = table.get_mut(&hash) {
+        let mut found = None;
+        bucket.retain(|weak| match weak.upgrade() {
+            Some(existing) => {
+                if found.is_none() && existing.as_ref() == keys.as_slice() {
+                    found = Some(existing);
+                }
+                true
+            }
+            None => false,
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+        if bucket.is_empty() {
+            table.remove(&hash);
+        }
+    }
+    if table.len() > INTERNER_PRUNE_THRESHOLD {
+        prune_interned_locked(&mut table);
+    }
+    let arc: Arc<[Box<str>]> = Arc::from(keys.into_boxed_slice());
+    table.entry(hash).or_default().push(Arc::downgrade(&arc));
+    arc
+}
+
+/// Drop dead `Weak` key-table entries and reclaim empty bucket storage on idle.
+pub(crate) fn clear_interned_path_tables() {
+    if let Some(lock) = INTERNED_PATH_TABLES.get() {
+        let mut table = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_interned_locked(&mut table);
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct CompactPathMap<V> {
-    base: Arc<[(Box<str>, V)]>,
-    overlay: HashMap<Box<str>, Option<V>>,
+    keys: Arc<[Box<str>]>,
+    vals: Arc<[V]>,
+    overlay: BTreeMap<Box<str>, Option<V>>,
 }
 
 impl<V: Clone> Clone for CompactPathMap<V> {
     fn clone(&self) -> Self {
         Self {
-            base: Arc::clone(&self.base),
+            keys: Arc::clone(&self.keys),
+            vals: Arc::clone(&self.vals),
             overlay: self.overlay.clone(),
         }
     }
@@ -31,27 +113,32 @@ impl<V: Clone> Clone for CompactPathMap<V> {
 impl<V> Default for CompactPathMap<V> {
     fn default() -> Self {
         Self {
-            base: Arc::from([]),
-            overlay: HashMap::new(),
+            keys: empty_keys(),
+            vals: Arc::from([]),
+            overlay: BTreeMap::new(),
         }
     }
 }
 
 impl<V> CompactPathMap<V> {
-    /// Build a compact sorted map from an already-sorted `BTreeMap`, freeing the map.
+    /// Build a compact sorted map from an already-sorted `BTreeMap`, freeing the map and
+    /// sharing its sorted key slice with any live map holding identical keys.
     pub(super) fn from_sorted(map: BTreeMap<String, V>) -> Self {
-        let mut entries: Vec<(Box<str>, V)> = Vec::with_capacity(map.len());
+        let mut keys: Vec<Box<str>> = Vec::with_capacity(map.len());
+        let mut vals: Vec<V> = Vec::with_capacity(map.len());
         for (k, v) in map {
-            entries.push((k.into_boxed_str(), v));
+            keys.push(k.into_boxed_str());
+            vals.push(v);
         }
         Self {
-            base: Arc::from(entries.into_boxed_slice()),
-            overlay: HashMap::new(),
+            keys: intern_keys(keys),
+            vals: Arc::from(vals.into_boxed_slice()),
+            overlay: BTreeMap::new(),
         }
     }
 
     /// Build a compact sorted map from arbitrary `(path, value)` pairs, keeping the last value
-    /// for duplicate keys and sorting once into a contiguous slice.
+    /// for duplicate keys and sorting once into parallel immutable slices.
     pub(super) fn from_unsorted(mut entries: Vec<(Box<str>, V)>) -> Self {
         if entries.len() > 1 {
             // Stable sort so duplicate keys keep the last pushed value after deduping.
@@ -67,11 +154,17 @@ impl<V> CompactPathMap<V> {
                 }
             }
             entries = deduped;
-            entries.shrink_to_fit();
+        }
+        let mut keys: Vec<Box<str>> = Vec::with_capacity(entries.len());
+        let mut vals: Vec<V> = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            keys.push(k);
+            vals.push(v);
         }
         Self {
-            base: Arc::from(entries.into_boxed_slice()),
-            overlay: HashMap::new(),
+            keys: intern_keys(keys),
+            vals: Arc::from(vals.into_boxed_slice()),
+            overlay: BTreeMap::new(),
         }
     }
 
@@ -81,8 +174,8 @@ impl<V> CompactPathMap<V> {
         {
             return entry.as_ref();
         }
-        let idx = self.base.binary_search_by(|(k, _)| k.as_ref().cmp(key)).ok()?;
-        Some(&self.base[idx].1)
+        let idx = self.keys.binary_search_by(|k| k.as_ref().cmp(key)).ok()?;
+        Some(&self.vals[idx])
     }
 
     pub(super) fn contains_key(&self, key: &str) -> bool {
@@ -94,7 +187,7 @@ impl<V> CompactPathMap<V> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
-        let base_iter = self.base.iter().filter_map(|(k, v)| {
+        let base_iter = self.keys.iter().zip(self.vals.iter()).filter_map(|(k, v)| {
             if !self.overlay.is_empty() && self.overlay.contains_key(k.as_ref()) {
                 None
             } else {
@@ -109,13 +202,18 @@ impl<V> CompactPathMap<V> {
     }
 
     #[cfg(test)]
-    pub(super) fn overlay_capacity(&self) -> usize {
-        self.overlay.capacity()
+    pub(super) fn overlay_len(&self) -> usize {
+        self.overlay.len()
     }
 
     #[cfg(test)]
-    pub(super) fn is_same_base(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.base, &other.base)
+    pub(super) fn is_same_keys(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.keys, &other.keys)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_same_vals(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.vals, &other.vals)
     }
 }
 
@@ -128,29 +226,23 @@ impl<V: Clone> CompactPathMap<V> {
     }
 
     pub(super) fn remove(&mut self, key: &str) {
-        if self.base.binary_search_by(|(k, _)| k.as_ref().cmp(key)).is_ok() {
+        if self.keys.binary_search_by(|k| k.as_ref().cmp(key)).is_ok() {
             self.overlay.insert(key.into(), None);
             if self.overlay.len() >= COMPACT_OVERLAY_THRESHOLD {
                 self.compact();
             }
         } else {
             self.overlay.remove(key);
-            if self.overlay.is_empty() && self.overlay.capacity() > 0 {
-                self.overlay = HashMap::new();
-            }
         }
     }
 
-    /// Merge dirty overlay entries into a fresh sorted baseline and drop overlay heap memory.
+    /// Merge dirty overlay entries into fresh sorted parallel slices and free overlay nodes.
     pub(super) fn compact(&mut self) {
         if self.overlay.is_empty() {
-            if self.overlay.capacity() > 0 {
-                self.overlay = HashMap::new();
-            }
             return;
         }
         let mut merged: BTreeMap<Box<str>, V> = BTreeMap::new();
-        for (k, v) in self.base.iter() {
+        for (k, v) in self.keys.iter().zip(self.vals.iter()) {
             if !self.overlay.contains_key(k.as_ref()) {
                 merged.insert(k.clone(), v.clone());
             }
@@ -161,14 +253,43 @@ impl<V: Clone> CompactPathMap<V> {
                 merged.insert(k, val);
             }
         }
-        let entries: Vec<(Box<str>, V)> = merged.into_iter().collect();
-        self.base = Arc::from(entries.into_boxed_slice());
+        let mut keys: Vec<Box<str>> = Vec::with_capacity(merged.len());
+        let mut vals: Vec<V> = Vec::with_capacity(merged.len());
+        for (k, v) in merged {
+            keys.push(k);
+            vals.push(v);
+        }
+        self.keys = intern_keys(keys);
+        self.vals = Arc::from(vals.into_boxed_slice());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_live_interned_table(expected: &[&str]) -> bool {
+        let boxed: Vec<Box<str>> = expected.iter().map(|s| (*s).into()).collect();
+        let hash = hash_key_table(&boxed);
+        INTERNED_PATH_TABLES.get().is_some_and(|lock| {
+            let table = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            table.get(&hash).is_some_and(|bucket| {
+                bucket.iter().any(|w| {
+                    w.upgrade()
+                        .is_some_and(|existing| existing.as_ref() == boxed.as_slice())
+                })
+            })
+        })
+    }
+
+    fn has_any_bucket_entry(expected: &[&str]) -> bool {
+        let boxed: Vec<Box<str>> = expected.iter().map(|s| (*s).into()).collect();
+        let hash = hash_key_table(&boxed);
+        INTERNED_PATH_TABLES.get().is_some_and(|lock| {
+            let table = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            table.contains_key(&hash)
+        })
+    }
 
     #[test]
     fn compact_path_map_supports_unsorted_dedup_overlay_and_autocompact() {
@@ -178,14 +299,15 @@ mod tests {
             ("b.rs".into(), 20),
             ("c.rs".into(), 3),
         ]);
-        assert_eq!(map.overlay_capacity(), 0);
+        assert_eq!(map.overlay_len(), 0);
         assert_eq!(map.get("a.rs"), Some(&1));
         assert_eq!(map.get("b.rs"), Some(&20));
         assert_eq!(map.get("c.rs"), Some(&3));
         assert!(!map.contains_key("d.rs"));
 
         let cloned = map.clone();
-        assert!(map.is_same_base(&cloned));
+        assert!(map.is_same_keys(&cloned));
+        assert!(map.is_same_vals(&cloned));
 
         map.remove("b.rs");
         assert!(!map.contains_key("b.rs"));
@@ -199,7 +321,7 @@ mod tests {
         items.sort_unstable();
         assert_eq!(items, vec![("a.rs", 1), ("c.rs", 3), ("d.rs", 4)]);
 
-        // Removing a non-base key clears and drops overlay heap allocation.
+        // Removing a non-base key clears it from the overlay.
         map.remove("d.rs");
         assert_eq!(map.get("d.rs"), None);
 
@@ -207,11 +329,51 @@ mod tests {
         for i in 0..COMPACT_OVERLAY_THRESHOLD - 1 {
             map.insert(format!("f{i:03}.rs"), i as u64);
         }
-        assert_eq!(map.overlay_capacity(), 0);
-        assert!(!map.is_same_base(&cloned));
+        assert_eq!(map.overlay_len(), 0);
+        assert!(!map.is_same_keys(&cloned));
+        assert!(!map.is_same_vals(&cloned));
         assert_eq!(map.get("f000.rs"), Some(&0));
         assert_eq!(map.get("f062.rs"), Some(&62));
         assert_eq!(map.get("b.rs"), None);
         assert_eq!(map.keys().count(), 1 + COMPACT_OVERLAY_THRESHOLD);
+    }
+
+    #[test]
+    fn sibling_maps_share_interned_key_slice_and_reclaim_on_drop() {
+        let keys = [
+            "intern_test_unique_sibling/a.rs",
+            "intern_test_unique_sibling/b.rs",
+            "intern_test_unique_sibling/c.rs",
+        ];
+        let mut sorted_a = BTreeMap::new();
+        let mut sorted_b = BTreeMap::new();
+        for (i, &k) in keys.iter().enumerate() {
+            sorted_a.insert(k.to_owned(), i as u64 + 10);
+            sorted_b.insert(k.to_owned(), i as u64 + 100);
+        }
+        let map_a = CompactPathMap::from_sorted(sorted_a);
+        let map_b = CompactPathMap::from_sorted(sorted_b);
+        let map_c = CompactPathMap::from_unsorted(vec![
+            (keys[2].into(), 3000u64),
+            (keys[0].into(), 1000),
+            (keys[1].into(), 2000),
+        ]);
+
+        assert!(map_a.is_same_keys(&map_b));
+        assert!(map_a.is_same_keys(&map_c));
+        assert!(!map_a.is_same_vals(&map_b));
+        assert!(!map_a.is_same_vals(&map_c));
+        assert_eq!(map_a.get(keys[1]), Some(&11));
+        assert_eq!(map_b.get(keys[1]), Some(&101));
+        assert_eq!(map_c.get(keys[1]), Some(&2000));
+        assert!(has_live_interned_table(&keys));
+
+        // After dropping all maps holding this key table, clear_interned_path_tables removes the dead bucket.
+        drop(map_a);
+        drop(map_b);
+        drop(map_c);
+        assert!(!has_live_interned_table(&keys));
+        clear_interned_path_tables();
+        assert!(!has_any_bucket_entry(&keys));
     }
 }

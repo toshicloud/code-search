@@ -56,6 +56,7 @@ mod lazy;
 pub mod lock;
 #[path = "code_search_skeleton.rs"]
 mod skeleton;
+pub use lazy::clear_lazy_scan_scratch;
 pub use skeleton::clear_skeleton_file_cache;
 #[path = "code_search_stacktrace.rs"]
 mod stacktrace;
@@ -236,11 +237,11 @@ impl<F: Fs> Fs for CancellableFs<'_, F> {
 /// An index not yet walked is indexed through `fs` only where its root is that folder; any other cold search walks
 /// that folder alone through `fs` for the call, so no call reads outside the folder it leased.
 /// Every hit passes `policy` before it is shown, whoever built the index, and every path and line shown is what `fs`
-/// holds: hits from an index an earlier walk made are read back through `fs` first ([`confirmed`]). A hit whose file
-/// `fs` now holds other bytes is taken into that index in place, as an edit would be ([`lock::refresh`]), and the
+/// holds: hits from an index an earlier walk made are read back through `fs` first (`confirmed`). A hit whose file
+/// `fs` now holds other bytes is taken into that index in place, as an edit would be (`lock::refresh`), and the
 /// ranking asked again; only where those hits still read back different is the call answered from an index of
 /// the folder made through `fs` for it alone, with the kept index's lock released. A hit `fs` finds nothing at gives
-/// way to the next ([`answer_from`]), and leaves the session's own cached index; the shared one keeps it, since
+/// way to the next (`answer_from`), and leaves the session's own cached index; the shared one keeps it, since
 /// another session's backend may still hold it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_code_search(

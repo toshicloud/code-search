@@ -7,7 +7,7 @@ use crate::FsErrorKind;
 use crate::pack::fs::{Contents, Fs, Stat};
 
 /// How a `MemFs` digests bytes for a write's `if_digest` precondition and a caller's
-/// stale-file guard. `XmlLen` is empty except a `.xml` stat answers "d<len>", so a
+/// stale-file guard. `XmlLen` is empty except a `.xml` stat answers `"d<len>"`, so a
 /// cached parse of it is reused without a read while its reads still digest empty.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DigestKind {
@@ -40,7 +40,7 @@ enum WriteGuard {
     RequireForExisting,
 }
 
-/// Files in memory, recording each "<op> <path>" call it answers.
+/// Files in memory, recording each `"<op> <path>"` call it answers.
 #[derive(Default)]
 pub struct MemFs {
     files: RefCell<BTreeMap<String, Vec<u8>>>,
@@ -120,12 +120,12 @@ impl MemFs {
         *self.changed_after_read.borrow_mut() = Some((path.to_owned(), next.as_bytes().to_vec()));
         self
     }
-    /// A `write` of `path` fails with "injected write failure on <path>".
+    /// A `write` of `path` fails with `"injected write failure on <path>"`.
     pub fn with_fail_write_on(mut self, path: &str) -> Self {
         self.fail_write_on = Some(path.to_owned());
         self
     }
-    /// A rollback `write` of `path` (an empty `if_digest`) fails with "blocked rollback on <path>".
+    /// A rollback `write` of `path` (an empty `if_digest`) fails with `"blocked rollback on <path>"`.
     pub fn with_block_rollback_on(mut self, path: &str) -> Self {
         self.block_rollback_on.insert(path.to_owned());
         self

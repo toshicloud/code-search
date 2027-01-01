@@ -1,6 +1,29 @@
 //! Pinned filesystem traversal, reads and batched disk operations.
 
+use std::cell::RefCell;
+
 use super::*;
+
+/// Maximum retained capacity of the thread-local `scan_raw_batch` read scratch buffer.
+pub(super) const SCAN_SCRATCH_MAX_CAP: usize = 256 * 1024;
+
+thread_local! {
+    static SCAN_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Drop the calling thread's reusable `scan_raw_batch` read scratch buffer.
+pub(crate) fn clear_scan_read_scratch() {
+    SCAN_READ_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            *buf = Vec::new();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn scan_read_scratch_cap() -> usize {
+    SCAN_READ_SCRATCH.with(|cell| cell.borrow().capacity())
+}
 
 impl DiskFs {
     /// `real` as the index names it: below the root under the root's own name, elsewhere as it is.
@@ -43,15 +66,84 @@ impl DiskFs {
         Ok((rel.to_owned(), folder, *name))
     }
 
+    /// Borrow a pinned parent directory handle for `path`, reusing a single-entry per-batch
+    /// `dir_cache` for consecutive siblings under the same directory.
+    fn with_pinned_parent<T>(
+        &self,
+        path: &str,
+        dir_cache: &mut Option<(String, OwnedFd)>,
+        f: impl FnOnce(String, &OwnedFd, &OsStr) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        let refused = |why: &str| FsError::new(FsErrorKind::PolicyDenied, format!("{path}: {why}"));
+        if let Some(rest) = path
+            .strip_prefix(self.root.as_str())
+            .filter(|rest| rest.starts_with('/') && !rest.contains('\0'))
+        {
+            let rel = rest.trim_start_matches('/');
+            if !rel.is_empty() && !rel.ends_with('/') && !rel.contains("//") {
+                let mut last: Option<&OsStr> = None;
+                let mut plain = true;
+                for part in Path::new(rel).components() {
+                    if let std::path::Component::Normal(p) = part {
+                        last = Some(p);
+                    } else {
+                        plain = false;
+                        break;
+                    }
+                }
+                if plain && let Some(leaf) = last {
+                    let parent_rel = rel.rsplit_once('/').map_or("", |(p, _)| p);
+                    if parent_rel.is_empty() {
+                        return f(rel.to_owned(), &self.pinned, leaf);
+                    }
+                    let hit = dir_cache
+                        .as_ref()
+                        .is_some_and(|(cached, _)| cached == parent_rel);
+                    if !hit {
+                        let mut folder: Option<OwnedFd> = None;
+                        for part in Path::new(parent_rel).components() {
+                            let std::path::Component::Normal(part) = part else {
+                                return Err(refused("not a plain path below the workspace"));
+                            };
+                            let at = folder.as_ref().unwrap_or(&self.pinned).as_raw_fd();
+                            folder = Some(
+                                open_at(at, part, OPEN_FOLDER)
+                                    .map_err(|error| pinned_open_error(path, &error))?,
+                            );
+                        }
+                        if let Some(fd) = folder {
+                            *dir_cache = Some((parent_rel.to_owned(), fd));
+                        }
+                    }
+                    if let Some((_, fd)) = dir_cache.as_ref() {
+                        return f(rel.to_owned(), fd, leaf);
+                    }
+                }
+            }
+        }
+        let (rel, folder, raw_name) = self.walk_pinned_parent(path)?;
+        let at = folder.as_ref().unwrap_or(&self.pinned);
+        f(rel, at, raw_name)
+    }
+
     /// `lstat` `path` relative to `self.pinned` without following symlinks and without opening the file.
     fn lstat_pinned(&self, path: &str) -> Result<PinnedStat, FsError> {
+        let mut dir_cache = None;
+        self.lstat_pinned_cached(path, &mut dir_cache)
+    }
+
+    fn lstat_pinned_cached(
+        &self,
+        path: &str,
+        dir_cache: &mut Option<(String, OwnedFd)>,
+    ) -> Result<PinnedStat, FsError> {
         if path.trim_end_matches('/') == self.root {
             let st = fstat_fd(&self.pinned).map_err(|error| disk_error(path, &error))?;
             return Ok(PinnedStat::Entry(String::new(), st));
         }
-        let (rel, folder, raw_name) = self.walk_pinned_parent(path)?;
-        let name = CString::new(raw_name.as_encoded_bytes()).expect("the pinned walk rejects NUL");
-        let at = folder.as_ref().unwrap_or(&self.pinned);
+        self.with_pinned_parent(path, dir_cache, |rel, at, raw_name| {
+            let name =
+                CString::new(raw_name.as_encoded_bytes()).expect("the pinned walk rejects NUL");
         let st = crate::disk::git_index::fstatat_nofollow(at, &name)
             .map_err(|error| disk_error(path, &error))?;
         if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
@@ -74,6 +166,7 @@ impl DiskFs {
             return Ok(PinnedStat::Link(target));
         }
         Ok(PinnedStat::Entry(rel, st))
+        })
     }
 
     /// Whether a folder, not a link to one, is at `path`; no file is opened.
@@ -85,20 +178,22 @@ impl DiskFs {
     /// Open the regular file at `path` by walking down from `self.pinned` one component at a time with `O_NOFOLLOW`,
     /// refusing symlinks, escapes, and non-regular files (such as FIFOs or directories), returning both the handle
     /// and its `fstat` metadata.
-    fn open_pinned_file_with_stat(
+    fn open_pinned_file_with_stat_cached(
         &self,
         path: &str,
+        dir_cache: &mut Option<(String, OwnedFd)>,
     ) -> Result<(std::fs::File, libc::stat), FsError> {
         let refused = |why: &str| FsError::new(FsErrorKind::PolicyDenied, format!("{path}: {why}"));
-        let (_, folder, name) = self.walk_pinned_parent(path)?;
-        let at = folder.as_ref().unwrap_or(&self.pinned).as_raw_fd();
-        let fd = open_at(at, name, OPEN_FILE).map_err(|error| pinned_open_error(path, &error))?;
-        let file = std::fs::File::from(fd);
-        let st = fstat_fd(&file).map_err(|error| disk_error(path, &error))?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(refused("not a regular file"));
-        }
-        Ok((file, st))
+        self.with_pinned_parent(path, dir_cache, |_, at, name| {
+            let fd = open_at(at.as_raw_fd(), name, OPEN_FILE)
+                .map_err(|error| pinned_open_error(path, &error))?;
+            let file = std::fs::File::from(fd);
+            let st = fstat_fd(&file).map_err(|error| disk_error(path, &error))?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(refused("not a regular file"));
+            }
+            Ok((file, st))
+        })
     }
 
     /// Record `(oid, size) -> sha_hex` only when:
@@ -131,7 +226,17 @@ impl DiskFs {
     }
 
     fn read_with_now(&self, path: &str, now_ns: Option<i128>) -> Result<Contents, FsError> {
-        let (file, st_before) = self.open_pinned_file_with_stat(path)?;
+        let mut dir_cache = None;
+        self.read_with_now_cached(path, now_ns, &mut dir_cache)
+    }
+
+    fn read_with_now_cached(
+        &self,
+        path: &str,
+        now_ns: Option<i128>,
+        dir_cache: &mut Option<(String, OwnedFd)>,
+    ) -> Result<Contents, FsError> {
+        let (file, st_before) = self.open_pinned_file_with_stat_cached(path, dir_cache)?;
         let mut bytes = Vec::new();
         (&file)
             .take(DEFAULT_MAX_FILE_BYTES as u64 + 1)
@@ -165,47 +270,53 @@ impl DiskFs {
         path: &str,
         max_bytes: usize,
         predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
-        scratch: &mut Vec<u8>,
+        dir_cache: &mut Option<(String, OwnedFd)>,
         now_ns: Option<i128>,
     ) -> Result<Option<Vec<u8>>, FsError> {
-        let (file, st_before) = self.open_pinned_file_with_stat(path)?;
+        let (file, st_before) = self.open_pinned_file_with_stat_cached(path, dir_cache)?;
         let limit = max_bytes.min(DEFAULT_MAX_FILE_BYTES);
         let st_size = u64::try_from(st_before.st_size).unwrap_or(u64::MAX);
         if st_size > limit as u64 {
             return Ok(None);
         }
-        scratch.clear();
-        let want = (st_size as usize).min(limit);
-        if scratch.capacity() < want {
-            scratch.reserve(want - scratch.len());
-        }
-        (&file)
-            .take(limit as u64 + 1)
-            .read_to_end(scratch)
-            .map_err(|error| disk_error(path, &error))?;
-        if scratch.len() > limit {
-            return Ok(None);
-        }
-        if !predicate(idx, scratch) {
-            return Ok(None);
-        }
-        if (self.git_index.is_some()
-            || now_ns.is_some_and(|now| stat_is_past_racy_window(&st_before, now)))
-            && let Some(st_after) = fstat_file(&file)
-            && same_stat_identity(&st_before, &st_after)
-        {
-            #[cfg(test)]
-            self.scan_raw_hashes.fetch_add(1, Ordering::Relaxed);
-            let sha_bytes = content_hash(scratch);
-            if self.git_index.is_some() {
-                let sha_hex = hex_encode_32(&sha_bytes);
-                self.record_clean_oid_with_stat(path, &st_after, scratch, &sha_hex);
+        SCAN_READ_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            let want = (st_size as usize).min(limit);
+            if scratch.capacity() < want {
+                scratch.reserve(want);
             }
-            if let Some(now_ns) = now_ns {
-                record_stat_digest_at(&st_after, scratch.len() as u64, sha_bytes, now_ns);
+            let result = (|| {
+                (&file)
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut scratch)
+                    .map_err(|error| disk_error(path, &error))?;
+                if scratch.len() > limit || !predicate(idx, &scratch) {
+                    return Ok(None);
+                }
+                if (self.git_index.is_some()
+                    || now_ns.is_some_and(|now| stat_is_past_racy_window(&st_before, now)))
+                    && let Some(st_after) = fstat_file(&file)
+                    && same_stat_identity(&st_before, &st_after)
+                {
+                    #[cfg(test)]
+                    self.scan_raw_hashes.fetch_add(1, Ordering::Relaxed);
+                    let sha_bytes = content_hash(&scratch);
+                    if self.git_index.is_some() {
+                        let sha_hex = hex_encode_32(&sha_bytes);
+                        self.record_clean_oid_with_stat(path, &st_after, &scratch, &sha_hex);
+                    }
+                    if let Some(now_ns) = now_ns {
+                        record_stat_digest_at(&st_after, scratch.len() as u64, sha_bytes, now_ns);
+                    }
+                }
+                Ok(Some(scratch.clone()))
+            })();
+            if scratch.capacity() > SCAN_SCRATCH_MAX_CAP {
+                *scratch = Vec::new();
             }
-        }
-        Ok(Some(scratch.clone()))
+            result
+        })
     }
 
     fn verify_one_digest_at(
@@ -416,7 +527,115 @@ impl Directory {
 
 impl Fs for DiskFs {
     fn stat(&self, path: &str) -> Result<Option<Stat>, FsError> {
-        let (rel, st) = match self.lstat_pinned(path) {
+        let mut dir_cache = None;
+        self.stat_cached(path, &mut dir_cache)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+        let (rel, folder, name) = if path.trim_end_matches('/') == self.root {
+            (String::new(), None, OsStr::new("."))
+        } else {
+            self.walk_pinned_parent(path)?
+        };
+        let at = folder.as_ref().unwrap_or(&self.pinned).as_raw_fd();
+        let fd = open_at(at, name, OPEN_FOLDER).map_err(|error| pinned_open_error(path, &error))?;
+        let dir_fd = fd.as_raw_fd();
+        let mut stream = Directory::open(fd).map_err(|error| disk_error(path, &error))?;
+        let parent = self.real_root.join(rel);
+        let mut entries = Vec::new();
+        while let Some((name, kind)) = stream.next().map_err(|error| disk_error(path, &error))? {
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let dir = Directory::is_dir(dir_fd, name, kind);
+            let named = self.named(&parent.join(name.to_string_lossy().as_ref()));
+            entries.push(Stat {
+                path: named,
+                dir,
+                size: 0,
+                digest: String::new(),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn read(&self, path: &str) -> Result<Contents, FsError> {
+        self.read_with_now(path, now_unix_nanos())
+    }
+
+    fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
+        par_map_with(self.pool_priority, paths, |p| self.list(p))
+    }
+
+    fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
+        par_map_indexed_with_state(
+            self.pool_priority,
+            paths,
+            || None,
+            |_, &p, dir_cache| self.stat_cached(p, dir_cache),
+        )
+    }
+
+    fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
+        let now_ns = now_unix_nanos();
+        par_map_indexed_with_state(
+            self.pool_priority,
+            paths,
+            || None,
+            |_, &p, dir_cache| self.read_with_now_cached(p, now_ns, dir_cache),
+        )
+    }
+
+    fn scan_raw_batch(
+        &self,
+        paths: &[&str],
+        max_bytes: usize,
+        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
+    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let now_ns = now_unix_nanos();
+        par_map_indexed_with_state(
+            self.pool_priority,
+            paths,
+            || None,
+            |idx, &path, dir_cache| {
+                self.scan_one_raw(idx, path, max_bytes, predicate, dir_cache, now_ns)
+            },
+        )
+    }
+
+    fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        let now_ns = now_unix_nanos();
+        par_map_slice_with(self.pool_priority, checks, |&(path, expected)| {
+            self.verify_one_digest_at(path, expected, now_ns)
+        })
+    }
+
+    fn write(&self, path: &str, _bytes: &[u8], _if_digest: &str) -> Result<String, FsError> {
+        Err(FsError::internal(format!(
+            "{path}: the pre-warm walk is read-only"
+        )))
+    }
+
+    fn delete(&self, path: &str, _if_digest: &str) -> Result<(), FsError> {
+        Err(FsError::internal(format!(
+            "{path}: the pre-warm walk is read-only"
+        )))
+    }
+}
+
+impl DiskFs {
+    fn stat_cached(
+        &self,
+        path: &str,
+        dir_cache: &mut Option<(String, OwnedFd)>,
+    ) -> Result<Option<Stat>, FsError> {
+        let (rel, st) = match self.lstat_pinned_cached(path, dir_cache) {
             Ok(PinnedStat::Entry(rel, st)) => (rel, st),
             Ok(PinnedStat::Link(target)) => {
                 return Ok(Some(Stat {
@@ -474,7 +693,7 @@ impl Fs for DiskFs {
                 }));
             }
             if !self.skip_cold_stat_digest {
-                match self.open_pinned_file_with_stat(path) {
+                match self.open_pinned_file_with_stat_cached(path, dir_cache) {
                     Ok((file, st_before)) => {
                         if u64::try_from(st_before.st_size)
                             .is_ok_and(|n| n <= DEFAULT_MAX_FILE_BYTES as u64)
@@ -521,98 +740,5 @@ impl Fs for DiskFs {
             digest,
         }))
     }
-
-    /// The file at `path`, a name below the root, opened down from the pinned root one part at a time, so no part
-    /// is resolved by name again and a part swapped for a link meanwhile reaches nothing: each folder and the file
-    /// are opened without following a link, and the file is read only where the handle opened is a regular file.
-    fn read(&self, path: &str) -> Result<Contents, FsError> {
-        self.read_with_now(path, now_unix_nanos())
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<Stat>, FsError> {
-        let (rel, folder, name) = if path.trim_end_matches('/') == self.root {
-            (String::new(), None, OsStr::new("."))
-        } else {
-            self.walk_pinned_parent(path)?
-        };
-        let at = folder.as_ref().unwrap_or(&self.pinned).as_raw_fd();
-        let fd = open_at(at, name, OPEN_FOLDER).map_err(|error| pinned_open_error(path, &error))?;
-        let dir_fd = fd.as_raw_fd();
-        let mut stream = Directory::open(fd).map_err(|error| disk_error(path, &error))?;
-        let parent = self.real_root.join(rel);
-        let mut entries = Vec::new();
-        while let Some((name, kind)) = stream.next().map_err(|error| disk_error(path, &error))? {
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let dir = Directory::is_dir(dir_fd, name, kind);
-            let named = self.named(&parent.join(name.to_string_lossy().as_ref()));
-            entries.push(Stat {
-                path: named,
-                dir,
-                size: 0,
-                digest: String::new(),
-            });
-        }
-        Ok(entries)
-    }
-
-    fn list_batch(&self, paths: &[&str]) -> Vec<Result<Vec<Stat>, FsError>> {
-        par_map_with(self.pool_priority, paths, |p| self.list(p))
-    }
-
-    fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
-        par_map_with(self.pool_priority, paths, |p| self.stat(p))
-    }
-
-    fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
-        par_map_with(self.pool_priority, paths, |p| self.read(p))
-    }
-
-    fn scan_raw_batch(
-        &self,
-        paths: &[&str],
-        max_bytes: usize,
-        predicate: &(dyn Fn(usize, &[u8]) -> bool + Sync),
-    ) -> Vec<Result<Option<Vec<u8>>, FsError>> {
-        if paths.is_empty() {
-            return Vec::new();
-        }
-        let now_ns = now_unix_nanos();
-        let initial_cap = max_bytes.saturating_add(1).min(64 * 1024);
-        par_map_indexed_with_state(
-            self.pool_priority,
-            paths,
-            || Vec::with_capacity(initial_cap),
-            |idx, &path, scratch| {
-                let res = self.scan_one_raw(idx, path, max_bytes, predicate, scratch, now_ns);
-                if scratch.capacity() > 256 * 1024 {
-                    *scratch = Vec::with_capacity(initial_cap);
-                }
-                res
-            },
-        )
-    }
-
-    fn verify_digests(&self, checks: &[(&str, &str)]) -> Vec<DigestStatus> {
-        if checks.is_empty() {
-            return Vec::new();
-        }
-        let now_ns = now_unix_nanos();
-        par_map_slice_with(self.pool_priority, checks, |&(path, expected)| {
-            self.verify_one_digest_at(path, expected, now_ns)
-        })
-    }
-
-    fn write(&self, path: &str, _bytes: &[u8], _if_digest: &str) -> Result<String, FsError> {
-        Err(FsError::internal(format!(
-            "{path}: the pre-warm walk is read-only"
-        )))
-    }
-
-    fn delete(&self, path: &str, _if_digest: &str) -> Result<(), FsError> {
-        Err(FsError::internal(format!(
-            "{path}: the pre-warm walk is read-only"
-        )))
-    }
 }
+

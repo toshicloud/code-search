@@ -449,11 +449,12 @@ pub(super) fn search(
         return Response::error(id, "permission_denied", "non-UTF-8 workspace root");
     };
     // Subtree (`path_prefix`) requests skip `.git/index` loading so opening `DiskFs` never reads
-    // workspace-wide `.git/` metadata or sibling `.gitattributes` files outside the leased subtree.
+    // workspace-wide `.git/` metadata or sibling `.gitattributes` files outside the leased subtree,
+    // and skip fallback stat hashing since `index_subtree` never reopens shards from stat digests.
     let disk = if root == workspace {
         disk::DiskFs::open_readable(base_str, policy)
     } else {
-        disk::DiskFs::open_without_git_index(base_str)
+        disk::DiskFs::open_without_git_index(base_str).map(|d| d.with_skip_cold_stat_digest(true))
     };
     let disk = match disk {
         Ok(disk) => disk,
