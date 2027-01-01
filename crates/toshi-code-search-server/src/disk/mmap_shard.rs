@@ -65,6 +65,18 @@ impl MmapShard {
             unsafe { libc::madvise(self.ptr.as_ptr(), self.len, libc::MADV_DONTNEED) };
         }
     }
+
+    /// Best-effort hint demoting clean shard pages on Linux so cold shards are
+    /// reclaimed before hot ones; older kernels return `EINVAL`, which is ignored.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn advise_cold(&self) {
+        #[cfg(target_os = "linux")]
+        if self.len > 0 {
+            // SAFETY: self pins the entire mapping; `MADV_COLD` only demotes
+            // clean pages in the kernel LRU and never invalidates reads.
+            unsafe { libc::madvise(self.ptr.as_ptr(), self.len, libc::MADV_COLD) };
+        }
+    }
 }
 
 impl AsRef<[u8]> for MmapShard {

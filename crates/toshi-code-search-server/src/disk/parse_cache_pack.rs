@@ -270,6 +270,7 @@ impl PackStore {
         if !file.metadata().ok()?.is_file() {
             return None;
         }
+        crate::disk::safe_fs::advise_scratch_dontneed(&file);
         self.register_published_pack(name, Arc::new(file), &entries);
         Some(c_name)
     }

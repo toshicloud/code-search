@@ -30,7 +30,7 @@ use toshi_code_search::ImmutableShard;
 
 use crate::disk::parse_cache::{CacheRoot, resolve_cache_root_from};
 use crate::disk::safe_fs::{
-    TMP_PREFIX, is_regular, list_dir, mtime_of, size_of, stat_at, sub_dir, write_shard_atomic,
+    TMP_PREFIX, is_regular, list_dir, mtime_of, size_of, stat_at, sub_dir, write_atomic_streaming,
 };
 use crate::disk::shard_lineage::LineageLock;
 use crate::disk::{OPEN_FILE, open_at};
@@ -532,20 +532,20 @@ impl IndexShardStore for DiskShardStore {
         if bytes.is_empty() || bytes.len() as u64 > MAX_SHARD_BYTES {
             return None;
         }
-        let name = shard_name(key)?;
-        let dir = self.shards_dir(true)?;
-        write_shard_atomic(&dir, &name, bytes)?;
+        self.store_shard_streaming(key, bytes.len() as u64, &mut |o| std::io::Write::write_all(o, bytes))
+    }
+
+    fn store_shard_streaming(&self, key: &str, total_len: u64, write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Option<ShardBytes> {
+        if total_len > MAX_SHARD_BYTES {
+            return None;
+        }
+        let (name, dir) = (shard_name(key)?, self.shards_dir(true)?);
+        write_atomic_streaming(&dir, &name, total_len, MAX_SHARD_BYTES, write_body)?;
         self.prune(&dir, &name);
-        // A deferred retry needs the same exclusion as an immediate unlink.
-        let deferred = !self
-            .pending_prune
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty();
+        let deferred = !self.pending_prune.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
         if deferred && let Some(_lock) = LineageLock::acquire_exclusive(&self.root) {
             self.prune_superseded(&[]);
         }
-        // The load, through the same folder handle the write landed in.
         Some(self.share_stored(key, map_shard(&dir, &name)?))
     }
 
