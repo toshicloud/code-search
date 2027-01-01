@@ -3,7 +3,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `13` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `14` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -18,20 +18,19 @@
 //! - [`SEC_TERMS`]: `count: u32`, one `u32` restart offset per 16 strings, then sorted front-coded blocks.
 //!   A restart stores length and UTF-8; other entries store shared bytes, suffix length and UTF-8 suffix (LEB128 lengths).
 //! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
-//!   postings_off: u64, postings_len: u64`, offsets from the section's start), then per field its entries
-//!   `(term_id: u32, meta: u64)` ascending by term, and its postings. A `meta` with bit 63 set is one doc inline
-//!   (`doc << 32 | tf`); bit 30 marks safe scalar BP128 blocks with skip headers (`df >= 128`); bit 31 marks bitmaps followed by LEB128 frequencies; otherwise it is
-//!   `byte_off << 32 | df`, `df` LEB128 pairs `(doc delta, tf)` at `byte_off`.
+//!   postings_off: u64, postings_len: u64`, offsets from the section's start), then a split index and blocks
+//!   of 32 delta-coded terms with a posting base, packed frequency/codec and length (inline tf and doc
+//!   for singletons). Posting payloads use LEB128, BP128 with block maxima, or bitmaps with frequencies.
 //! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
 //!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
-//!   then postings and one bit per doc to search even on a miss. Bit 31 of meta marks a raw bitset of
-//!   ceil(docs / 8) bytes when df > docs / 8; bit 30 marks safe scalar BP128 blocks (`df >= 128`);
+//!   then postings and one bit per doc to search even on a miss. Both codec bits set omit ubiquitous lists.
+//!   Bit 31 marks bitmaps; bit 30 marks BP128 blocks with skip headers.
 //!   other entries use inline singletons or LEB128 deltas. Large directories split every 512 keys.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
-//! - [`SEC_MENTIONS`]: per-doc byte offsets and compact caller census facts.
+//! - [`SEC_MENTIONS`]: per-doc offsets, compact caller facts and a shared front-coded name table.
 //! - Trailer: the SHA-256 of every byte before it.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
@@ -41,7 +40,9 @@ pub(super) mod cold;
 mod splits;
 mod bp128;
 pub(super) mod content_cache;
+mod field_dir;
 mod front;
+pub(super) use front::terms_section as mention_table;
 pub(crate) mod graph_read;
 pub(crate) mod graph_write;
 pub(super) mod postings;
@@ -77,8 +78,10 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v13 maps every search section directly and front-codes both dictionaries.
-pub(crate) const VERSION: u32 = 13;
+/// v14 maps every search section directly and front-codes both dictionaries.
+pub(crate) const VERSION: u32 = 14;
+// Both codec bits together are reserved for directory-only trigrams.
+const FLAG_OMITTED_ALL: u64 = FLAG_BITSET | FLAG_BP128;
 const FLAG_BITSET: u64 = 1 << 31;
 /// Bit 30 of `meta`: safe scalar BP128 delta-packed blocks with skip headers (`df >= 128`, non-bitset).
 const FLAG_BP128: u64 = 1 << 30;
@@ -165,7 +168,39 @@ const GP_REEXPORTS_INDEX: usize = 12;
 const GRAPH_HEADER_LEN: usize = 16 * GRAPH_PARTS;
 /// A by-name index entry: `(sym_id, byte_start)` over its rows.
 const GRAPH_INDEX_LEN: usize = 8;
-const GRAPH_SKIP_STRIDE: usize = 32;
+const GRAPH_SKIP_STRIDE: usize = 64;
+
+/// Inline move-to-front state, local to one restart block. Zero is a
+/// literal; positive codes are one-based slots (never an unfilled slot).
+struct Recent<T, const N: usize>([Option<T>; N]);
+
+impl<T: Copy, const N: usize> Default for Recent<T, N> {
+    fn default() -> Self { Self([None; N]) }
+}
+
+impl<T: Copy + PartialEq, const N: usize> Recent<T, N> {
+    fn encode(&mut self, value: T) -> u8 {
+        if let Some(i) = self.0.iter().position(|v| *v == Some(value)) {
+            self.0[..=i].rotate_right(1);
+            return i as u8 + 1;
+        }
+        self.insert(value);
+        0
+    }
+
+    fn insert(&mut self, value: T) -> T {
+        self.0.rotate_right(1);
+        self.0[0] = Some(value);
+        value
+    }
+
+    fn recall(&mut self, code: u8) -> Option<T> {
+        let n = code as usize;
+        let value = self.0.get(n.checked_sub(1)?)?.as_ref().copied()?;
+        self.0[..n].rotate_right(1);
+        Some(value)
+    }
+}
 const ROW_STRIDE: usize = 128;
 /// A ref's `enclosing_idx` naming no symbol.
 const NO_ENCLOSING: u32 = u32::MAX;

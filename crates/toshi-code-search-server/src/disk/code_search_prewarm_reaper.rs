@@ -136,6 +136,7 @@ pub(super) fn reap_once_with(
             cache.clear_memory();
         }
         toshi_code_search::clear_caller_parse_cache();
+        toshi_code_search::clear_shared_caller_check_cache();
         toshi_code_search::clear_shared_content_cache();
         crate::disk::disk_fs::clear_idle_caches();
         crate::disk::compact_path_map::clear_interned_path_tables();

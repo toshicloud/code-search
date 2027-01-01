@@ -54,7 +54,8 @@ struct Records<'a> {
     count: u32,
     skips: &'a [u8],
     slot: usize,
-    names: [u32; GRAPH_SKIP_STRIDE],
+    names: Recent<SymId, 3>,
+    receivers: Recent<SymId, 2>,
     payload: Decoder<'a>,
     line: u32,
     enclosing: u32,
@@ -72,7 +73,7 @@ impl<'a> Records<'a> {
         };
         let n = count.saturating_sub(1) as usize / GRAPH_SKIP_STRIDE;
         let (skips, payload) = bytes[pos..].split_at_checked(n.checked_mul(4)?)?;
-        Some(Self { count, skips, slot: 0, names: [0; GRAPH_SKIP_STRIDE], payload: Decoder { bytes: payload, pos: 0 }, line: 0, enclosing: NO_ENCLOSING })
+        Some(Self { count, skips, slot: 0, names: Recent::default(), receivers: Recent::default(), payload: Decoder { bytes: payload, pos: 0 }, line: 0, enclosing: NO_ENCLOSING })
     }
 
     fn checkpoint(&self, block: usize) -> Option<usize> {
@@ -126,42 +127,39 @@ impl<'a> Records<'a> {
 
     fn reference(&mut self) -> Option<CompactRef> {
         let r = &mut self.payload;
-        let tag = r.tag()?;
+        let tag = *r.bytes.get(r.pos)?;
+        r.pos += 1;
         if self.slot == GRAPH_SKIP_STRIDE {
             self.slot = 0;
             self.line = 0;
             self.enclosing = NO_ENCLOSING;
+            self.names = Recent::default();
+            self.receivers = Recent::default();
         }
-        let code = tag >> 2;
-        let id = if (self.count as usize) < GRAPH_SKIP_STRIDE {
-            u32::try_from(code).ok()?
-        } else if code <= GRAPH_SKIP_STRIDE as u64 {
-            *self.names[..self.slot].get((code as usize).checked_sub(1)?)?
-        } else {
-            u32::try_from(code - GRAPH_SKIP_STRIDE as u64).ok()?
-        };
-        self.names[self.slot] = id;
         self.slot += 1;
-        let target_name = SymId::new(id)?;
-        let receiver = r.optional_id(tag & 2 != 0)?;
-        if tag & 1 == 0 {
-            let enclosing = r.word()?.checked_sub(1).unwrap_or(NO_ENCLOSING);
-            if enclosing == self.enclosing {
-                return None;
+        let target_name = match (tag >> 3) & 3 {
+            0 => self.names.insert(SymId::new(r.word()?)?),
+            code => self.names.recall(code)?,
+        };
+        let receiver = match (tag >> 5) & 3 {
+            0 => None,
+            1 => Some(self.receivers.insert(SymId::new(r.word()?)?)),
+            code => Some(self.receivers.recall(code - 1)?),
+        };
+        if tag & 128 == 0 {
+            let delta = r.word().filter(|&v| v != 0)?;
+            if delta & 1 != 0 {
+                let enclosing = r.word()?.wrapping_sub(1);
+                if enclosing == self.enclosing { return None; }
+                self.enclosing = enclosing;
             }
-            self.enclosing = enclosing;
-        }
-        let line_tag = r.tag()?;
-        let line = i64::from(self.line).checked_add(zigzag_decode(line_tag >> 3))?;
-        self.line = u32::try_from(line).ok()?;
-        if self.line > REF_LINE_MASK {
-            return None;
+            let line = i64::from(self.line) + zigzag_decode(u64::from(delta >> 1));
+            self.line = u32::try_from(line).ok()?;
+            if self.line > REF_LINE_MASK { return None; }
         }
         Some(CompactRef {
-            target_name,
-            receiver,
-            enclosing_idx: self.enclosing,
-            line_and_flags: self.line | ((line_tag as u32 & 7) << REF_LINE_BITS),
+            target_name, receiver, enclosing_idx: self.enclosing,
+            line_and_flags: self.line | (u32::from(tag & 7) << REF_LINE_BITS),
         })
     }
 }
@@ -212,7 +210,7 @@ struct PackedRows<'a> {
     skips: &'a [u8],
     count: usize,
     at: usize,
-    ids: (Option<SymId>, Option<SymId>),
+    recent: Recent<(Option<SymId>, Option<SymId>), 4>,
 }
 
 impl Iterator for Rows<'_> {
@@ -228,11 +226,12 @@ impl Iterator for Rows<'_> {
             let tag = self.cursor.tag()?;
             let gap = u32::try_from(tag >> 4).ok()?;
             let delta = if tag & 8 == 0 { 0 } else { self.cursor.word().filter(|&d| d != 0)? };
-            if tag & 4 == 0 {
-                rows.ids = (self.cursor.optional_id(tag & 2 != 0)?, self.cursor.optional_id(tag & 1 != 0)?);
-            } else if restart || tag & 3 != 0 {
-                return None;
-            }
+            if restart { rows.recent = Recent::default(); }
+            let ids = match (tag & 7) as u8 {
+                0 => (None, None),
+                1..=3 => rows.recent.insert((self.cursor.optional_id(tag & 2 != 0)?, self.cursor.optional_id(tag & 1 != 0)?)),
+                code => rows.recent.recall(code - 3)?,
+            };
             let pair = match self.prev {
                 Some((d, i)) if !restart && delta == 0 => (d, i.checked_add(1)?.checked_add(gap)?),
                 Some((d, _)) if !restart => (d.checked_add(delta)?, gap),
@@ -241,7 +240,7 @@ impl Iterator for Rows<'_> {
             if self.prev.is_some_and(|p| p >= pair) { return None; }
             self.prev = Some(pair);
             rows.at += 1;
-            return Some(GlobalRefSite { file_id: pair.0, ref_idx: pair.1, receiver: rows.ids.0, import_module_path: rows.ids.1 });
+            return Some(GlobalRefSite { file_id: pair.0, ref_idx: pair.1, receiver: ids.0, import_module_path: ids.1 });
         }
         let delta = self.cursor.word()?;
         let (value, receiver, import_module_path) = if self.index == GP_REFS_INDEX {
@@ -496,7 +495,7 @@ impl<'a> GraphView<'a> {
             let count = read_varint(bytes, &mut pos)? as usize;
             if count < 5 { return None; }
             let (skips, payload) = bytes[pos..].split_at_checked((count - 1) / ROW_STRIDE * 4)?;
-            (payload, Some(PackedRows { skips, count, at: 0, ids: (None, None) }))
+            (payload, Some(PackedRows { skips, count, at: 0, recent: Recent::default() }))
         } else {
             (bytes, None)
         };

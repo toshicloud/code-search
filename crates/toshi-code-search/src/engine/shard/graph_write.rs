@@ -261,37 +261,34 @@ pub(super) fn write_refs(
     refs: impl Iterator<Item = Result<[u32; 4], &'static str>>,
 ) -> Result<(), &'static str> {
     let mut skips = Skips::begin(out, count)?;
-    let mut names = [0; GRAPH_SKIP_STRIDE];
+    let mut names = Recent::<u32, 3>::default();
+    let mut receivers = Recent::<u32, 2>::default();
     let (mut prev_line, mut prev_enc) = (0, NO_ENCLOSING);
     for (idx, r) in refs.enumerate() {
         let [target, receiver, enclosing, line_and_flags] = r?;
         skips.record(out, idx)?;
         let slot = idx % GRAPH_SKIP_STRIDE;
         if slot == 0 {
+            names = Recent::default();
+            receivers = Recent::default();
             (prev_line, prev_enc) = (0, NO_ENCLOSING);
         }
         if enclosing != NO_ENCLOSING && enclosing as usize >= symbols {
             return Err("enclosing symbol past its file");
         }
-        // Reserve the first stride codes for a block-local dictionary on long files.
-        let code = if count >= GRAPH_SKIP_STRIDE {
-            names[slot] = target;
-            names[..slot].iter().position(|&id| id == target)
-                .map_or(u64::from(target) + GRAPH_SKIP_STRIDE as u64, |at| at as u64 + 1)
-        } else {
-            u64::from(target)
-        };
-        let tag = (code << 2) | (u64::from(receiver != 0) << 1) | u64::from(enclosing == prev_enc);
-        push_varint_u64(out, tag);
-        if receiver != 0 {
-            push_varint(out, receiver);
-        }
-        if enclosing != prev_enc {
-            push_varint(out, enclosing.wrapping_add(1));
-        }
         let line = line_and_flags & REF_LINE_MASK;
-        let delta = zigzag_encode(i64::from(line) - i64::from(prev_line));
-        push_varint_u64(out, (delta << 3) | u64::from(line_and_flags >> REF_LINE_BITS));
+        let name = names.encode(target);
+        let recv = if receiver == 0 { 0 } else { receivers.encode(receiver) + 1 };
+        // One byte: kind/test, target slot, receiver mode, unchanged position.
+        let same = line == prev_line && enclosing == prev_enc;
+        out.push((line_and_flags >> REF_LINE_BITS) as u8 | name << 3 | recv << 5 | u8::from(same) << 7);
+        if name == 0 { push_varint(out, target); }
+        if recv == 1 { push_varint(out, receiver); }
+        if !same {
+            let delta = zigzag_encode(i64::from(line) - i64::from(prev_line));
+            push_varint_u64(out, (delta << 1) | u64::from(enclosing != prev_enc));
+            if enclosing != prev_enc { push_varint(out, enclosing.wrapping_add(1)); }
+        }
         (prev_line, prev_enc) = (line, enclosing);
     }
     Ok(())
@@ -431,23 +428,23 @@ fn packed_sites(out: &mut Vec<u8>, group: &[Row]) -> Result<bool, &'static str> 
 
 pub(super) fn packed_block(out: &mut Vec<u8>, block: &[Row]) {
     let mut prev = None;
+    let mut recent = Recent::<[u32; 2], 4>::default();
     for &(_, doc, idx, ids) in block {
-        let (delta, gap, same) = match prev {
-            Some((d, i, old)) if d == doc => (0, idx - i - 1, old == ids),
-            Some((d, _, old)) => (doc - d, idx, old == ids),
-            None => (doc, idx, false),
+        let (delta, gap) = match prev {
+            Some((d, i)) if d == doc => (0, idx - i - 1),
+            Some((d, _)) => (doc - d, idx),
+            None => (doc, idx),
         };
-        let flags = if same { 4 } else { (u64::from(ids[0] != 0) << 1) | u64::from(ids[1] != 0) };
+        let code = if ids == [0, 0] { 0 } else { recent.encode(ids) };
+        let flags = if code == 0 {
+            (u64::from(ids[0] != 0) << 1) | u64::from(ids[1] != 0)
+        } else { 3 + u64::from(code) };
         push_varint_u64(out, (u64::from(gap) << 4) | (u64::from(delta != 0) << 3) | flags);
-        if delta != 0 {
-            push_varint(out, delta);
+        if delta != 0 { push_varint(out, delta); }
+        if code == 0 {
+            for id in ids.into_iter().filter(|&id| id != 0) { push_varint(out, id); }
         }
-        if !same {
-            for id in ids.into_iter().filter(|&id| id != 0) {
-                push_varint(out, id);
-            }
-        }
-        prev = Some((doc, idx, ids));
+        prev = Some((doc, idx));
     }
 }
 

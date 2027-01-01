@@ -369,28 +369,46 @@ fn call_arg_count(ctx: &Ctx<'_>, call: Node<'_>) -> Option<usize> {
 /// Sets aside provably non-call mentions inside a Rust `macro_rules!` transcriber token tree:
 /// `fn name(`, attribute paths `#[name]` / `#[...::name]`, and `.name(` for a Rust free function.
 pub(super) fn rust_macro_rules_set_aside(ctx: &Ctx<'_>, node: Node<'_>, sig: &TargetSig) -> bool {
-    if ctx.lang != AstLang::Rust || node.kind() != "identifier" { return false; }
-    let Some(group) = node.parent().filter(|p| p.kind() == "token_tree") else { return false };
+    macro_rule(ctx, node).rejects(sig)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MacroRule { None, Always, Known, Free }
+
+impl MacroRule {
+    pub(super) fn rejects(self, sig: &TargetSig) -> bool {
+        let known = sig.lang == Some(AstLang::Rust) && sig.signature_known;
+        match self {
+            Self::None => false,
+            Self::Always => true,
+            Self::Known => known,
+            Self::Free => known && sig.is_free_fn && !sig.is_method,
+        }
+    }
+}
+
+pub(super) fn macro_rule(ctx: &Ctx<'_>, node: Node<'_>) -> MacroRule {
+    if ctx.lang != AstLang::Rust || node.kind() != "identifier" { return MacroRule::None; }
+    let Some(group) = node.parent().filter(|p| p.kind() == "token_tree") else { return MacroRule::None };
     let is_name = |n: Node<'_>| matches!(n.kind(), "identifier" | "metavariable");
     let mut at = group;
     loop {
         if prev_code(at).is_some_and(|b| (ctx.text(b) == "!" && prev_code(b).is_some_and(is_name))
-            || (is_name(b) && prev_code(b).is_some_and(|bang| ctx.text(bang) == "!" && prev_code(bang).is_some_and(is_name)))) { return false; }
-        let Some(parent) = at.parent() else { return false };
+            || (is_name(b) && prev_code(b).is_some_and(|bang| ctx.text(bang) == "!" && prev_code(bang).is_some_and(is_name)))) { return MacroRule::None; }
+        let Some(parent) = at.parent() else { return MacroRule::None };
         if parent.kind() != "token_tree" {
-            if parent.kind() != "macro_rule" || fld(parent, "right") != Some(at) { return false; }
-            if parent.parent().filter(|d| d.kind() == "macro_definition").is_none_or(|d| d.has_error() || has_rewriting_attr_ancestor(ctx, d)) { return false; }
+            if parent.kind() != "macro_rule" || fld(parent, "right") != Some(at) { return MacroRule::None; }
+            if parent.parent().filter(|d| d.kind() == "macro_definition").is_none_or(|d| d.has_error() || has_rewriting_attr_ancestor(ctx, d)) { return MacroRule::None; }
             break;
         }
         at = parent;
     }
     let (prev, next) = (prev_code(node), next_code(node));
     let next_paren = next.is_some_and(|n| n.kind() == "token_tree" && n.child(0).is_some_and(|c| c.kind() == "("));
-    if prev.is_some_and(|p| ctx.text(p) == "fn") && (next_paren || next.is_some_and(|n| ctx.text(n) == "<")) { return true; }
+    if prev.is_some_and(|p| ctx.text(p) == "fn") && (next_paren || next.is_some_and(|n| ctx.text(n) == "<")) { return MacroRule::Always; }
     // Attribute paths `#[name]` / `#[...::name]` only set aside when target is a confirmed normal Rust `fn`
     // (never a `#[proc_macro_attribute]` whose signature fails open with `signature_known = false`).
-    if sig.lang == Some(AstLang::Rust) && sig.signature_known
-        && group.child(0).is_some_and(|c| ctx.text(c) == "[")
+    if group.child(0).is_some_and(|c| ctx.text(c) == "[")
         && prev_code(group)
             .and_then(|b| if ctx.text(b) == "!" { prev_code(b) } else { Some(b) })
             .is_some_and(|h| ctx.text(h) == "#")
@@ -398,13 +416,12 @@ pub(super) fn rust_macro_rules_set_aside(ctx: &Ctx<'_>, node: Node<'_>, sig: &Ta
         let (mut sep, mut cur) = (true, prev_code(node));
         while let Some(tok) = cur {
             let t = ctx.text(tok);
-            if t == "[" { return true; }
+            if t == "[" { return MacroRule::Known; }
             if (sep && t != "::") || (!sep && tok.kind() != "identifier") { break; }
             sep = !sep; cur = prev_code(tok);
         }
     }
-    sig.lang == Some(AstLang::Rust) && sig.signature_known && sig.is_free_fn && !sig.is_method
-        && prev.is_some_and(|p| ctx.text(p) == ".") && next_paren
+    if prev.is_some_and(|p| ctx.text(p) == ".") && next_paren { MacroRule::Free } else { MacroRule::None }
 }
 /// Returns true when `node` is the identifier being bound by a local declaration/parameter pattern.
 pub(super) fn is_local_binding_decl(ctx: &Ctx<'_>, node: Node<'_>) -> bool {

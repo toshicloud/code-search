@@ -11,7 +11,7 @@ enum PostingMode<'a> {
         prev: Option<u32>,
     },
     Bitmap { bits: &'a [u8], bytes: &'a [u8], pos: usize, doc: usize },
-    Bp128(Box<Bp128FieldCursor<'a>>),
+    Bp128(Bp128FieldCursor<'a>),
     #[default]
     Invalid,
 }
@@ -38,7 +38,7 @@ impl<'a> PostingCursor<'a> {
         }
         if meta & FLAG_BP128 != 0 {
             return match Bp128FieldCursor::new(bytes, high as usize, df) {
-                Some(cursor) => Self { mode: PostingMode::Bp128(Box::new(cursor)), remaining: df },
+                Some(cursor) => Self { mode: PostingMode::Bp128(cursor), remaining: df },
                 None => Self::default(),
             };
         }

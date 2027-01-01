@@ -374,8 +374,8 @@ fn clean_mentions_skip_backing_and_share_reports_across_mounts() {
 
     let files = BTreeMap::from([
         ("def.rs".into(), "pub fn census_leaf() {}\npub fn solo_leaf() {}\n".to_owned()),
-        ("call.rs".into(), "fn run() { census_leaf(); solo_leaf(); }\n".to_owned()),
-        ("fallback.rs".into(), "fn test() { dbg!(census_leaf()); }\n".to_owned()),
+        ("call.rs".into(), "fn run() { format!(\"{}\", 42); assert_eq!(1, 1); census_leaf(); solo_leaf(); }\n".to_owned()),
+        ("fallback.rs".into(), "fn test() { dbg!(census_leaf()); } /*\n".to_owned()),
         ("dirty.rs".into(), "fn other() { let _f = census_leaf; }\n".to_owned()),
     ]);
     let backing = Arc::new(FlakyBacking { files, fail_caller: AtomicBool::new(false), reads: AtomicUsize::new(0) });
@@ -427,8 +427,8 @@ fn clean_mentions_skip_backing_and_share_reports_across_mounts() {
 fn caller_check_never_caches_transient_external_content_read_failure() {
     let files = BTreeMap::from([
         ("src/def.rs".to_owned(), "pub fn flaky_target() {}\n".to_owned()),
-        // A macro forces source verification; clean records never consult the backing.
-        ("src/caller.rs".to_owned(), "fn run() { flaky_target(); dbg!(); }\n".to_owned()),
+        // A parse error forces source verification; clean records never consult the backing.
+        ("src/caller.rs".to_owned(), "fn run() { flaky_target(); dbg!(); } /*\n".to_owned()),
     ]);
     let backing = Arc::new(FlakyBacking { files: files.clone(), fail_caller: AtomicBool::new(false), reads: AtomicUsize::new(0) });
     let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
@@ -479,4 +479,32 @@ fn caller_check_never_caches_transient_external_content_read_failure() {
     let cached = index.caller_check("src/def.rs", &symbol, &reported, |_| true);
     assert_eq!(cached, recovered);
     assert_eq!(index.caller_check_cache_stats(), (1, 2));
+}
+
+const PROBE: &str = r#"fn macro_probe_42071() { format!("{}", 42); target(); assert_eq!(1, 1); }"#;
+static PROBE_PARSES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn count_probe_parse(content: &str) {
+    if content == PROBE { PROBE_PARSES.fetch_add(1, Ordering::Relaxed); }
+}
+
+#[test]
+fn macro_file_uses_neither_backing_nor_scan_parser() {
+    let backing = Arc::new(FlakyBacking {
+        files: BTreeMap::from([
+            ("def.rs".into(), "fn target() {}".to_owned()),
+            ("probe.rs".into(), PROBE.to_owned()),
+        ]),
+        fail_caller: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
+    });
+    let store = BackingStore { shards: InMemoryShardStore::new(), backing: backing.clone() };
+    let mut index = CodeSearchIndex::new();
+    for (path, text) in &backing.files { assert!(index.upsert_file(path, text)); }
+    assert!(index.seal_to_shard_in(&store, "probe", Some("repo")));
+    let report = index.caller_check_all("def.rs", &index.symbols_in("def.rs")[0], &super::SymbolGraph::default());
+    assert_eq!(report.total_open_sites, 1);
+    assert_eq!(report.frontier[0].path, "probe.rs");
+    assert_eq!(backing.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(PROBE_PARSES.load(Ordering::Relaxed), 0);
 }

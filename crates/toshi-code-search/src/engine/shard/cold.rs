@@ -6,7 +6,8 @@ mod runs;
 #[cfg(test)]
 mod tests;
 
-use std::io;
+use std::io::{self, BufReader, Read};
+use super::super::caller_check::facts::Dictionary;
 use std::sync::Arc;
 
 use super::super::{CodeSearchIndex, CompressedContent, PrecomputedTrigrams, PreparedDoc, overlay};
@@ -22,6 +23,7 @@ pub struct ColdShardBuilder {
     files: Vec<(String, [u8; 32])>,
     records: write::DocSections,
     mentions: Spill,
+    dictionary: Dictionary,
     mention_lengths: Vec<u32>,
     graph: graph::GraphSpill,
     fields: Runs<Field>,
@@ -43,6 +45,7 @@ impl ColdShardBuilder {
             records: write::DocSections::external(),
             mentions,
             mention_lengths: Vec::new(),
+            dictionary: Dictionary::default(),
             graph,
             fields: Runs::new(budget / 2),
             stats: [(0, 0); FIELD_COUNT],
@@ -88,6 +91,7 @@ impl ColdShardBuilder {
         self.records.append(&input).map_err(io::Error::other)?;
         let lengths = input.field_lens;
         let blob = write::mention_blob(&doc.path, &doc.mentions);
+        self.dictionary.collect((blob, None)).map_err(io::Error::other)?;
         self.mentions.append(blob)?;
         self.mention_lengths
             .push(u32::try_from(blob.len()).map_err(io::Error::other)?);
@@ -128,19 +132,24 @@ impl ColdShardBuilder {
         self.fields.flush(store)?;
         self.trigrams.flush(store)?;
 
-        // Keep only the v13 offset table resident; emit the scratch body
-        // directly after it without materializing the concatenated blobs.
-        let mut offsets = Vec::with_capacity((count + 1) * 4);
-        let mut end = 0u32;
-        offsets.extend_from_slice(&end.to_le_bytes());
+        // Replay one blob at a time after the sorted dictionary ids are final.
+        let table = self.dictionary.assign().map_err(io::Error::other)?;
+        let mut input = BufReader::new(self.mentions.finish(store)?);
+        let mut body = Spill::new(store)?;
+        let mut offsets = vec![0; 4];
+        let (mut raw, mut encoded) = (Vec::new(), Vec::new());
         for len in self.mention_lengths {
-            end = end
-                .checked_add(len)
-                .ok_or_else(|| io::Error::other("mentions past u32"))?;
-            offsets.extend_from_slice(&end.to_le_bytes());
+            raw.resize(len as usize, 0);
+            input.read_exact(&mut raw)?;
+            encoded.clear();
+            self.dictionary.append((&raw, None), &mut encoded).map_err(io::Error::other)?;
+            body.append(&encoded)?;
+            offsets.extend_from_slice(&u32::try_from(body.len).map_err(io::Error::other)?.to_le_bytes());
         }
+        drop(self.dictionary);
         let mut mentions = write::Section::from(offsets);
-        mentions.push(self.mentions.part(store)?);
+        mentions.push(body.part(store)?);
+        mentions.push(write::Part::Bytes(table));
 
         // Release the path list and graph dictionary before merging postings.
         let paths = write::strings_section(self.files.iter().map(|(path, _)| path.as_str()))

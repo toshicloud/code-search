@@ -1,5 +1,8 @@
-//! A file-local string pool followed by signatures and source-ordered mentions.
-//! Pool ids are one-based byte offsets. No native structs or pointers on disk.
+//! Parse blobs use local byte offsets. Shards remap them to one-based
+//! dictionary ids, retaining a delta-coded membership list before the facts.
+mod shared;
+pub(in crate::engine) use shared::{Dictionary, Source};
+use crate::engine::shard::ImmutableShard;
 use super::super::ast::IndexedSymbol;
 use super::super::shard::{push_varint, read_varint};
 use super::*;
@@ -7,7 +10,6 @@ use set_aside::CallFacts;
 
 const CLEAN: u8 = 1;
 const ERROR: u8 = 2;
-const MACRO: u8 = 4;
 pub(in crate::engine) const SFC: u8 = 8;
 
 const MEMBER: u32 = 1;
@@ -24,6 +26,7 @@ const TEST: u32 = 1024;
 const QUALIFIED: u32 = 2048;
 const ARGS: u32 = 4096;
 const ENCLOSING: u32 = 8192;
+const IN_MACRO: u32 = 16384;
 
 #[derive(Default)]
 struct Pool {
@@ -84,6 +87,7 @@ pub(in crate::engine) fn extract(
         visible: bool,
         rewritten: bool,
         import: bool,
+        in_macro: bool,
         name_id: Option<usize>,
         implicit_name: Option<String>,
     }
@@ -94,10 +98,8 @@ pub(in crate::engine) fn extract(
     'walk: loop {
         let node = cursor.node();
         let kind = node.kind();
-        if MACRO_KINDS.contains(&kind) {
-            return vec![MACRO];
-        }
         let outer = stack.last();
+        let in_macro = outer.is_some_and(|a| a.in_macro);
         let parent = outer.map(|a| a.node);
         let scope = scopes.enter(
             ctx,
@@ -179,7 +181,14 @@ pub(in crate::engine) fn extract(
             if scopes.local(ctx, node) {
                 flags |= LOCAL;
             }
-            let facts = if flags & (IMPORT | DEF) == 0 {
+            let facts = if in_macro {
+                // In token trees CALL means a reported token call, and the two
+                // access bits select the signature-dependent transcriber rule.
+                flags &= !(CALL | MEMBER | PATH);
+                flags |= IN_MACRO | set_aside::macro_rule(ctx, node) as u32;
+                if is_token_call(node) { flags |= CALL; }
+                CallFacts::default()
+            } else if flags & (IMPORT | DEF) == 0 {
                 if rewritten {
                     CallFacts::rewritten()
                 } else {
@@ -231,6 +240,7 @@ pub(in crate::engine) fn extract(
             test,
             visible,
             rewritten,
+            in_macro: in_macro || MACRO_KINDS.contains(&kind),
             import: import || IMPORT_KINDS.contains(&kind),
             name_id,
             implicit_name,
@@ -283,10 +293,7 @@ impl<'a> Reader<'a> {
         Some(bytes)
     }
 
-    fn name(&mut self, pool: &'a [u8]) -> Option<&'a str> {
-        Self::resolve(pool, self.word()? as u32)
-    }
-
+    #[cfg(test)]
     fn resolve(pool: &'a [u8], id: u32) -> Option<&'a str> {
         let at = (id as usize).checked_sub(1)?;
         std::str::from_utf8(Reader(pool.get(at..)?).slice()?).ok()
@@ -340,12 +347,12 @@ impl<'a> File<'a> {
         })
     }
 
-    pub(super) fn pool_contains_any(self, names: &HashSet<String>) -> bool {
-        let mut pool = Reader(self.pool);
-        while let Some(bytes) = pool.slice() {
-            if std::str::from_utf8(bytes).is_ok_and(|name| names.contains(name)) {
-                return true;
-            }
+    pub(super) fn contains_any(self, ids: &[u32]) -> bool {
+        let mut r = Reader(self.pool);
+        let mut id = 0;
+        while let Some(delta) = r.word() {
+            id += delta as u32;
+            if ids.contains(&id) { return true; }
         }
         false
     }
@@ -353,11 +360,11 @@ impl<'a> File<'a> {
     fn signatures(
         self,
         lang: AstLang,
-        mut visit: impl FnMut(&str, usize, usize, [TargetSig; 2]),
+        mut visit: impl FnMut(u32, usize, usize, [TargetSig; 2]),
     ) -> Option<()> {
         let mut r = self.signatures;
         while !r.0.is_empty() {
-            let name = r.name(self.pool)?;
+            let name = r.word()? as u32;
             let line = r.word()?;
             let end = line.checked_add(r.word()?)?;
             if line == 0 || end > MAX_PARSE_BYTES + 1 {
@@ -372,11 +379,12 @@ impl<'a> File<'a> {
         self,
         lang: AstLang,
         symbol: &SymbolDef,
+        target: u32,
         container: Option<&str>,
     ) -> TargetSig {
         let mut found = None;
         self.signatures(lang, |name, line, end, sigs| {
-            if name == symbol.name && line == symbol.start_line && end == symbol.end_line {
+            if name == target && line == symbol.start_line && end == symbol.end_line {
                 found = Some(if found.is_none() {
                     sigs[usize::from(container.is_some())]
                 } else {
@@ -387,22 +395,12 @@ impl<'a> File<'a> {
         found.unwrap_or_default()
     }
 
-    fn visit(self, visit: impl FnMut(Site<'a>)) -> Option<()> {
+    fn visit(self, visit: impl FnMut(Site)) -> Option<()> {
         self.visit_ids(|_| true, visit)
     }
 
-    fn visit_targets(self, targets: &[&str], visit: impl FnMut(Site<'a>)) -> Option<()> {
-        // IDs are offsets, not ordinals. Compare bytes once per distinct spelling.
-        let mut pool = Reader(self.pool);
-        let mut ids = Vec::new();
-        while !pool.0.is_empty() {
-            let id = (self.pool.len() - pool.0.len() + 1) as u32;
-            let name = pool.slice()?;
-            if targets.iter().any(|t| t.as_bytes() == name) {
-                ids.push(id);
-            }
-        }
-        match ids.as_slice() {
+    fn visit_targets(self, ids: &[u32], visit: impl FnMut(Site)) -> Option<()> {
+        match ids {
             [] => Some(()),
             [only] => self.visit_ids(|id| id == *only, visit),
             _ => self.visit_ids(|id| ids.contains(&id), visit),
@@ -412,7 +410,7 @@ impl<'a> File<'a> {
     fn visit_ids(
         self,
         matches: impl Fn(u32) -> bool,
-        mut visit: impl FnMut(Site<'a>),
+        mut visit: impl FnMut(Site),
     ) -> Option<()> {
         let mut r = self.sites;
         let (mut byte, mut line) = (0usize, 0usize);
@@ -421,7 +419,7 @@ impl<'a> File<'a> {
             byte = byte.checked_add(r.word()?)?;
             line = line.checked_add(r.word()?)?;
             let flags = r.word()? as u32;
-            if flags >= 2 * ENCLOSING || flags & 3 == 3 || line == 0 {
+            if flags >= 2 * IN_MACRO || (flags & IN_MACRO == 0 && flags & 3 == 3) || line == 0 {
                 return None;
             }
             if !matches(name_id) {
@@ -431,9 +429,9 @@ impl<'a> File<'a> {
                 }
                 continue;
             }
-            let name = Reader::resolve(self.pool, name_id)?;
+            let name = name_id;
             let qualifier = if flags & QUALIFIED != 0 {
-                Some(r.name(self.pool)?)
+                Some(r.word()? as u32)
             } else {
                 None
             };
@@ -461,7 +459,8 @@ impl<'a> File<'a> {
         self,
         lang: AstLang,
         path: &str,
-        targets: &[&str],
+        targets: &[u32],
+        shard: &ImmutableShard,
         group: &[Census<'_>],
         reports: &mut [FileScan],
     ) {
@@ -470,7 +469,7 @@ impl<'a> File<'a> {
             let open = open.get_or_insert_with(|| vec![BTreeMap::new(); group.len()]);
             for ((c, sites), report) in group.iter().zip(open).zip(&mut *reports) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = sites.entry(site.line) {
-                    match site.classify(c, lang, path) {
+                    match site.classify(c, lang, path, shard) {
                         MentionStatus::Accounted => {}
                         MentionStatus::SetAside => report.set_aside_count += 1,
                         MentionStatus::Open(reason) => {
@@ -489,34 +488,27 @@ impl<'a> File<'a> {
     }
 }
 
-pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize) -> bool {
-    if matches!(bytes, [] | [ERROR] | [MACRO] | [SFC]) {
-        return true;
+pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize, lengths: &[usize]) -> bool {
+    if matches!(bytes, [] | [ERROR] | [SFC]) { return true; }
+    let Some(file) = File::open(bytes) else { return false; };
+    let mut ids = Reader(file.pool);
+    let mut last = 0usize;
+    let mut members = Vec::new();
+    while !ids.0.is_empty() {
+        let Some(delta) = ids.word() else { return false };
+        if delta == 0 || delta > lengths.len() - last { return false; }
+        last += delta;
+        members.push(last as u32);
     }
-    let Some(file) = File::open(bytes) else {
-        return false;
-    };
-    let mut strings = Reader(file.pool);
-    while !strings.0.is_empty() {
-        if strings
-            .slice()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .is_none()
-        {
-            return false;
-        }
-    }
+    let has = |id| members.binary_search(&id).is_ok();
     let mut valid = file.symbols <= MAX_PARSE_BYTES;
-    let sigs = file.signatures(AstLang::Rust, |_, _, end, _| {
-        valid &= end <= lines.saturating_add(1)
+    let sigs = file.signatures(AstLang::Rust, |id, _, end, _| {
+        valid &= has(id) && end <= lines.saturating_add(1)
     });
     let sites = file.visit(|site| {
-        valid &= site
-            .byte
-            .checked_add(site.name.len())
-            .is_some_and(|end| end <= len)
-            && site.line <= lines
-            && site.argc.is_none_or(|n| n <= len);
+        valid &= has(site.name) && site.qualifier.is_none_or(has)
+            && site.byte.checked_add(lengths[site.name as usize - 1]).is_some_and(|end| end <= len)
+            && site.line <= lines && site.argc.is_none_or(|n| n <= len);
     });
     valid && sigs.is_some() && sites.is_some()
 }
@@ -525,23 +517,34 @@ pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize) -> bool {
 #[path = "facts_tests.rs"]
 mod tests;
 
-struct Site<'a> {
-    name: &'a str,
+struct Site {
+    name: u32,
     line: usize,
     byte: usize,
     flags: u32,
-    qualifier: Option<&'a str>,
+    qualifier: Option<u32>,
     argc: Option<usize>,
 }
 
-impl Site<'_> {
-    fn classify(&self, c: &Census<'_>, lang: AstLang, path: &str) -> MentionStatus {
+impl Site {
+    fn classify(&self, c: &Census<'_>, lang: AstLang, path: &str, shard: &ImmutableShard) -> MentionStatus {
         let flags = self.flags;
         if flags & (IMPORT | DEF) != 0
             || (flags & LOCAL != 0 && c.symbol.kind == SymbolKind::Function)
             || (path == c.path && (c.symbol.start_line..=c.symbol.end_line).contains(&self.line))
         {
             return MentionStatus::Accounted;
+        }
+        if flags & IN_MACRO != 0 {
+            if flags & CALL != 0 && c.reported.contains(&(path, self.line)) {
+                return MentionStatus::Accounted;
+            }
+            use set_aside::MacroRule;
+            let rule = [MacroRule::None, MacroRule::Always, MacroRule::Known, MacroRule::Free][(flags & 3) as usize];
+            if rule.rejects(c.target_sig.get_or_init(|| c.sig_slot.wait())) {
+                return MentionStatus::SetAside;
+            }
+            return MentionStatus::Open(FrontierReason::MacroOrUnparsed);
         }
         let access = match flags & 3 {
             MEMBER => Access::Member(None),
@@ -556,7 +559,7 @@ impl Site<'_> {
         };
         let receiver = self
             .qualifier
-            .and_then(|q| c.resolve_receiver(path, q, self.line));
+            .and_then(|q| c.resolve_receiver(path, &shard.mention_name(q)?, self.line));
         let call = flags & CALL != 0;
         c.classify_access(
             path,

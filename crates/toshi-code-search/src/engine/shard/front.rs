@@ -8,7 +8,7 @@ fn common(a: &str, b: &str) -> usize {
     a.floor_char_boundary(a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count())
 }
 
-pub(super) fn terms_section(strings: &[&str]) -> Result<Vec<u8>, &'static str> {
+pub(in crate::engine) fn terms_section(strings: &[&str]) -> Result<Vec<u8>, &'static str> {
     let count = to_u32(strings.len(), "too many strings")?;
     let mut out = vec![0; 4 + 4 * strings.len().div_ceil(RESTART)];
     out[..4].copy_from_slice(&count.to_le_bytes());
@@ -79,6 +79,15 @@ impl StringTable {
 
     fn offset(bytes: &[u8], block: usize) -> Option<usize> {
         Some(u32_at(bytes, 4 + 4 * block)? as usize)
+    }
+
+    pub(super) fn lengths(&self, data: &[u8]) -> Option<Vec<usize>> {
+        let bytes = slice_at(data, self.start, self.len)?;
+        let mut pos = 4 + 4 * self.count.div_ceil(RESTART);
+        (0..self.count).map(|id| {
+            let (prefix, tail) = entry(bytes, &mut pos, id)?;
+            Some(prefix + tail.len())
+        }).collect()
     }
 
     pub(super) fn count(&self) -> usize {

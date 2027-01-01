@@ -16,6 +16,9 @@ pub(super) fn encode(
         List::Docs(ids) => (ids.len(), (ids[0], 1)),
         List::Field(pairs) => (pairs.len(), pairs[0]),
     };
+    if matches!(list, List::Docs(_)) && docs >= 128 && df > docs / 2 && df <= META_DF_MASK as usize {
+        return Ok(FLAG_OMITTED_ALL | df as u64);
+    }
     if df == 1 {
         return Ok(META_INLINE | (u64::from(singleton.0) << 32) | u64::from(singleton.1));
     }

@@ -304,7 +304,7 @@ pub(super) fn census_with_hashes<'d>(
             let tree = lang.filter(|_| facts.is_none()).and_then(|l| parser.parse(l, doc.text?, doc.sha256));
             for c in group.iter().filter(|c| c.path == path && c.symbol.kind == SymbolKind::Function) {
                 let sig = if let Some((lang, facts)) = lang.zip(facts) {
-                    facts.signature(lang, c.symbol, c.container)
+                    facts.signature(lang, c.symbol, doc.target_id(&c.symbol.name), c.container)
                 } else { lang.zip(tree.as_ref()).map_or_else(TargetSig::default, |(lang, tree)| {
                     let ctx = Ctx { src: doc.text.unwrap().as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };
                     set_aside::signature(ctx, tree, c.symbol, c.container)
@@ -373,6 +373,8 @@ impl ScanParser {
                 self.inner.set_language(&lang.grammar()).ok()?;
                 self.last_lang = Some(lang);
             }
+            #[cfg(test)]
+            census_tests::count_probe_parse(content);
             self.inner.parse(content, None)
         };
         if self.ephemeral { parse() } else { parse_cache::parse_cached_with_hash(lang, content, precomputed_sha256, parse) }
@@ -497,7 +499,8 @@ impl Census<'_> {
         }
         let lang = AstLang::from_path(doc_path);
         if let Some((lang, facts)) = lang.filter(|_| doc.raw_len <= MAX_PARSE_BYTES).zip(doc.facts()) {
-            facts.scan(lang, doc_path, &targets, group, &mut reports);
+            let ids = targets.iter().map(|n| doc.target_id(n)).filter(|&id| id != 0).collect::<Vec<_>>();
+            facts.scan(lang, doc_path, &ids, doc.shared.unwrap().0, group, &mut reports);
             return reports;
         }
         let content = doc.text.expect("fallback has verified content");
