@@ -4,10 +4,11 @@ use std::io::{self, BufReader, Read, Write};
 
 use super::super::write::{Part, Section};
 use super::super::{
-    GRAPH_HEADER_LEN, GRAPH_PARTS, ROW_STRIDE, front, graph_write as wire, push_varint,
+    ROW_STRIDE, front, graph_blocks, graph_write as wire, push_varint,
 };
 use super::runs::{Encoder, Merge, Row, Runs, Spill, varint, word};
-use crate::engine::graph::{CallGraph, SymId, SymPool};
+use crate::engine::graph::{SymId, SymPool};
+use crate::engine::ast_arena::CompactAstAnalysis;
 use crate::shard_store::IndexShardStore;
 
 pub(super) struct GraphSpill {
@@ -36,76 +37,45 @@ impl GraphSpill {
         })
     }
 
-    pub fn push(&mut self, local: &CallGraph, path: &str) -> io::Result<()> {
+    pub fn push(&mut self, analysis: Option<&CompactAstAnalysis>, path: &str) -> io::Result<()> {
         let out = &mut self.records.out;
-        let Some(file) = local.file_entry(path) else {
+        let Some(file) = analysis.filter(|file| !file.is_empty()) else {
             return varint(out, 0);
         };
-        // Map each local string just once, including resolved alias/module
-        // spellings which may occur only in the inverse index.
-        let mut ids = Vec::with_capacity(local.pool().count() + 1);
-        ids.push(0);
-        for id in 1..=narrow(local.pool().count())? {
-            let text = local.pool().resolve_u32(id).expect("local pool id");
-            ids.push(self.pool.intern(text).get());
-        }
-        let id = |s: SymId| ids[s.get() as usize];
-        let opt = |s: Option<SymId>| s.map_or(0, id);
+        let pool = &mut self.pool;
+        let opt = |s: Option<SymId>| s.map_or(0, SymId::get);
         varint(out, narrow(file.symbols.len() + 1)?)?;
-        for s in &file.symbols {
-            words(
-                out,
-                [
-                    id(s.name),
-                    opt(s.container),
-                    wire::symbol_flags(s.kind, s.is_test),
-                    s.start_line,
-                    s.end_line,
-                ],
-            )?;
+        for symbol in &file.symbols {
+            let s = pool.compact_arena_symbol(file, symbol);
+            words(out, [
+                s.name.get(), opt(s.container), wire::symbol_flags(s.kind, s.is_test),
+                s.start_line, s.end_line,
+            ])?;
         }
         varint(out, narrow(file.imports.len())?)?;
-        for i in &file.imports {
-            words(
-                out,
-                [
-                    id(i.local_name),
-                    id(i.imported_name),
-                    id(i.module_path),
-                    i.line,
-                    i.is_reexport.into(),
-                ],
-            )?;
+        for import in &file.imports {
+            let i = pool.compact_arena_import(file, import);
+            words(out, [
+                i.local_name.get(), i.imported_name.get(), i.module_path.get(),
+                i.line, i.is_reexport.into(),
+            ])?;
         }
         varint(out, narrow(file.refs.len())?)?;
-        for r in &file.refs {
-            words(
-                out,
-                [
-                    id(r.target_name),
-                    opt(r.receiver),
-                    r.enclosing_idx.wrapping_add(1),
-                    r.line_and_flags,
-                ],
-            )?;
+        for site in &file.refs {
+            let r = pool.compact_arena_ref(file, site);
+            words(out, [
+                r.target_name.get(), opt(r.receiver), r.enclosing_idx.wrapping_add(1), r.line_and_flags,
+            ])?;
         }
-        for (name, sites) in local.refs_by_name_iter() {
-            words(out, [id(name), narrow(sites.len())?])?;
-            for site in sites {
-                words(
-                    out,
-                    [
-                        site.ref_idx,
-                        opt(site.receiver),
-                        opt(site.import_module_path),
-                    ],
-                )?;
-            }
-        }
+        // The inverse index is sorted on replay. Emit sites directly, including
+        // alias keys, instead of building three temporary maps per document.
+        pool.visit_arena_sites(path, file, |name, idx, receiver, module| {
+            words(out, [name.get(), idx, opt(receiver), opt(module)])
+        })?;
         varint(out, 0)?;
-        for (name, exports) in local.reexports_by_name_iter() {
-            for &(_, imp) in exports {
-                words(out, [id(name), imp])?;
+        for (idx, import) in file.imports.iter().enumerate().filter(|(_, i)| i.is_reexport) {
+            if let Some(key) = pool.reexport_key(file.str(import.imported_name)) {
+                words(out, [key.get(), narrow(idx)?])?;
             }
         }
         varint(out, 0)
@@ -124,6 +94,7 @@ impl GraphSpill {
     pub fn encode(self, store: &dyn IndexShardStore, docs: usize, order: Vec<u32>) -> io::Result<Section> {
         let (offsets, dictionary, ids) = dictionary(store, self.pool, order)?;
         let mut input = BufReader::new(self.records.finish(store)?);
+        let mut ref_counts = Vec::with_capacity(docs * 4);
         let mut present = vec![0u8; docs.div_ceil(8)];
         let mut files = [
             Stream::new(store)?,
@@ -141,6 +112,7 @@ impl GraphSpill {
                 stream.offset()?;
             }
             if count == 0 {
+                ref_counts.extend_from_slice(&0u32.to_le_bytes());
                 continue;
             }
             present[doc / 8] |= 1 << (doc % 8);
@@ -190,6 +162,7 @@ impl GraphSpill {
             )
             .map_err(io::Error::other)?;
             files[2].data.append(&buf)?;
+            ref_counts.extend_from_slice(&narrow(refs.len())?.to_le_bytes());
 
             loop {
                 let name = word(&mut input)?;
@@ -197,16 +170,8 @@ impl GraphSpill {
                     break;
                 }
                 let name = ids[name as usize];
-                for _ in 0..word(&mut input)? {
-                    let [idx, recv, module] = read(&mut input)?;
-                    rows.push(
-                        store,
-                        Named(
-                            SITES,
-                            (name, doc, idx, [ids[recv as usize], ids[module as usize]]),
-                        ),
-                    )?;
-                }
+                let [idx, recv, module] = read(&mut input)?;
+                rows.push(store, Named(SITES, (name, doc, idx, [ids[recv as usize], ids[module as usize]])))?;
             }
             loop {
                 let name = word(&mut input)?;
@@ -225,35 +190,20 @@ impl GraphSpill {
         drop(ids);
         rows.flush(store)?;
         let mut parts = vec![dictionary, Part::Bytes(present)];
-        for mut file in files {
+        let [symbols, imports, mut refs] = files;
+        for mut file in [symbols, imports] {
             file.offset()?;
             file.finish(store, &mut parts)?;
         }
+        refs.offset()?;
+        let ref_frames = refs.compress(store, &mut parts, graph_blocks::DOCS, ref_counts)?;
         let mut merge = rows.merge(store)?;
-        for kind in [DEFS, SITES, EXPORTS] {
-            by_name(store, &mut merge, kind)?.finish(store, &mut parts)?;
-        }
-        debug_assert_eq!(parts.len(), GRAPH_PARTS);
-        let mut header = Vec::with_capacity(GRAPH_HEADER_LEN);
-        let mut offset = GRAPH_HEADER_LEN as u64;
-        for (i, part) in parts.iter().enumerate() {
-            let mut len = match part {
-                Part::Bytes(bytes) => bytes.len(),
-                Part::Scratch(_, len) => *len,
-            } as u64;
-            if i == 0 {
-                len += offsets.len() as u64;
-            }
-            header.extend_from_slice(&offset.to_le_bytes());
-            header.extend_from_slice(&len.to_le_bytes());
-            offset += len;
-        }
-        let mut section = Section::from(header);
-        section.push(Part::Bytes(offsets));
-        for part in parts {
-            section.push(part);
-        }
-        Ok(section)
+        by_name(store, &mut merge, DEFS)?.finish(store, &mut parts)?;
+        let sites = by_name(store, &mut merge, SITES)?;
+        let site_frames = sites.compress(store, &mut parts, graph_blocks::GROUPS, Vec::new())?;
+        by_name(store, &mut merge, EXPORTS)?.finish(store, &mut parts)?;
+        parts.extend([ref_frames, site_frames]);
+        Ok(graph_blocks::section(offsets, parts))
     }
 }
 
@@ -303,6 +253,18 @@ impl Stream {
 
     fn offset(&mut self) -> io::Result<()> {
         self.index.append(&narrow(self.data.len)?.to_le_bytes())
+    }
+
+    fn compress(self, store: &dyn IndexShardStore, parts: &mut Vec<Part>, stride: usize, counts: Vec<u8>) -> io::Result<Part> {
+        let mut index = Vec::with_capacity(self.index.len + counts.len());
+        self.index.finish(store)?.read_to_end(&mut index)?;
+        let mut frames = Spill::new(store)?;
+        let len = self.data.len;
+        let raw = self.data.finish(store)?;
+        let directory = graph_blocks::encode(&index, stride, len, raw, &mut frames)?;
+        index.extend(counts);
+        parts.extend([Part::Bytes(index), Part::Bytes(directory)]);
+        frames.part(store)
     }
 
     fn finish(self, store: &dyn IndexShardStore, parts: &mut Vec<Part>) -> io::Result<()> {

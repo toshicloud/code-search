@@ -300,7 +300,7 @@ pub(super) fn graph_section<'a>(
     graph: &ShardGraphInput<'a>,
     base_of: &HashMap<u32, u32>,
     doc_count: usize,
-) -> Result<(Vec<u8>, Vec<&'a str>), &'static str> {
+) -> Result<(write::Section, Vec<&'a str>), &'static str> {
     let mut by_base: Vec<Option<&ShardGraphFileInput<'_>>> = vec![None; doc_count];
     for file in &graph.files {
         let base = *base_of.get(&file.doc_id).ok_or("graph names no doc")? as usize;
@@ -311,6 +311,7 @@ pub(super) fn graph_section<'a>(
     let pool = Pool::collect(graph)?;
     let mut has_graph = vec![0u8; doc_count.div_ceil(8)];
     let [mut sym_offsets, mut imp_offsets, mut ref_offsets] = [0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()];
+    let mut ref_counts = Vec::with_capacity(doc_count * 4);
     let (mut syms, mut imps, mut refs) = (Vec::new(), Vec::new(), Vec::new());
     for (base, file) in by_base.iter().enumerate() {
         if let Some(file) = file {
@@ -327,6 +328,7 @@ pub(super) fn graph_section<'a>(
         }
         put(&mut sym_offsets, to_u32(syms.len(), "too many graph symbols")?);
         put(&mut imp_offsets, to_u32(imps.len(), "too many graph imports")?);
+        put(&mut ref_counts, to_u32(file.map_or(0, |f| f.ref_count()), "too many references")?);
         put(&mut ref_offsets, to_u32(refs.len(), "too many graph refs")?);
     }
 
@@ -365,6 +367,13 @@ pub(super) fn graph_section<'a>(
     let (sites_index, sites) = by_name(sites, write_site, packed_sites)?;
     let (reexports_index, reexports) = by_name(reexports, pair, |_, _| Ok(false))?;
 
+    let mut ref_frames = Vec::new();
+    let mut site_frames = Vec::new();
+    let refs = graph_blocks::encode(&ref_offsets, graph_blocks::DOCS, refs.len(), refs.as_slice(), &mut ref_frames)
+        .map_err(|_| "invalid graph refs")?;
+    let sites = graph_blocks::encode(&sites_index, graph_blocks::GROUPS, sites.len(), sites.as_slice(), &mut site_frames)
+        .map_err(|_| "invalid graph sites")?;
+    ref_offsets.extend(ref_counts);
     let parts: [Vec<u8>; GRAPH_PARTS] = [
         terms_section(&pool.strings)?,
         has_graph,
@@ -380,16 +389,11 @@ pub(super) fn graph_section<'a>(
         sites,
         reexports_index,
         reexports,
+        ref_frames,
+        site_frames,
     ];
-    let mut out = vec![0u8; GRAPH_HEADER_LEN];
-    out.reserve(parts.iter().map(Vec::len).sum());
-    for (at, part) in parts.iter().enumerate() {
-        let offset = out.len() as u64;
-        out[at * 16..at * 16 + 8].copy_from_slice(&offset.to_le_bytes());
-        out[at * 16 + 8..at * 16 + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
-        out.extend_from_slice(part);
-    }
-    Ok((out, pool.strings))
+    let parts = parts.into_iter().map(write::Part::Bytes).collect();
+    Ok((graph_blocks::section(Vec::new(), parts), pool.strings))
 }
 
 pub(super) fn symbol_flags(kind: SymbolKind, is_test: bool) -> u32 {

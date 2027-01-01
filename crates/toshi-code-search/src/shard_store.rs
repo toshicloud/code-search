@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seal_stream_preserves_v15_bytes_and_length() {
+    fn seal_stream_preserves_v16_bytes_and_length() {
         use crate::engine::CodeSearchIndex;
         let mut index = CodeSearchIndex::new();
         for (path, text) in [
@@ -242,7 +242,7 @@ mod tests {
         let store = InMemoryShardStore::new();
         assert!(index.seal_to_shard(&store, "original"));
         let original = store.load_shard("original").unwrap();
-        assert_eq!(crate::sha256::sha256_hex(original.as_ref().as_ref()), "49ec59c12cf61035536d6887b8e7975020c18b1a0ea8f34aaef05401a21b3af6");
+        assert_eq!(crate::sha256::sha256_hex(original.as_ref().as_ref()), "f5a3e35c4214e65756865cc9f004882fc23dda8d8fac78456185db623c154eae");
         assert!(index.seal_to_shard(&store, "reseal"));
         let resealed = store.load_shard("reseal").unwrap();
         assert_eq!(original.as_ref().as_ref(), resealed.as_ref().as_ref());

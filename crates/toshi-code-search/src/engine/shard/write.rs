@@ -136,7 +136,7 @@ pub(crate) fn encode_shard<'a>(
     let (docs, symbols, content) = records.finish()?;
     let mentions = mentions_section(&order, facts, graph_names)?;
     let sections = [paths.into(), docs.into(), symbols.into(), content.into(), terms.into(),
-        fields.into(), graph.into(), trigrams.into(), compiler_edges.into(), mentions];
+        fields.into(), graph, trigrams.into(), compiler_edges.into(), mentions];
     Ok(EncodedShard::new(order.len() as u32, sections))
 }
 
@@ -183,11 +183,9 @@ fn mentions_section<'a>(
         let source = mention_source(bytes, prior, &mut cache);
         encoded.clear();
         let bloom = dictionary.append(source, &mut encoded)?;
-        if let Some(frame) = encoder.push(&encoded, bloom)? {
-            body.extend_from_slice(&frame);
-        }
+        encoder.push(&encoded, bloom, &mut body).map_err(|_| "invalid mention block")?;
     }
-    Ok(encoder.finish(Part::Bytes(body), table))
+    encoder.finish(body, table, |data| Ok(Part::Bytes(data))).map_err(|_| "invalid mention section")
 }
 
 /// A body may interleave small directories and scratch-backed posting streams.
@@ -199,6 +197,7 @@ pub(super) enum Part {
 #[derive(Default)]
 pub(super) struct Section {
     parts: Vec<Part>,
+    cold: std::ops::Range<usize>,
     len: usize,
 }
 
@@ -223,6 +222,32 @@ impl Section {
         self.parts.push(part);
     }
 
+    pub(super) fn push_cold(&mut self, part: Part) {
+        let index = self.parts.len();
+        if self.cold.is_empty() { self.cold.start = index; }
+        self.cold.end = index + 1;
+        self.push(part);
+    }
+
+    // Keep hot bytes off both boundary pages, even with an unaligned section start.
+    fn align_graph(&mut self, start: usize) {
+        let Part::Bytes(header) = &mut self.parts[0] else { unreachable!() };
+        let first = usize_at(header, GP_REF_FRAMES * 16).unwrap();
+        if first == self.len { return; }
+        let pad = (start + first).next_multiple_of(GRAPH_PAGE) - (start + first);
+        for at in [GP_REF_FRAMES, GP_SITE_FRAMES] {
+            let at = at * 16;
+            let offset = usize_at(header, at).unwrap() + pad;
+            header[at..at + 8].copy_from_slice(&(offset as u64).to_le_bytes());
+        }
+        self.parts.insert(self.cold.start, Part::Bytes(vec![0; pad]));
+        self.cold.start += 1;
+        self.cold.end += 1;
+        self.len += pad;
+        let end = start + self.len;
+        self.push_cold(Part::Bytes(vec![0; end.next_multiple_of(GRAPH_PAGE) - end]));
+    }
+
     fn emit(self, mut send: impl FnMut(usize, &[u8]) -> io::Result<()>) -> io::Result<()> {
         for (i, part) in self.parts.into_iter().enumerate() {
             match part {
@@ -243,7 +268,7 @@ impl Section {
 }
 
 /// Stage only encoded bodies, then emit once in directory order. The seal
-/// covers padding and all sections, via block commitments for caller data.
+/// covers padding and all sections, via commitments for graph and caller data.
 pub(crate) struct EncodedShard {
     header: [u8; HEADER_LEN],
     sections: [Section; SECTIONS.len()],
@@ -251,7 +276,7 @@ pub(crate) struct EncodedShard {
 }
 
 impl EncodedShard {
-    pub(super) fn new(count: u32, sections: [Section; SECTIONS.len()]) -> Self {
+    pub(super) fn new(count: u32, mut sections: [Section; SECTIONS.len()]) -> Self {
         let mut header = [0; HEADER_LEN];
         header[..8].copy_from_slice(MAGIC);
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -259,8 +284,9 @@ impl EncodedShard {
         header[16..20].copy_from_slice(&(SECTIONS.len() as u32).to_le_bytes());
         let mut end = HEADER_LEN;
         let (directory, _) = header[HEADER_FIXED_LEN..].as_chunks_mut::<DIR_ENTRY_LEN>();
-        for ((entry, id), body) in directory.iter_mut().zip(SECTIONS).zip(&sections) {
+        for ((entry, id), body) in directory.iter_mut().zip(SECTIONS).zip(&mut sections) {
             let offset = end.next_multiple_of(SECTION_ALIGN);
+            if id == SEC_GRAPH { body.align_graph(offset); }
             entry[..4].copy_from_slice(&id.to_le_bytes());
             entry[4..12].copy_from_slice(&(offset as u64).to_le_bytes());
             entry[12..20].copy_from_slice(&(body.len() as u64).to_le_bytes());
@@ -274,15 +300,15 @@ impl EncodedShard {
         hash.update(self.header);
         out.write_all(&self.header)?;
         let mut end = HEADER_LEN;
-        for (id, body) in SECTIONS.into_iter().zip(self.sections) {
+        for body in self.sections {
             let padding = end.next_multiple_of(SECTION_ALIGN) - end;
             let zeros = &[0; SECTION_ALIGN][..padding];
             out.write_all(zeros)?;
             hash.update(zeros);
             end += padding + body.len();
+            let cold = body.cold.clone();
             body.emit(|part, chunk| {
-                // The middle part holds the blocks committed by the directory.
-                if id != SEC_MENTIONS || part != 1 { hash.update(chunk); }
+                if !cold.contains(&part) { hash.update(chunk); }
                 out.write_all(chunk)
             })?;
         }
@@ -347,6 +373,8 @@ fn trigrams_section(order: &[&ShardDocInput<'_>]) -> Result<Vec<u8>, &'static st
     }
     let mut entries: Vec<_> = lists.into_iter().collect();
     entries.sort_unstable_by_key(|&(key, _)| key);
+    let mut selection = trigram::Selection::default();
+    entries.retain(|(key, ids)| selection.keep(*key, ids.len()));
     let entries_len = entries.len();
     let dir = splits::Directory::new(entries_len, order.len());
     let postings = TRIGRAM_HEADER_LEN + dir.len();

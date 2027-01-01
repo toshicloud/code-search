@@ -17,6 +17,17 @@ pub(super) struct Spill {
     pub len: usize,
 }
 
+impl Write for Spill {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.append(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
 impl Spill {
     pub fn new(store: &dyn IndexShardStore) -> io::Result<Self> {
         let (writer, input) = store

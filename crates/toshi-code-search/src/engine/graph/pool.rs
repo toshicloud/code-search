@@ -250,7 +250,7 @@ impl SymPool {
         }
     }
 
-    pub(super) fn compact_arena_symbol(&mut self, arena: &CompactAstAnalysis, s: &ArenaSymbol) -> CompactSymbol {
+    pub(crate) fn compact_arena_symbol(&mut self, arena: &CompactAstAnalysis, s: &ArenaSymbol) -> CompactSymbol {
         CompactSymbol {
             name: self.intern(arena.str(s.name)),
             kind: s.kind,
@@ -271,7 +271,7 @@ impl SymPool {
         }
     }
 
-    pub(super) fn compact_arena_import(&mut self, arena: &CompactAstAnalysis, i: &ArenaImport) -> CompactImport {
+    pub(crate) fn compact_arena_import(&mut self, arena: &CompactAstAnalysis, i: &ArenaImport) -> CompactImport {
         CompactImport {
             local_name: self.intern(arena.str(i.local_name)),
             imported_name: self.intern(arena.str(i.imported_name)),
@@ -293,7 +293,7 @@ impl SymPool {
         )
     }
 
-    pub(super) fn compact_arena_ref(&mut self, arena: &CompactAstAnalysis, r: &ArenaRef) -> CompactRef {
+    pub(crate) fn compact_arena_ref(&mut self, arena: &CompactAstAnalysis, r: &ArenaRef) -> CompactRef {
         self.pack_ref(
             arena.str(r.target_name),
             arena.opt_str(r.receiver),

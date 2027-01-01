@@ -80,10 +80,8 @@ impl ColdShardBuilder {
         }
         let store = self.store.as_ref();
         let id = self.files.len() as u32;
-        let mut local = super::super::graph::CallGraph::default();
-        doc.attach_graph(&mut local, analysis);
-        self.graph.push(&local, &doc.path)?;
-        drop(local);
+        self.graph.push(analysis.as_ref(), &doc.path)?;
+        doc.attach_analysis(analysis);
         doc.content = CompressedContent::External {
             raw_len: doc.content.raw_len(),
         };
@@ -129,8 +127,12 @@ impl ColdShardBuilder {
     fn encode(mut self) -> io::Result<EncodedShard> {
         let store = self.store.as_ref();
         let count = self.files.len();
-        self.fields.flush(store)?;
-        self.trigrams.flush(store)?;
+        // Sort independent runs in parallel, before allocating the graph merge arena.
+        std::thread::scope(|scope| {
+            let fields = scope.spawn(|| self.fields.flush(store));
+            self.trigrams.flush(store)?;
+            fields.join().map_err(|_| io::Error::other("field sort failed"))?
+        })?;
 
         // Replay one blob at a time after the sorted dictionary ids are final.
         let order = self.graph.name_order();
@@ -145,12 +147,10 @@ impl ColdShardBuilder {
             input.read_exact(&mut raw)?;
             encoded.clear();
             let bloom = self.dictionary.append((&raw, None), &mut encoded).map_err(io::Error::other)?;
-            if let Some(frame) = encoder.push(&encoded, bloom).map_err(io::Error::other)? {
-                body.append(&frame)?;
-            }
+            encoder.push(&encoded, bloom, &mut body)?;
         }
         drop(self.dictionary);
-        let mentions = encoder.finish(body.part(store)?, table);
+        let mentions = encoder.finish(body, table, |spill| spill.part(store))?;
 
         // Release the path list and graph dictionary before merging postings.
         let paths = write::strings_section(self.files.iter().map(|(path, _)| path.as_str()))
@@ -158,8 +158,12 @@ impl ColdShardBuilder {
         drop(self.files);
         let graph = self.graph.encode(store, count, order)?;
         let (docs, symbols, content) = self.records.finish().map_err(io::Error::other)?;
-        let (terms, fields) = merge::fields(store, self.fields.merge(store)?, count, self.stats)?;
-        let trigrams = merge::trigrams(store, self.trigrams.merge(store)?, count, self.unindexed)?;
+        let ((terms, fields), trigrams) = std::thread::scope(|scope| {
+            let fields = scope.spawn(|| merge::fields(store, self.fields.merge(store)?, count, self.stats));
+            let trigrams = merge::trigrams(store, self.trigrams.merge(store)?, count, self.unindexed)?;
+            let fields = fields.join().map_err(|_| io::Error::other("field merge failed"))??;
+            Ok::<_, io::Error>((fields, trigrams))
+        })?;
         Ok(EncodedShard::new(
             count as u32,
             [

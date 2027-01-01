@@ -1,4 +1,4 @@
-//! v15 differential: exercise tiered runs independently of the walk threshold.
+//! v16 differential: exercise tiered runs independently of the walk threshold.
 use super::*;
 use crate::engine::{GraphCaps, prepare_doc_with_sha256_compact};
 use crate::extract_trigram_query;
@@ -90,6 +90,15 @@ fn corpus() -> Arc<Store> {
                 (i + j) % 17
             ));
         }
+        // Cross the graph and mention batch byte threshold, two site blocks,
+        // and both sides of the folded-frequency cut with distinct spellings.
+        text.push_str(&format!("fn process_{i}() {{\n"));
+        for k in 0..32 {
+            text.push_str(&format!("    service.lookup_{:03}(value);\n", (i + k) % 97));
+        }
+        text.push_str("}\n");
+        if i < 16 { text.push_str("// QvZ\n"); }
+        if i < 17 { text.push_str("// RwY\n"); }
         files.insert(format!("workers/job_{i:03}.rs"), text);
     }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -184,7 +193,7 @@ fn tiny_runs_match_live_seal_byte_for_byte_and_query_for_query() {
     let expected = store.load_shard("live").unwrap();
     assert!(
         expected.as_ref().as_ref() == bytes.as_ref().as_ref(),
-        "v15 bytes differ"
+        "v16 bytes differ"
     );
     for query in [
         "dispatch_order",
@@ -199,6 +208,8 @@ fn tiny_runs_match_live_seal_byte_for_byte_and_query_for_query() {
     }
     for (pattern, literal) in [
         ("submitOrder", true),
+        ("QvZ", true),
+        ("RwY", true),
         ("dispatch_order", true),
         ("Token12[0-4]x042", false),
         ("place_order|leaf_value", false),

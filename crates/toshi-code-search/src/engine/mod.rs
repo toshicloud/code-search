@@ -248,16 +248,21 @@ pub(crate) enum PrecomputedTrigrams {
 
 impl IndexedDoc {
     fn attach_graph(&mut self, graph: &mut graph::CallGraph, analysis: Option<CompactAstAnalysis>) {
+        if let Some(analysis) = &analysis {
+            graph.upsert_compact_file(&self.path, analysis);
+        } else if graph::is_ts_config_candidate(&self.path) {
+            let text = (self.content.raw_len() <= graph::MAX_TS_CONFIG_BYTES).then(|| self.content.as_cow());
+            graph.upsert_ts_config(&self.path, text.as_deref());
+        }
+        self.attach_analysis(analysis);
+    }
+
+    fn attach_analysis(&mut self, analysis: Option<CompactAstAnalysis>) {
         if let Some(analysis) = analysis {
-            graph.upsert_compact_file(&self.path, &analysis);
             self.mentions = analysis.mentions;
             self.fallback_symbols = Box::default();
             self.fallback_symbol_is_test = Box::default();
         } else {
-            if graph::is_ts_config_candidate(&self.path) {
-                let text = (self.content.raw_len() <= graph::MAX_TS_CONFIG_BYTES).then(|| self.content.as_cow());
-                graph.upsert_ts_config(&self.path, text.as_deref());
-            }
             self.fallback_symbol_is_test = vec![self.is_test_file; self.fallback_symbols.len()].into_boxed_slice();
         }
     }
