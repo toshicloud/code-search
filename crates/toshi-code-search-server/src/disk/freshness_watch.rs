@@ -13,8 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 #[cfg(target_os = "linux")]
-use std::collections::HashMap;
-#[cfg(target_os = "linux")]
 use std::ffi::CString;
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -119,6 +117,68 @@ impl Drop for ActiveWatchSlot {
 #[repr(align(8))]
 struct AlignedEventBuf([u8; 8192]);
 
+/// Compact sorted mapping from `inotify` watch descriptor `wd` to workspace-relative directory.
+/// Hot event reads binary-search in O(log N); rare inserts/removals keep both `wd` and `rel` unique
+/// without maintaining two separate hash tables.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct WatchMap(Vec<(libc::c_int, Arc<str>)>);
+
+#[cfg(target_os = "linux")]
+impl WatchMap {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn get(&self, wd: libc::c_int) -> Option<&Arc<str>> {
+        self.0
+            .binary_search_by_key(&wd, |(k, _)| *k)
+            .ok()
+            .map(|idx| &self.0[idx].1)
+    }
+
+    fn contains_rel(&self, rel: &str) -> bool {
+        self.0.iter().any(|(_, r)| r.as_ref() == rel)
+    }
+
+    fn insert(&mut self, wd: libc::c_int, rel: Arc<str>) {
+        if let Some(prev_idx) = self
+            .0
+            .iter()
+            .position(|(k, r)| *k != wd && r.as_ref() == rel.as_ref())
+        {
+            self.0.remove(prev_idx);
+        }
+        match self.0.binary_search_by_key(&wd, |(k, _)| *k) {
+            Ok(idx) => self.0[idx].1 = rel,
+            Err(idx) => self.0.insert(idx, (wd, rel)),
+        }
+    }
+
+    #[cfg(test)]
+    fn remove_wd(&mut self, wd: libc::c_int) -> Option<Arc<str>> {
+        self.0.binary_search_by_key(&wd, |(k, _)| *k).ok().map(|i| self.0.remove(i).1)
+    }
+
+    #[cfg(test)]
+    fn remove_rel(&mut self, rel: &str) -> Option<(libc::c_int, Arc<str>)> {
+        self.0.iter().position(|(_, r)| r.as_ref() == rel).map(|i| self.0.remove(i))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+}
+
 /// Linux `inotify`-backed workspace watcher. Dropping it closes the `inotify` fd and releases its
 /// process-wide watcher slot immediately.
 #[cfg(target_os = "linux")]
@@ -126,8 +186,7 @@ struct AlignedEventBuf([u8; 8192]);
 pub(crate) struct WorkspaceWatcher {
     fd: OwnedFd,
     real_root: PathBuf,
-    wd_to_rel: HashMap<libc::c_int, Arc<str>>,
-    rel_to_wd: HashMap<Arc<str>, libc::c_int>,
+    watches: WatchMap,
     max_watch_dirs: usize,
     needs_rearm: bool,
     _slot: ActiveWatchSlot,
@@ -167,8 +226,7 @@ impl WorkspaceWatcher {
         Some(Self {
             fd,
             real_root: real_root.to_path_buf(),
-            wd_to_rel: HashMap::new(),
-            rel_to_wd: HashMap::new(),
+            watches: WatchMap::new(),
             max_watch_dirs,
             needs_rearm: false,
             _slot: slot,
@@ -184,8 +242,7 @@ impl WorkspaceWatcher {
             &self.real_root,
             dir_rel,
             self.max_watch_dirs,
-            &mut self.wd_to_rel,
-            &mut self.rel_to_wd,
+            &mut self.watches,
         )
     }
 
@@ -201,8 +258,7 @@ impl WorkspaceWatcher {
         let Some(new_fd) = open_inotify_fd() else {
             return false;
         };
-        let mut wd_to_rel = HashMap::new();
-        let mut rel_to_wd = HashMap::new();
+        let mut watches = WatchMap::new();
 
         for dir_rel in dirs {
             let abs = if dir_rel.is_empty() {
@@ -224,8 +280,7 @@ impl WorkspaceWatcher {
                 real_root,
                 dir_rel,
                 self.max_watch_dirs,
-                &mut wd_to_rel,
-                &mut rel_to_wd,
+                &mut watches,
             ) {
                 return false;
             }
@@ -240,19 +295,16 @@ impl WorkspaceWatcher {
                 real_root,
                 ".git",
                 self.max_watch_dirs,
-                &mut wd_to_rel,
-                &mut rel_to_wd,
+                &mut watches,
             )
         {
             return false;
         }
 
-        wd_to_rel.shrink_to_fit();
-        rel_to_wd.shrink_to_fit();
+        watches.shrink_to_fit();
         self.fd = new_fd;
         self.real_root = real_root.to_path_buf();
-        self.wd_to_rel = wd_to_rel;
-        self.rel_to_wd = rel_to_wd;
+        self.watches = watches;
         self.needs_rearm = false;
         true
     }
@@ -387,7 +439,7 @@ impl WorkspaceWatcher {
             self.needs_rearm = true;
             return;
         }
-        let Some(dir_rel) = self.wd_to_rel.get(&wd) else {
+        let Some(dir_rel) = self.watches.get(wd) else {
             *full_rescan = true;
             self.needs_rearm = true;
             return;
@@ -470,10 +522,9 @@ fn add_watch_to(
     real_root: &Path,
     dir_rel: &str,
     max_watch_dirs: usize,
-    wd_to_rel: &mut HashMap<libc::c_int, Arc<str>>,
-    rel_to_wd: &mut HashMap<Arc<str>, libc::c_int>,
+    watches: &mut WatchMap,
 ) -> bool {
-    if !rel_to_wd.contains_key(dir_rel) && wd_to_rel.len() >= max_watch_dirs {
+    if !watches.contains_rel(dir_rel) && watches.len() >= max_watch_dirs {
         return false;
     }
     let abs = if dir_rel.is_empty() {
@@ -489,17 +540,7 @@ fn add_watch_to(
     if wd < 0 {
         return false;
     }
-    let shared_rel: Arc<str> = Arc::from(dir_rel);
-    if let Some(prev_rel) = wd_to_rel.insert(wd, Arc::clone(&shared_rel))
-        && prev_rel.as_ref() != dir_rel
-    {
-        rel_to_wd.remove(&prev_rel);
-    }
-    if let Some(prev_wd) = rel_to_wd.insert(shared_rel, wd)
-        && prev_wd != wd
-    {
-        wd_to_rel.remove(&prev_wd);
-    }
+    watches.insert(wd, Arc::from(dir_rel));
     true
 }
 
@@ -708,5 +749,47 @@ mod tests {
         assert_eq!(watcher.drain_events(), WatchDelta::FullRescan);
         // Drain must consume the entire kernel queue so the next poll is Clean.
         assert_eq!(watcher.drain_events(), WatchDelta::Clean);
+    }
+
+    #[test]
+    fn watch_map_sorted_lookup_update_remove_and_rearm_shrinks() {
+        let mut map = WatchMap::new();
+        map.insert(30, Arc::from("c"));
+        map.insert(10, Arc::from("a"));
+        map.insert(20, Arc::from("b"));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(10).map(Arc::as_ref), Some("a"));
+        assert_eq!(map.get(20).map(Arc::as_ref), Some("b"));
+        assert_eq!(map.get(30).map(Arc::as_ref), Some("c"));
+        assert_eq!(map.get(99), None);
+        assert!(map.contains_rel("b"));
+
+        // Rebinding wd or rel keeps both unique.
+        map.insert(20, Arc::from("b2"));
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_rel("b"));
+        assert_eq!(map.get(20).map(Arc::as_ref), Some("b2"));
+        map.insert(40, Arc::from("a"));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(10), None);
+        assert_eq!(map.get(40).map(Arc::as_ref), Some("a"));
+
+        assert_eq!(map.remove_wd(30).as_deref(), Some("c"));
+        assert_eq!(map.remove_rel("b2").map(|(wd, _)| wd), Some(20));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(40).map(Arc::as_ref), Some("a"));
+
+        let scratch = Scratch::new("rearm-shrink");
+        let dirs = ["d0", "d1", "d2", "d3", "d4"];
+        for d in dirs {
+            fs::create_dir_all(scratch.0.join(d)).unwrap();
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut watcher =
+            WorkspaceWatcher::try_new_with_budget(&scratch.0, counter, 4, MAX_WATCH_DIRS)
+                .expect("inotify watcher");
+        assert!(watcher.rearm(&scratch.0, dirs, |_| true));
+        assert_eq!(watcher.watches.len(), dirs.len());
+        assert_eq!(watcher.watches.capacity(), watcher.watches.len());
     }
 }

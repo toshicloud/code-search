@@ -881,3 +881,37 @@ fn query_prefilter_ascii_fast_path_matches_case_insensitively_and_falls_back_for
         assert_eq!(cell.borrow().capacity(), 0);
     });
 }
+
+#[test]
+fn match_rank_prefers_distinct_conceptual_path_and_term_coverage() {
+    let prefilter = QueryPrefilter::compile("watcher compact storage");
+    let noisy = prefilter
+        .score_file(
+            "src/unrelated.rs",
+            r#"pub fn run() { let _ = ("watcher watcher watcher watcher"); }"#,
+            false,
+        )
+        .expect("single term matches");
+    let conceptual = prefilter
+        .score_file(
+            "src/compact/watcher_map.rs",
+            "pub fn store_compact() { /* storage */ }",
+            false,
+        )
+        .expect("multi term + path matches");
+    assert!(
+        conceptual.sort_key() < noisy.sort_key(),
+        "conceptual path+term match must outrank noisy single-term repetition: {conceptual:?} vs {noisy:?}"
+    );
+    assert_eq!(LAZY_MAX_MATCHED_FILES, 32);
+
+    // Positive test globs opt into test files; negated or unrelated globs do not.
+    assert!(glob_wants_tests(Some(&super::super::GlobFilter::One("**/tests.rs".into()))));
+    assert!(glob_wants_tests(Some(&super::super::GlobFilter::Many(vec![
+        "src/**/*.rs".into(),
+        "**/spec/*.ts".into(),
+    ]))));
+    assert!(!glob_wants_tests(Some(&super::super::GlobFilter::One("!**/tests/**".into()))));
+    assert!(!glob_wants_tests(Some(&super::super::GlobFilter::One("src/contest.rs".into()))));
+    assert!(!glob_wants_tests(None));
+}

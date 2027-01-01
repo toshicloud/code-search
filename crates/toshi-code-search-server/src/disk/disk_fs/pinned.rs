@@ -6,6 +6,55 @@ use super::*;
 
 /// Maximum retained capacity of the thread-local `scan_raw_batch` read scratch buffer.
 pub(super) const SCAN_SCRATCH_MAX_CAP: usize = 256 * 1024;
+const DIR_GROUP_THRESHOLD: usize = 64;
+const DIR_CHUNK_MAX_FILES: usize = 64;
+
+#[inline]
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// Group large batches into parent-directory-contiguous chunks so each worker's single-entry
+/// `with_pinned_parent` dir-FD cache hits across sibling files, preserving exact input order.
+fn par_map_grouped_by_parent<I: Sync, T: Send>(
+    priority: PoolPriority,
+    items: &[I],
+    path_of: impl Fn(&I) -> &str + Sync,
+    op: impl Fn(usize, &I, &mut Option<(String, OwnedFd)>) -> T + Sync,
+) -> Vec<T> {
+    if items.len() < DIR_GROUP_THRESHOLD {
+        return par_map_indexed_with_state(priority, items, || None, op);
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_unstable_by(|&a, &b| parent_dir(path_of(&items[a])).cmp(parent_dir(path_of(&items[b]))));
+    let mut chunks: Vec<&[usize]> = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let dir = parent_dir(path_of(&items[order[start]]));
+        let mut end = start + 1;
+        while end < order.len()
+            && end - start < DIR_CHUNK_MAX_FILES
+            && parent_dir(path_of(&items[order[end]])) == dir
+        {
+            end += 1;
+        }
+        chunks.push(&order[start..end]);
+        start = end;
+    }
+    let grouped = par_map_indexed_with_state(priority, &chunks, || None, |_, chunk, dir_cache| {
+        chunk
+            .iter()
+            .map(|&orig_idx| (orig_idx, op(orig_idx, &items[orig_idx], dir_cache)))
+            .collect::<Vec<_>>()
+    });
+    let mut slots: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
+    for batch in grouped {
+        for (orig_idx, value) in batch {
+            slots[orig_idx] = Some(value);
+        }
+    }
+    slots.into_iter().map(|s| s.expect("every grouped item mapped")).collect()
+}
 
 thread_local! {
     static SCAN_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -207,7 +256,8 @@ impl DiskFs {
         bytes: &[u8],
         sha_hex: &str,
     ) {
-        let Some(idx) = &self.git_index else { return };
+        let Some(state) = self.git_state() else { return };
+        let Some(idx) = &state.git_index else { return };
         let Some(rel) = path
             .strip_prefix(self.root.as_str())
             .and_then(|r| r.strip_prefix('/'))
@@ -218,7 +268,7 @@ impl DiskFs {
             && clean_size == bytes.len() as u64
             && git_blob_oid_matches(bytes, oid_hex)
         {
-            let mut map = self.oid_map.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut map = state.oid_map.lock().unwrap_or_else(PoisonError::into_inner);
             if map.lookup(oid_hex, clean_size) != Some(sha_hex) {
                 Arc::make_mut(&mut map).insert(oid_hex, clean_size, sha_hex);
             }
@@ -294,7 +344,8 @@ impl DiskFs {
                 if scratch.len() > limit || !predicate(idx, &scratch) {
                     return Ok(None);
                 }
-                if (self.git_index.is_some()
+                let has_git_index = self.git_state().is_some_and(|s| s.git_index.is_some());
+                if (has_git_index
                     || now_ns.is_some_and(|now| stat_is_past_racy_window(&st_before, now)))
                     && let Some(st_after) = fstat_file(&file)
                     && same_stat_identity(&st_before, &st_after)
@@ -302,7 +353,7 @@ impl DiskFs {
                     #[cfg(test)]
                     self.scan_raw_hashes.fetch_add(1, Ordering::Relaxed);
                     let sha_bytes = content_hash(&scratch);
-                    if self.git_index.is_some() {
+                    if has_git_index {
                         let sha_hex = hex_encode_32(&sha_bytes);
                         self.record_clean_oid_with_stat(path, &st_after, &scratch, &sha_hex);
                     }
@@ -340,9 +391,10 @@ impl DiskFs {
             u64::try_from(st.st_size).is_ok_and(|n| n <= DEFAULT_MAX_FILE_BYTES as u64);
         if within_limit && let Some((expected_hex, expected_bytes)) = parse_sha256_hex(expected) {
             // Tier 1: `.git/index` + `oid_map` (zero-read for stat-clean tracked files).
-            if let Some(idx) = &self.git_index
+            if let Some(state) = self.git_state()
+                && let Some(idx) = &state.git_index
                 && let Some((oid_hex, clean_size)) = idx.clean_oid(&rel, &st)
-                && self
+                && state
                     .oid_map
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -406,7 +458,7 @@ fn fstat_file(file: &std::fs::File) -> Option<libc::stat> {
     fstat_fd(file).ok()
 }
 
-fn same_stat_identity(a: &libc::stat, b: &libc::stat) -> bool {
+pub(super) fn same_stat_identity(a: &libc::stat, b: &libc::stat) -> bool {
     a.st_dev == b.st_dev
         && a.st_ino == b.st_ino
         && a.st_size == b.st_size
@@ -569,22 +621,16 @@ impl Fs for DiskFs {
     }
 
     fn stat_batch(&self, paths: &[&str]) -> Vec<Result<Option<Stat>, FsError>> {
-        par_map_indexed_with_state(
-            self.pool_priority,
-            paths,
-            || None,
-            |_, &p, dir_cache| self.stat_cached(p, dir_cache),
-        )
+        par_map_grouped_by_parent(self.pool_priority, paths, |&p| p, |_, &p, c| {
+            self.stat_cached(p, c)
+        })
     }
 
     fn read_batch(&self, paths: &[&str]) -> Vec<Result<Contents, FsError>> {
         let now_ns = now_unix_nanos();
-        par_map_indexed_with_state(
-            self.pool_priority,
-            paths,
-            || None,
-            |_, &p, dir_cache| self.read_with_now_cached(p, now_ns, dir_cache),
-        )
+        par_map_grouped_by_parent(self.pool_priority, paths, |&p| p, |_, &p, c| {
+            self.read_with_now_cached(p, now_ns, c)
+        })
     }
 
     fn scan_raw_batch(
@@ -597,10 +643,10 @@ impl Fs for DiskFs {
             return Vec::new();
         }
         let now_ns = now_unix_nanos();
-        par_map_indexed_with_state(
+        par_map_grouped_by_parent(
             self.pool_priority,
             paths,
-            || None,
+            |&p| p,
             |idx, &path, dir_cache| {
                 self.scan_one_raw(idx, path, max_bytes, predicate, dir_cache, now_ns)
             },
@@ -612,10 +658,10 @@ impl Fs for DiskFs {
             return Vec::new();
         }
         let now_ns = now_unix_nanos();
-        par_map_indexed_with_state(
+        par_map_grouped_by_parent(
             self.pool_priority,
             checks,
-            || None,
+            |&(p, _)| p,
             |_, &(path, expected), cache| self.verify_one_digest_at(path, expected, now_ns, cache),
         )
     }
@@ -668,9 +714,10 @@ impl DiskFs {
         let mut digest = String::new();
         if named == path && size <= DEFAULT_MAX_FILE_BYTES as u64 {
             // Zero-read fast path: stat-clean tracked file hitting `(git_blob_oid, size) -> sha256`.
-            if let Some(idx) = &self.git_index
+            if let Some(state) = self.git_state()
+                && let Some(idx) = &state.git_index
                 && let Some((oid_hex, clean_size)) = idx.clean_oid(&rel, &st)
-                && let Some(sha_hex) = self
+                && let Some(sha_hex) = state
                     .oid_map
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

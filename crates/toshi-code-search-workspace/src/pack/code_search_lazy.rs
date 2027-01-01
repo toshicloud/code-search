@@ -29,7 +29,7 @@ use super::super::path;
 use super::super::provenance::Answer;
 use super::format::{answer_hits, looks_like_regex_or_code_syntax, no_hits, sanitize_owned};
 use super::trace::{self, Scope};
-use super::{CodeSearchArgs, CodeSearchServices, Outcome, done, lock};
+use super::{CodeSearchArgs, CodeSearchServices, GlobFilter, Outcome, done, lock};
 use crate::code_search::{
     AstLang, DEFAULT_MAX_INDEXED_FILES, WorkspaceCodeSearch, is_test_path, is_walk_cancelled,
 };
@@ -40,7 +40,7 @@ use toshi_code_search::engine::{SearchHit, tokenize_code};
 pub(crate) const LAZY_COLD_MIN_FILES: usize = 512;
 
 /// Maximum matched files passed into on-demand tree-sitter indexing during a cold Lazy-AST query.
-pub(crate) const LAZY_MAX_MATCHED_FILES: usize = 256;
+pub(crate) const LAZY_MAX_MATCHED_FILES: usize = 32;
 
 /// Files scanned per `fs.scan_raw_batch` wave during Lazy-AST prefiltering.
 const LAZY_SCAN_CHUNK: usize = 1024;
@@ -303,7 +303,8 @@ pub(super) fn try_lazy_search(
     let in_scope_count = candidates.len();
 
     let prefilter = QueryPrefilter::compile(&args.query);
-    let wants_tests = SearchHit::query_wants_tests(&args.query);
+    let wants_tests =
+        SearchHit::query_wants_tests(&args.query) || glob_wants_tests(args.glob.as_ref());
     let mut matched = match scan_and_prefilter(
         &candidates,
         fs,
@@ -404,16 +405,31 @@ pub(super) fn try_lazy_search(
     LazyOutcome::Answered(Ok(done(answer)))
 }
 
+fn glob_wants_tests(glob: Option<&GlobFilter>) -> bool {
+    let has_test_word = |p: &str| {
+        let p = p.trim();
+        !p.starts_with('!')
+            && p.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|seg| matches!(seg.to_ascii_lowercase().as_str(), "test" | "tests" | "spec" | "specs"))
+    };
+    match glob {
+        Some(GlobFilter::One(p)) => has_test_word(p),
+        Some(GlobFilter::Many(ps)) => ps.iter().any(|p| has_test_word(p)),
+        None => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MatchRank {
     regex_hit: bool,
     all_exact: bool,
     all_terms: bool,
+    distinct_terms: usize,
     preferred: bool,
     def_hit: bool,
+    path_hits: usize,
     exact_hits: usize,
     term_hits: usize,
-    path_hits: usize,
 }
 
 impl MatchRank {
@@ -422,11 +438,12 @@ impl MatchRank {
             Reverse(self.regex_hit),
             Reverse(self.all_exact),
             Reverse(self.all_terms),
+            Reverse(self.distinct_terms + self.path_hits.min(3)),
             Reverse(self.preferred),
             Reverse(self.def_hit),
+            Reverse(self.path_hits),
             Reverse(self.exact_hits),
             Reverse(self.term_hits),
-            Reverse(self.path_hits),
         )
     }
 }
@@ -483,9 +500,6 @@ fn scan_and_prefilter(
             }) else {
                 continue;
             };
-            if bytes.len() > max_file_bytes || bytes.contains(&0) {
-                continue;
-            }
             let text = match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
@@ -863,11 +877,12 @@ impl QueryPrefilter {
             regex_hit,
             all_exact,
             all_terms,
+            distinct_terms: term_hits.max(exact_hits),
             preferred,
             def_hit,
+            path_hits,
             exact_hits,
             term_hits,
-            path_hits,
         })
     }
 }
