@@ -31,7 +31,7 @@ fn call(name: &str, receiver: Option<&str>, line: usize) -> RefSite {
 }
 
 fn file(symbols: Vec<IndexedSymbol>, refs: Vec<RefSite>) -> AstFileAnalysis {
-    AstFileAnalysis { symbols, refs, imports: vec![] }
+    AstFileAnalysis { symbols, refs, imports: vec![], mentions: vec![] }
 }
 
 #[test]

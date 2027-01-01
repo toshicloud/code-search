@@ -258,6 +258,7 @@ struct IndexedDoc {
     /// The text, deflated where that is smaller.
     content: CompressedContent,
     trigrams: PrecomputedTrigrams,
+    mentions: Box<[u8]>,
     /// Whether the body field leaves out some of the text's tokens (a cap, or a non-code bulk file), so no
     /// absence from its postings proves the text never names something.
     body_truncated: bool,
@@ -486,6 +487,7 @@ impl CodeSearchIndex {
         // One parse feeds both the call graph and the symbol field; Protobuf keeps its line parser.
         if let Some(analysis) = analysis {
             self.graph.upsert_compact_file(&doc.path, &analysis);
+            doc.mentions = analysis.mentions;
             doc.fallback_symbols = Box::default();
             doc.fallback_symbol_is_test = Box::default();
         } else {
@@ -566,7 +568,7 @@ impl CodeSearchIndex {
         );
         for doc in self.docs.values() {
             total = total.saturating_add(doc.path.capacity());
-            total = total.saturating_add(doc.content.heap_bytes());
+            total = total.saturating_add(doc.content.heap_bytes()).saturating_add(doc.mentions.len());
             if let PrecomputedTrigrams::Ready(keys) = &doc.trigrams {
                 total = total.saturating_add(std::mem::size_of_val(&**keys));
             }

@@ -73,6 +73,7 @@ pub(super) struct ShardTrigrams {
     pub(super) entry_count: usize,
     pub(super) len: usize,
     pub(super) unindexed_count: usize,
+    dir: splits::Directory,
     entries: usize,
     postings: usize,
     bits: usize,
@@ -84,9 +85,8 @@ impl ShardTrigrams {
         let postings_slice = &data[section.postings..section.bits];
         let mut expected_post_off: usize = 0;
         let mut prev = None;
-        for at in (section.entries..section.postings).step_by(ENTRY_LEN) {
-            let key = u32_at(data, at)?;
-            let meta = u64_at(data, at + 4)?;
+        for i in 0..section.entry_count {
+            let (key, meta) = section.dir.entry(&data[section.entries..section.postings], i)?;
             let high = ((meta >> 32) & META_HIGH_MASK) as usize;
             let df = frequency(meta) as usize;
             let is_bitset = meta & FLAG_BITSET != 0;
@@ -94,8 +94,8 @@ impl ShardTrigrams {
             if (is_bitset && is_bp128)
                 || df == 0
                 || df > doc_count
-                || (df > doc_count / 8) != is_bitset
-                || (!is_bitset && (df >= bp128::BP128_BLOCK_SIZE) != is_bp128)
+                || (is_bitset && (df <= doc_count / 8 || df < 2))
+                || (is_bp128 && df < bp128::BP128_BLOCK_SIZE)
             {
                 return None;
             }
@@ -134,7 +134,7 @@ impl ShardTrigrams {
                 )?;
                 continue;
             }
-            if !(2..bp128::BP128_BLOCK_SIZE.min(doc_count.saturating_add(1))).contains(&df)
+            if df < 2
                 || high != expected_post_off
             {
                 return None;
@@ -163,13 +163,14 @@ impl ShardTrigrams {
         let bytes = slice_at(data, off, len)?;
         let entry_count = u32_at(bytes, 0)? as usize;
         let words = u32_at(bytes, 4)? as usize;
+        let dir = splits::Directory::new(entry_count, doc_count);
         let entries = usize_at(bytes, 8)?;
         let postings = usize_at(bytes, 16)?;
         let postings_len = usize_at(bytes, 24)?;
         let bits = usize_at(bytes, 32)?;
         if words != doc_count.div_ceil(64)
             || entries != TRIGRAM_HEADER_LEN
-            || entries.checked_add(entry_count.checked_mul(ENTRY_LEN)?)? != postings
+            || entries.checked_add(dir.len())? != postings
             || postings.checked_add(postings_len)? != bits
             || bits.checked_add(words.checked_mul(8)?)? != len
         {
@@ -188,6 +189,7 @@ impl ShardTrigrams {
             entry_count,
             len,
             unindexed_count,
+            dir,
             entries: off + entries,
             postings: off + postings,
             bits: off + bits,
@@ -195,17 +197,7 @@ impl ShardTrigrams {
     }
 
     fn meta(&self, data: &[u8], trigram: u32) -> Option<u64> {
-        let (mut lo, mut hi) = (0, self.entry_count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let at = self.entries + mid * ENTRY_LEN;
-            match u32_at(data, at)?.cmp(&trigram) {
-                std::cmp::Ordering::Equal => return u64_at(data, at + 4),
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        None
+        self.dir.lookup(&data[self.entries..self.postings], trigram)
     }
 
     pub(super) fn df(&self, data: &[u8], trigram: u32) -> u32 {
@@ -236,7 +228,14 @@ impl ShardTrigrams {
                     let Some(meta) = self.meta(data, key) else { return Some(Vec::new()) };
                     metas.push(meta);
                 }
-                metas.sort_unstable_by_key(|&meta| frequency(meta));
+                // Dense no-op lists need no reads once another list supplies the universe.
+                metas.sort_unstable_by_key(|&m| (m & FLAG_BITSET != 0, frequency(m)));
+                metas.dedup();
+                if metas.iter().any(|&m| (frequency(m) as usize) < docs) {
+                    metas.retain(|&m| frequency(m) as usize != docs);
+                } else {
+                    metas.truncate(1);
+                }
                 let (sparse, dense) = metas.split_at(metas.partition_point(|m| m & FLAG_BITSET == 0));
                 let postings = &data[self.postings..self.bits];
                 if sparse.is_empty() {
@@ -266,7 +265,16 @@ impl ShardTrigrams {
                     if acc.is_empty() {
                         break;
                     }
-                    intersect(&mut acc, list)?;
+                    if let Some(mut cursor) = list.bp128 {
+                        // Probe only candidate blocks; never decode an intervening block.
+                        let mut hit = None;
+                        acc.retain(|&id| {
+                            if hit.is_none_or(|d| d < id) { hit = cursor.skip_to(id); }
+                            hit == Some(id)
+                        });
+                    } else {
+                        intersect(&mut acc, list)?;
+                    }
                 }
                 for &meta in dense {
                     if acc.is_empty() {

@@ -123,13 +123,21 @@ pub(super) fn signature(ctx: Ctx<'_>, tree: &Tree, symbol: &SymbolDef, container
         { if matched.is_some() { return TargetSig::default(); } matched = Some(node); }
         stack.extend(all_kids(node));
     }
-    let Some(def) = matched.filter(|n| !n.has_error() && !has_rewriting_attr_ancestor(&ctx, *n)) else { return TargetSig::default() };
+    matched.map_or_else(TargetSig::default, |def| node_signature(&ctx, def, container))
+}
+
+pub(super) fn node_signature(ctx: &Ctx<'_>, def: Node<'_>, container: Option<&str>) -> TargetSig {
+    if def.has_error() || has_rewriting_attr_ancestor(ctx, def) { return TargetSig::default(); }
+    clean_signature(ctx, def, container)
+}
+
+pub(super) fn clean_signature(ctx: &Ctx<'_>, def: Node<'_>, container: Option<&str>) -> TargetSig {
     match ctx.lang {
         AstLang::Rust => rust_target_sig(def, container),
-        AstLang::TypeScript | AstLang::Tsx | AstLang::JavaScript => js_target_sig(&ctx, def, container),
-        AstLang::Python => python_target_sig(&ctx, def, container),
+        AstLang::TypeScript | AstLang::Tsx | AstLang::JavaScript => js_target_sig(ctx, def, container),
+        AstLang::Python => python_target_sig(ctx, def, container),
         AstLang::Go => go_target_sig(def),
-        AstLang::Java => java_target_sig(&ctx, def),
+        AstLang::Java => java_target_sig(ctx, def),
         // C calls are parsed pre-preprocessing (`#define ARGS 1, 2` can change arg count): fail open.
         AstLang::C | AstLang::Cpp | AstLang::CSharp | AstLang::Php | AstLang::Ruby | AstLang::Kotlin | AstLang::Swift => TargetSig::default(),
     }
@@ -266,15 +274,30 @@ fn java_target_sig(ctx: &Ctx<'_>, node: Node<'_>) -> TargetSig {
 pub(super) fn should_set_aside(
     ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, is_call: bool, sig: &TargetSig, kind: SymbolKind,
 ) -> bool {
-    if has_rewriting_attr_ancestor(ctx, node) { return false; }
-    // Rule 3: local lexical shadowing for bare mentions (value or call).
-    if matches!(access, Access::Bare) && kind == SymbolKind::Function && is_locally_shadowed(ctx, node) { return true; }
-    if !is_call || !sig.signature_known || sig.lang != Some(ctx.lang) { return false; }
-    // Rule 1a: Rust free function cannot be invoked via `.name(...)` method syntax.
-    if sig.is_free_fn && !sig.is_method && matches!(access, Access::Member(_)) && ctx.lang == AstLang::Rust { return true; }
-    // Rule 1b: method requiring receiver cannot be invoked bare `name(...)` (Java allows implicit `this`).
-    if sig.is_method && matches!(access, Access::Bare) {
-        let bare_impossible = match ctx.lang {
+    CallFacts::of(ctx, node, expr, access, is_call).rejects(ctx.lang, access, is_call, sig, kind)
+}
+
+#[derive(Default)]
+pub(super) struct CallFacts {
+    pub(super) rewrites: bool,
+    pub(super) shadow: bool,
+    pub(super) bare_impossible: bool,
+    pub(super) argc: Option<usize>,
+}
+
+impl CallFacts {
+    pub(super) fn of(ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, call: bool) -> Self {
+        if has_rewriting_attr_ancestor(ctx, node) { return Self::rewritten(); }
+        Self::clean(ctx, node, expr, access, call)
+    }
+
+    pub(super) fn rewritten() -> Self {
+        Self { rewrites: true, ..Default::default() }
+    }
+
+    pub(super) fn clean(ctx: &Ctx<'_>, node: Node<'_>, expr: Node<'_>, access: &Access<'_>, call: bool) -> Self {
+        let shadow = matches!(access, Access::Bare) && is_locally_shadowed(ctx, node);
+        let bare_impossible = call && matches!(access, Access::Bare) && match ctx.lang {
             AstLang::Rust | AstLang::Go | AstLang::TypeScript | AstLang::Tsx | AstLang::JavaScript => true,
             AstLang::Python => {
                 // Default args, decorators, and annotations on class methods execute in class-body scope,
@@ -291,23 +314,31 @@ pub(super) fn should_set_aside(
             }
             AstLang::Java | AstLang::C | AstLang::Cpp | AstLang::CSharp | AstLang::Php | AstLang::Ruby | AstLang::Kotlin | AstLang::Swift => false,
         };
-        if bare_impossible { return true; }
+        let argc = if call { find_call_node(node, expr).and_then(|c| call_arg_count(ctx, c)) } else { None };
+        Self { rewrites: false, shadow, bare_impossible, argc }
     }
-    // Rule 2: call arity mismatch.
-    sig.arity.is_some_and(|(min, max)| {
-        find_call_node(node, expr).and_then(|c| call_arg_count(ctx, c)).is_some_and(|n| {
-            let fits = |k: usize, lo: usize, hi: Option<usize>| k >= lo && hi.is_none_or(|m| k <= m);
-            match ctx.lang {
-                AstLang::Rust if sig.is_method && matches!(access, Access::Path(_)) => !fits(n, min + 1, max.map(|m| m + 1)),
-                AstLang::Python if sig.is_method && !sig.is_classmethod => {
-                    // Never trust receiver spelling (`import C as self`) or class-body bare unbound calls `m(obj, ...)`.
-                    !(fits(n, min, max) || (n > 0 && fits(n - 1, min, max)))
+
+    pub(super) fn rejects(&self, lang: AstLang, access: &Access<'_>, call: bool, sig: &TargetSig, kind: SymbolKind) -> bool {
+        if self.rewrites { return false; }
+        if self.shadow && kind == SymbolKind::Function { return true; }
+        if !call || !sig.signature_known || sig.lang != Some(lang) { return false; }
+        if sig.is_free_fn && !sig.is_method && matches!(access, Access::Member(_)) && lang == AstLang::Rust { return true; }
+        if sig.is_method && self.bare_impossible { return true; }
+        sig.arity.is_some_and(|(min, max)| {
+            self.argc.is_some_and(|n| {
+                let fits = |k: usize, lo: usize, hi: Option<usize>| k >= lo && hi.is_none_or(|m| k <= m);
+                match lang {
+                    AstLang::Rust if sig.is_method && matches!(access, Access::Path(_)) => !fits(n, min + 1, max.map(|m| m + 1)),
+                    AstLang::Python if sig.is_method && !sig.is_classmethod => {
+                        // Never trust receiver spelling (`import C as self`) or class-body bare unbound calls `m(obj, ...)`.
+                        !(fits(n, min, max) || (n > 0 && fits(n - 1, min, max)))
+                    }
+                    AstLang::Go if sig.is_method && matches!(access, Access::Member(_)) => !(fits(n, min, max) || (n > 0 && fits(n - 1, min, max))),
+                    _ => !fits(n, min, max),
                 }
-                AstLang::Go if sig.is_method && matches!(access, Access::Member(_)) => !(fits(n, min, max) || (n > 0 && fits(n - 1, min, max))),
-                _ => !fits(n, min, max),
-            }
+            })
         })
-    })
+    }
 }
 fn find_call_node<'t>(node: Node<'t>, expr: Node<'t>) -> Option<Node<'t>> {
     if expr.kind() == "method_invocation" && fld(expr, "name") == Some(node) { return Some(expr); }
@@ -655,7 +686,14 @@ fn go_shadowed(ctx: &Ctx<'_>, at: Node<'_>) -> bool {
 fn has_rewriting_attr_ancestor(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
     let mut cur = Some(node);
     while let Some(n) = cur {
-        let rewrites = match ctx.lang {
+        if rewrites_node(ctx, n) { return true; }
+        cur = n.parent();
+    }
+    false
+}
+
+pub(super) fn rewrites_node(ctx: &Ctx<'_>, n: Node<'_>) -> bool {
+    match ctx.lang {
             AstLang::Rust => rust_attached_attrs(ctx, n).into_iter().any(|attr| {
                 let inner = attr.trim_start_matches('#').trim_start_matches('!').trim_start().trim_start_matches('[');
                 let path: String = inner.trim_start().chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':')).collect();
@@ -665,11 +703,7 @@ fn has_rewriting_attr_ancestor(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
             AstLang::Python => n.kind() == "decorated_definition" && named_kids(n).into_iter().filter(|c| c.kind() == "decorator").any(|d| !PY_INERT_DECORATORS.contains(&py_decorator_name(ctx, d))),
             AstLang::Java => named_kids(n).into_iter().find(|c| c.kind() == "modifiers").is_some_and(|m| all_kids(m).into_iter().any(|a| java_anno_rewrites(ctx, a))),
             _ => false,
-        };
-        if rewrites { return true; }
-        cur = n.parent();
     }
-    false
 }
 fn py_decorator_name<'s>(ctx: &'s Ctx<'s>, dec: Node<'_>) -> &'s str {
     let t = ctx.text(dec).trim().trim_start_matches('@').trim(); t.rsplit('.').next().unwrap_or(t)

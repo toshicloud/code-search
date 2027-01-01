@@ -615,12 +615,12 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v11_shards_at_v12() {
-    assert_eq!(VERSION, 12);
-    let v12 = sample_with(graph_input());
-    assert!(open(v12.clone()).unwrap().compiler_edges().is_empty());
-    for version in [6, 7, 8, 9, 10, 11] {
-        refuses(&v12, "old shard header", |b| put_u32(b, 8, version));
+fn shard_open_rejects_v6_through_v12_shards_at_v13() {
+    assert_eq!(VERSION, 13);
+    let current = sample_with(graph_input());
+    assert!(open(current.clone()).unwrap().compiler_edges().is_empty());
+    for version in [6, 7, 8, 9, 10, 11, 12] {
+        refuses(&current, "old shard header", |b| put_u32(b, 8, version));
     }
 }
 
@@ -637,6 +637,25 @@ fn raw_doc_deflation_starts_at_256_bytes() {
     assert_eq!(shard.content(2).as_deref(), Some(&text[..255]));
 }
 
+
+#[test]
+fn compact_graph_restarts_reject_bad_row_offsets_and_shrink_repeated_sites() {
+    let mut graph = graph_input();
+    let file = &mut graph.files[1];
+    file.refs.resize(512, file.refs[0]);
+    graph.refs = (0..512).map(|ref_idx| GraphRefSiteInput { ref_idx, ..graph.refs[0] }).collect();
+    let bytes = sample_with(graph);
+    let (at, len) = graph_part(&bytes, GP_REFS_INDEX + 1);
+    assert!(len < 600); // v12 spends at least four bytes per site here.
+    assert!(graph_part(&bytes, GP_REF_OFFSETS + 1).1 < 512 * 4);
+    let shard = open(bytes.clone()).unwrap();
+    let names = Default::default();
+    let g = shard.graph(&names);
+    let sites = g.refs_by_name(g.lookup_sym("helper").unwrap());
+    assert_eq!(sites.map(|s| s.ref_idx).collect::<Vec<_>>(), (0..512).collect::<Vec<_>>());
+    refuses(&bytes, "row skip", |b| b[at + 4] ^= 1);
+    refuses(&bytes, "row count", |b| b[at + 2] ^= 1);
+}
 
 #[test]
 fn graph_checkpoints_restart_the_stream_exactly() {
@@ -667,7 +686,7 @@ fn graph_checkpoints_restart_the_stream_exactly() {
         refuses(&bytes, "bad skip offset", |b| b[first] ^= 1);
     }
     let first = graph_part(&bytes, GP_REF_OFFSETS + 1).0 + 2;
-    for at in [4, 8, 12, 16, 20] {
+    for at in [4, 8, 12] {
         refuses(&bytes, "bad ref checkpoint", |b| b[first + at] ^= 1);
     }
 }
@@ -699,6 +718,15 @@ fn v8_fixed_records_store_only_raw_hashes_with_a_checked_custom_tail() {
     refuses(&raw, "nonzero slot padding", |b| b[docs + 8] = 1);
     refuses(&raw, "NUL in custom hash", |b| b[tail] = 0);
     refuses(&raw, "invalid UTF-8 in custom hash", |b| b[tail] = 0xff);
+}
+
+#[test]
+fn mention_directory_rejects_bad_bounds() {
+    let bytes = sample();
+    let (at, _) = section(&bytes, SEC_MENTIONS);
+    for i in 0..=3 {
+        refuses(&bytes, "mention offset", |b| put_u32(b, at + i * 4, u32::MAX));
+    }
 }
 
 #[test]

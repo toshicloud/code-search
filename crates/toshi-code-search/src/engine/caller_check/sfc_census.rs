@@ -74,7 +74,7 @@ pub(super) fn scan_sfc_file(
         if !targets.iter().any(|t| slice.contains(t)) {
             continue;
         }
-        let tree = super::parse_cache::parse_cached(block.lang, slice, || {
+        let tree = {
             parser.reset();
             let parsed = parser
                 .set_language(&block.lang.grammar())
@@ -82,7 +82,7 @@ pub(super) fn scan_sfc_file(
                 .and_then(|()| parser.parse(slice, None));
             parser.reset();
             parsed
-        });
+        };
         let Some(tree) = tree else {
             report.transient = true;
             report.unverified_files += 1;

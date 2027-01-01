@@ -264,6 +264,7 @@ struct OverlayTerm {
 }
 
 mod seal;
+mod block_max;
 
 impl CodeSearchIndex {
     /// The live doc at `path`: the delta's, else the base's.
@@ -356,7 +357,8 @@ impl CodeSearchIndex {
         let wants_tests = scoring::query_wants_tests(query);
         let (mut scores, masks) = match &self.base {
             None => self.delta_scores(&plan, wants_tests),
-            Some(base) => self.overlay_scores(base, &plan, wants_tests),
+            Some(base) => self.block_max_scores(base, &plan, wants_tests, limit, &allow_path)
+                .unwrap_or_else(|| self.overlay_scores(base, &plan, wants_tests)),
         };
         scores.retain(|&key, score| {
             *score > 0.0 && score.is_finite() && self.key_doc(key).is_some_and(|doc| allow_path(doc.path()))

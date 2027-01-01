@@ -168,6 +168,7 @@ fn prepare_doc_inner(
         CompressedContent::from_arc(content)
     };
     let doc = IndexedDoc {
+        mentions: Box::default(),
         trigrams,
         path,
         content: stored_content,

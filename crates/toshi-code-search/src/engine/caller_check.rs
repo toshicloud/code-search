@@ -1,7 +1,7 @@
 //! Caller check: a lexical census over every admitted indexed file that either proves a symbol's reported 1-hop
 //! callers and tests are all the places that name it, or lists the open frontier that stops the proof.
 //!
-//! Each file naming the symbol (or an import alias of it) is parsed with tree-sitter, and every identifier naming
+//! Sealed files replay tree-sitter facts; ambiguous files parse on demand. Every identifier naming
 //! it outside comments and string literals (but inside their interpolations) must be accounted for: the definition
 //! itself, an import, a call on a reported caller or test line, a definition of another symbol, or a call qualified
 //! by a different known container (one defined in an admitted file) that can't dispatch to the symbol: a trait or
@@ -27,6 +27,7 @@ use super::CodeSearchIndex;
 
 #[path = "caller_check/candidates.rs"]
 mod candidates;
+pub(super) mod facts;
 #[path = "caller_check/multilevel.rs"]
 pub mod multilevel;
 #[path = "caller_check/parse_cache.rs"]
@@ -247,7 +248,7 @@ pub(super) fn census<'d>(
 ) -> CallerCheckReport {
     census_with_hashes(
         graph, compiler_edges, &[(path, symbol, reported)], allowed,
-        docs.into_iter().map(|(p, text)| (p, text, None)),
+        docs.into_iter().map(|(p, text)| (p, text, None, None)),
     ).0.remove(0)
 }
 
@@ -258,11 +259,11 @@ pub(super) fn census_with_hashes<'d>(
     compiler_edges: Option<&CompilerEdgeStore>,
     targets: &[(&str, &SymbolDef, &SymbolGraph)],
     allowed: &HashSet<&'d str>,
-    docs: impl IntoIterator<Item = (&'d str, &'d str, Option<[u8; 32]>)>,
+    docs: impl IntoIterator<Item = (&'d str, &'d str, Option<[u8; 32]>, Option<&'d [u8]>)>,
 ) -> (Vec<CallerCheckReport>, bool) {
     let mut raw: Vec<_> = docs.into_iter().collect();
     raw.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let docs: Vec<_> = raw.iter().map(|&(p, text, _)| (p, text)).collect();
+    let docs: Vec<_> = raw.iter().map(|&(p, text, ..)| (p, text)).collect();
     let extra = candidates::doc_extra_targets(graph, targets[0].1, &docs);
     let method_containers = graph.method_containers(&targets[0].1.name, &|p| allowed.contains(p));
     let mut definitions = Vec::new();
@@ -298,25 +299,29 @@ pub(super) fn census_with_hashes<'d>(
         for &i in defs {
             let (path, text) = docs[i];
             let lang = AstLang::from_path(path).filter(|_| text.len() <= MAX_PARSE_BYTES);
-            let tree = lang.and_then(|l| parser.parse(l, text, raw[i].2));
+            let facts = raw[i].3.and_then(facts::File::open);
+            parser.ephemeral = raw[i].3.is_some();
+            let tree = lang.filter(|_| facts.is_none()).and_then(|l| parser.parse(l, text, raw[i].2));
             for c in group.iter().filter(|c| c.path == path && c.symbol.kind == SymbolKind::Function) {
-                let sig = lang.zip(tree.as_ref()).map_or_else(TargetSig::default, |(lang, tree)| {
+                let sig = if let Some((lang, facts)) = lang.zip(facts) {
+                    facts.signature(lang, c.symbol, c.container)
+                } else { lang.zip(tree.as_ref()).map_or_else(TargetSig::default, |(lang, tree)| {
                     let ctx = Ctx { src: text.as_bytes(), lang, header: path.to_ascii_lowercase().ends_with(".h") };
                     set_aside::signature(ctx, tree, c.symbol, c.container)
-                });
+                }) };
                 c.sig_slot.publish(sig);
             }
-            trees.push((i, tree, lang.is_some()));
+            trees.push((i, tree, lang.is_some() && facts.is_none()));
         }
         for (i, tree, attempted) in trees {
             let failed = attempted && tree.is_none();
-            let mut results = Census::scan_file(&mut group, &mut parser, docs[i], raw[i].2, Parse::Definition(tree));
+            let mut results = Census::scan_file(&mut group, &mut parser, docs[i], (raw[i].2,raw[i].3), Parse::Definition(tree));
             // Signature extraction may fail even when the word gate skips classification.
             results[0].transient |= failed;
             scans.push((i, results));
         }
         while let Some(&i) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            scans.push((i, Census::scan_file(&mut group, &mut parser, docs[i], raw[i].2, Parse::Fresh)));
+            scans.push((i, Census::scan_file(&mut group, &mut parser, docs[i], (raw[i].2,raw[i].3), Parse::Fresh)));
         }
         scans
     };
@@ -356,19 +361,21 @@ enum Parse {
 #[derive(Default)]
 struct ScanParser {
     inner: Parser,
+    ephemeral: bool,
     last_lang: Option<AstLang>,
 }
 
 impl ScanParser {
     fn parse(&mut self, lang: AstLang, content: &str, precomputed_sha256: Option<[u8; 32]>) -> Option<Tree> {
-        parse_cache::parse_cached_with_hash(lang, content, precomputed_sha256, || {
+        let mut parse = || {
             if self.last_lang != Some(lang) {
                 self.last_lang = None;
                 self.inner.set_language(&lang.grammar()).ok()?;
                 self.last_lang = Some(lang);
             }
             self.inner.parse(content, None)
-        })
+        };
+        if self.ephemeral { parse() } else { parse_cache::parse_cached_with_hash(lang, content, precomputed_sha256, parse) }
     }
 }
 
@@ -463,7 +470,7 @@ impl Census<'_> {
     fn scan_chunk(&mut self, docs: &[(&str, &str)], slots: &mut [FileScan]) {
         let mut parser = ScanParser::default();
         for (&doc, slot) in docs.iter().zip(slots) {
-            *slot = Self::scan_file(std::slice::from_mut(self), &mut parser, doc, None, Parse::Fresh).remove(0);
+            *slot = Self::scan_file(std::slice::from_mut(self), &mut parser, doc, (None,None), Parse::Fresh).remove(0);
         }
     }
 
@@ -471,7 +478,7 @@ impl Census<'_> {
         group: &mut [Self],
         parser: &mut ScanParser,
         (doc_path, content): (&str, &str),
-        precomputed_sha256: Option<[u8; 32]>,
+        (precomputed_sha256, bytes): (Option<[u8; 32]>, Option<&[u8]>),
         parse: Parse,
     ) -> Vec<FileScan> {
         for c in &mut *group {
@@ -506,6 +513,11 @@ impl Census<'_> {
             }
             return reports;
         };
+        if let Some(facts) = bytes.and_then(facts::File::open) {
+            facts.scan(lang, doc_path, &targets, group, &mut reports);
+            return reports;
+        }
+        parser.ephemeral = bytes.is_some();
         let tree = match parse {
             Parse::Fresh => parser.parse(lang, content, precomputed_sha256),
             Parse::Definition(tree) => tree,
@@ -583,27 +595,36 @@ impl Census<'_> {
         }
         let (access, expr) = access(node);
         let qualifier = match access { Access::Member(q) | Access::Path(q) => q, Access::Bare => None };
-        let receiver = qualifier.and_then(|q| self.receiver(ctx, doc_path, q, line));
-        let other = receiver.as_deref().filter(|r| Some(*r) != self.container && self.is_known_type(r));
+        let receiver = qualifier.and_then(|q| qualifier_name(ctx,q)).and_then(|q| self.resolve_receiver(doc_path,&q,line));
+        let call = is_call(node, expr);
+        self.classify_access(doc_path,line,&access,receiver.as_deref(),call,node.kind() == "type_identifier",
+            || set_aside::should_set_aside(ctx, node, expr, &access, call, sig(), self.symbol.kind))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_access(&self, doc_path: &str, line: usize, access: &Access<'_>, receiver: Option<&str>,
+        call: bool, is_type: bool, reject: impl FnOnce() -> bool) -> MentionStatus {
+        let reported = self.reported.contains(&(doc_path,line));
+        let other = receiver.filter(|r| Some(*r) != self.container && self.is_known_type(r));
         // A call or reference on a different known container reaches that container's definition, unless it may
         // dispatch to this one.
         if other.is_some_and(|r| !self.may_dispatch(r)) {
             return MentionStatus::Accounted;
         }
-        let call = is_call(node, expr);
+
         // A reported edge says the call may reach the symbol, not that nothing else resolves it: through a trait it
         // stays open.
-        let untyped = matches!(access, Access::Member(_)) && receiver.as_deref() != self.container;
+        let untyped = matches!(access, Access::Member(_)) && receiver != self.container;
         let polymorphic = other.is_some() || (self.polymorphism.is_trait_method && call && untyped);
-        if reported && !polymorphic && (call || node.kind() == "type_identifier") { return MentionStatus::Accounted; }
-        if set_aside::should_set_aside(ctx, node, expr, &access, call, sig(), self.symbol.kind) {
+        if reported && !polymorphic && (call || is_type) { return MentionStatus::Accounted; }
+        if reject() {
             return MentionStatus::SetAside;
         }
         MentionStatus::Open(match access {
-            Access::Member(_) if call && receiver.is_some() && receiver.as_deref() == self.container => FrontierReason::UnaccountedCall,
+            Access::Member(_) if call && receiver.is_some() && receiver == self.container => FrontierReason::UnaccountedCall,
             Access::Member(_) => FrontierReason::DynamicReceiver,
             Access::Path(_) if polymorphic => FrontierReason::DynamicReceiver,
-            _ if call || node.kind() == "type_identifier" => FrontierReason::UnaccountedCall,
+            _ if call || is_type => FrontierReason::UnaccountedCall,
             _ => FrontierReason::FunctionValue,
         })
     }
@@ -620,26 +641,29 @@ impl Census<'_> {
     }
 
     /// The type a receiver or path qualifier names, with `self`/`this` and import aliases resolved, if static.
-    fn receiver(&self, ctx: &Ctx<'_>, doc_path: &str, qualifier: Node<'_>, line: usize) -> Option<String> {
-        let name = match qualifier.kind() {
-            "self" | "this" => return self.graph.container_at(doc_path, line).map(str::to_owned),
-            "identifier" | "type_identifier" | "package_identifier" | "field_identifier" | "property_identifier"
-            | "namespace_identifier" | "scoped_identifier" | "scoped_type_identifier" | "generic_type" => {
-                last_segment(&base_type_name(ctx.text(qualifier))).to_owned()
-            }
-            _ => return None,
-        };
+    fn resolve_receiver(&self, doc_path: &str, name: &str, line: usize) -> Option<String> {
         if name.is_empty() { return None; }
-        if SELF_NAMES.contains(&name.as_str()) { return self.graph.container_at(doc_path, line).map(str::to_owned); }
+        if SELF_NAMES.contains(&name) { return self.graph.container_at(doc_path, line).map(str::to_owned); }
         let imports = self.doc_imports.get_or_init(|| self.graph.imports_of(doc_path));
         let imported = imports.iter().find(|i| i.local_name == name)
             .map(|imp| last_segment(&imp.imported_name).to_owned());
-        Some(imported.filter(|n| is_plain_name(n)).unwrap_or(name))
+        Some(imported.filter(|n| is_plain_name(n)).unwrap_or_else(|| name.to_owned()))
     }
 }
 
-/// Whether `node` is the name of a definition (one other than the symbol under audit, whose line range
-/// [`Census::classify`] accounts for first).
+fn qualifier_name(ctx: &Ctx<'_>, qualifier: Node<'_>) -> Option<String> {
+    let name = match qualifier.kind() {
+        "self" | "this" => return Some("self".to_owned()),
+        "identifier" | "type_identifier" | "package_identifier" | "field_identifier" | "property_identifier"
+        | "namespace_identifier" | "scoped_identifier" | "scoped_type_identifier" | "generic_type" => {
+            last_segment(&base_type_name(ctx.text(qualifier))).to_owned()
+        }
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether the name belongs to a different definition.
 fn defines_other(ctx: &Ctx<'_>, node: Node<'_>) -> bool {
     let mut current = node;
     for depth in 0..3 {

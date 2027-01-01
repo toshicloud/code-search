@@ -191,6 +191,7 @@ pub(super) fn parse_cached_with_hash(
 
 /// Look up `(sha256(content), lang)` in the bounded parse cache, falling back to `parse_fn` outside
 /// the cache lock on a miss and caching only successful parses within [`MAX_SINGLE_FILE_BYTES`].
+#[cfg(test)]
 pub(super) fn parse_cached(
     lang: AstLang,
     content: &str,

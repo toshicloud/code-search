@@ -543,8 +543,8 @@ fn rust_nested_fn_isolates_callers_between_same_named_enclosing_methods() {
 }
 
 #[test]
-fn parse_schema_version_v5_rejects_v4_blob() {
-    assert_eq!(PARSE_SCHEMA_VERSION, 5);
+fn parse_schema_version_v6_rejects_v4_blob() {
+    assert_eq!(PARSE_SCHEMA_VERSION, 6);
     let store = InMemoryParseBlobStore::new();
     let sha = "a".repeat(64);
     let v4_key = BlobKey {
@@ -559,10 +559,10 @@ fn parse_schema_version_v5_rejects_v4_blob() {
         analysis: crate::code_search::analyze_file("src/lib.rs", "pub fn a() {}\n"),
     };
     store.put_raw_blob(&v4_key, v4_blob);
-    let v5_key = BlobKey::new(crate::code_search::AstLang::Rust, sha);
-    assert_eq!(v5_key.parser_version, 5);
+    let current_key = BlobKey::new(crate::code_search::AstLang::Rust, sha);
+    assert_eq!(current_key.parser_version, 6);
     assert!(
-        store.get_blob(&v5_key).is_none(),
-        "v5 lookup must not read v4 cached blob"
+        store.get_blob(&current_key).is_none(),
+        "v6 lookup must not read v4 cached blob"
     );
 }

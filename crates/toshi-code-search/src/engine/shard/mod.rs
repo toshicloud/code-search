@@ -3,7 +3,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `12` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `13` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -20,7 +20,7 @@
 //! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
 //!   postings_off: u64, postings_len: u64`, offsets from the section's start), then per field its entries
 //!   `(term_id: u32, meta: u64)` ascending by term, and its postings. A `meta` with bit 63 set is one doc inline
-//!   (`doc << 32 | tf`); bit 30 marks safe scalar BP128 blocks with skip headers (`df >= 128`); otherwise it is
+//!   (`doc << 32 | tf`); bit 30 marks safe scalar BP128 blocks with skip headers (`df >= 128`); bit 31 marks bitmaps followed by LEB128 frequencies; otherwise it is
 //!   `byte_off << 32 | df`, `df` LEB128 pairs `(doc delta, tf)` at `byte_off`.
 //! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
 //!   section's start, then those parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
@@ -28,19 +28,22 @@
 //!   records, then per definitions, reference sites and re-exports a by-name index ascending by id and its rows.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
 //!   then postings and one bit per doc to search even on a miss. Bit 31 of meta marks a raw bitset of
-//!   ceil(docs / 8) bytes when df > docs / 8; bit 30 marks safe scalar BP128 blocks (`128 <= df <= docs / 8`);
-//!   smaller sparse entries use inline singletons or LEB128 deltas.
+//!   ceil(docs / 8) bytes when df > docs / 8; bit 30 marks safe scalar BP128 blocks (`df >= 128`);
+//!   other entries use inline singletons or LEB128 deltas. Large directories split every 512 keys.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
+//! - [`SEC_MENTIONS`]: per-doc byte offsets and compact caller census facts.
 //! - Trailer: the SHA-256 of every byte before it.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "the index writes and reads base shards from the next stage on"))]
 
+mod adaptive;
+mod splits;
 mod bp128;
 pub(super) mod content_cache;
 mod front;
 pub(crate) mod graph_read;
 pub(crate) mod graph_write;
-mod postings;
+pub(super) mod postings;
 mod read;
 pub(crate) mod scratch;
 pub(crate) mod trigram;
@@ -73,8 +76,8 @@ use super::symbols::SymbolKind;
 
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
-/// v12 maps every search section directly and front-codes both dictionaries.
-pub(crate) const VERSION: u32 = 12;
+/// v13 maps every search section directly and front-codes both dictionaries.
+pub(crate) const VERSION: u32 = 13;
 const FLAG_BITSET: u64 = 1 << 31;
 /// Bit 30 of `meta`: safe scalar BP128 delta-packed blocks with skip headers (`df >= 128`, non-bitset).
 const FLAG_BP128: u64 = 1 << 30;
@@ -90,10 +93,11 @@ pub(crate) const SEC_FIELDS: u32 = 6;
 pub(crate) const SEC_GRAPH: u32 = 7;
 pub(crate) const SEC_TRIGRAMS: u32 = 8;
 pub(crate) const SEC_COMPILER_EDGES: u32 = 9;
+pub(crate) const SEC_MENTIONS: u32 = 10;
 /// Every section, in the order the writer lays them out; a shard holds each exactly once.
-const SECTIONS: [u32; 9] = [
+const SECTIONS: [u32; 10] = [
     SEC_PATHS, SEC_DOCS, SEC_FALLBACK_SYMS, SEC_CONTENT, SEC_TERMS, SEC_FIELDS, SEC_GRAPH, SEC_TRIGRAMS,
-    SEC_COMPILER_EDGES,
+    SEC_COMPILER_EDGES, SEC_MENTIONS,
 ];
 
 /// Magic, version, doc count and section count.
@@ -160,7 +164,8 @@ const GP_REEXPORTS_INDEX: usize = 12;
 const GRAPH_HEADER_LEN: usize = 16 * GRAPH_PARTS;
 /// A by-name index entry: `(sym_id, byte_start)` over its rows.
 const GRAPH_INDEX_LEN: usize = 8;
-const GRAPH_SKIP_STRIDE: usize = 16;
+const GRAPH_SKIP_STRIDE: usize = 32;
+const ROW_STRIDE: usize = 128;
 /// A ref's `enclosing_idx` naming no symbol.
 const NO_ENCLOSING: u32 = u32::MAX;
 
@@ -225,7 +230,7 @@ fn usize_at(bytes: &[u8], off: usize) -> Option<usize> {
 }
 
 /// Appends `value` as an unsigned LEB128 varint.
-fn push_varint(out: &mut Vec<u8>, value: u32) {
+pub(super) fn push_varint(out: &mut Vec<u8>, value: u32) {
     push_varint_u64(out, u64::from(value));
 }
 
@@ -262,7 +267,7 @@ fn zigzag_decode(value: u64) -> i64 {
 }
 
 /// The unsigned LEB128 `u32` at `*pos`, advancing past it; `None` past the end or for more than 32 bits.
-fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+pub(super) fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     for shift in [0u32, 7, 14, 21, 28] {
         let byte = *bytes.get(*pos)?;

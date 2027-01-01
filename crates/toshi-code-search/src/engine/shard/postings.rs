@@ -3,7 +3,6 @@ use super::bp128::{BP128_BLOCK_SIZE, Bp128FieldCursor};
 use super::{FLAG_BITSET, FLAG_BP128, META_DF_MASK, META_HIGH_MASK, META_INLINE, read_varint};
 
 #[derive(Clone, Debug, Default)]
-#[allow(clippy::large_enum_variant, reason = "zero-allocation stack BP128 decode buffers")]
 enum PostingMode<'a> {
     Inline(Option<(u32, u32)>),
     VByte {
@@ -11,7 +10,8 @@ enum PostingMode<'a> {
         pos: usize,
         prev: Option<u32>,
     },
-    Bp128(Bp128FieldCursor<'a>),
+    Bitmap { bits: &'a [u8], bytes: &'a [u8], pos: usize, doc: usize },
+    Bp128(Box<Bp128FieldCursor<'a>>),
     #[default]
     Invalid,
 }
@@ -23,19 +23,22 @@ pub(crate) struct PostingCursor<'a> {
 }
 
 impl<'a> PostingCursor<'a> {
-    pub(super) fn new(bytes: &'a [u8], meta: u64) -> Self {
+    pub(super) fn new(bytes: &'a [u8], meta: u64, docs: usize) -> Self {
         let high = ((meta >> 32) & META_HIGH_MASK) as u32;
         if meta & META_INLINE != 0 {
             let low = meta as u32;
             return Self { mode: PostingMode::Inline(Some((high, low))), remaining: 1 };
         }
-        if meta & FLAG_BITSET != 0 {
-            return Self::default();
-        }
         let df = (meta & META_DF_MASK) as u32;
+        if meta & FLAG_BITSET != 0 {
+            let from = high as usize;
+            let pos = from + docs.div_ceil(8);
+            let Some(bits) = bytes.get(from..pos) else { return Self::default() };
+            return Self { mode: PostingMode::Bitmap { bits, bytes, pos, doc: 0 }, remaining: df };
+        }
         if meta & FLAG_BP128 != 0 {
             return match Bp128FieldCursor::new(bytes, high as usize, df) {
-                Some(cursor) => Self { mode: PostingMode::Bp128(cursor), remaining: df },
+                Some(cursor) => Self { mode: PostingMode::Bp128(Box::new(cursor)), remaining: df },
                 None => Self::default(),
             };
         }
@@ -50,12 +53,10 @@ impl<'a> PostingCursor<'a> {
             let doc = ((meta >> 32) & META_HIGH_MASK) as u32;
             return ((doc as usize) < docs).then_some(offset);
         }
-        if meta & FLAG_BITSET != 0 {
-            return None;
-        }
+
         let high = ((meta >> 32) & META_HIGH_MASK) as usize;
         let df = (meta & META_DF_MASK) as u32;
-        if high != offset {
+        if high != offset || (meta & FLAG_BITSET != 0 && meta & FLAG_BP128 != 0) {
             return None;
         }
         if meta & FLAG_BP128 != 0 {
@@ -64,20 +65,32 @@ impl<'a> PostingCursor<'a> {
             }
             return Bp128FieldCursor::validate(bytes, offset, df, docs);
         }
-        if !(2..BP128_BLOCK_SIZE.min(docs.saturating_add(1))).contains(&(df as usize)) {
+        if !(2..=docs).contains(&(df as usize)) {
             return None;
         }
-        let mut cursor = Self::new(bytes, meta);
+        let mut cursor = Self::new(bytes, meta, docs);
+        if let PostingMode::Bitmap { bits, .. } = &cursor.mode
+            && (df as usize <= docs / 8 || bits.iter().map(|b| b.count_ones()).sum::<u32>() != df) {
+            return None;
+        }
         while cursor.remaining > 0 {
             if cursor.next()?.0 as usize >= docs {
                 return None;
             }
         }
-        let PostingMode::VByte { pos, .. } = cursor.mode else { return None };
+        let (PostingMode::VByte { pos, .. } | PostingMode::Bitmap { pos, .. }) = cursor.mode else { return None };
         Some(pos)
     }
 
     /// Advance to the first `(doc_id, tf)` pair with `doc_id >= target`, skipping full BP128 blocks when possible.
+    pub(crate) fn block_bound(&self) -> Option<(u32, u32)> {
+        match &self.mode {
+            PostingMode::Bp128(cursor) => cursor.block_bound(),
+            PostingMode::Inline(pair) => *pair,
+            _ => None,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn skip_to(&mut self, target: u32) -> Option<(u32, u32)> {
         if self.remaining == 0 {
@@ -110,6 +123,12 @@ impl Iterator for PostingCursor<'_> {
                 };
                 *prev = Some(doc);
                 Some((doc, read_varint(bytes, pos)?))
+            }
+            PostingMode::Bitmap { bits, bytes, pos, doc } => {
+                self.remaining = self.remaining.checked_sub(1)?;
+                while bits.get(*doc / 8)? & (1 << (*doc % 8)) == 0 { *doc += 1; }
+                *doc += 1;
+                Some(((*doc - 1) as u32, read_varint(bytes, pos)?))
             }
             PostingMode::Bp128(cursor) => {
                 let pair = cursor.next_pair()?;
