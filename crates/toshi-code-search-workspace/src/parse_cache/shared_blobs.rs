@@ -209,10 +209,10 @@ impl ParseBlobStore for InMemoryParseBlobStore {
 }
 
 /// Default cap on blobs held by a [`BoundedMemoryParseBlobStore`].
-pub const DEFAULT_MAX_MEM_ENTRIES: usize = 4_096;
+pub const DEFAULT_MAX_MEM_ENTRIES: usize = 512;
 
 /// Default approximate byte budget for a [`BoundedMemoryParseBlobStore`].
-pub const DEFAULT_MAX_MEM_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_MEM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Approximate heap bytes of a stored parse: a base for the key and blob, plus per-entry struct and string
 /// costs (`.len() + 16` overhead for each non-empty optional string), so eviction tracks real RAM.

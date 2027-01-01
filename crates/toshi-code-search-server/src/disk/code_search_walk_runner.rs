@@ -173,18 +173,11 @@ impl WalkRunner {
             // Count the whole worker job, including early returns and panics, as active prewarm work.
             let _active = begin_prewarm_guard();
             let _ = catch_unwind(AssertUnwindSafe(|| self.process_one(&mut walk)));
-            let published = (walk.published
-                && !walk.token.load(Ordering::Acquire)
-                && !self.shutdown.load(Ordering::Acquire))
-            .then(|| walk.target.clone())
-            .flatten();
-            drop(walk); // Release walk waiters before git log, but keep the runner busy until it finishes.
-            if let Some((key, policy)) = published {
-                let _ = catch_unwind(AssertUnwindSafe(|| self.prewarm_cochange(key, &policy)));
-            }
+            drop(walk);
         }
     }
 
+    #[cfg(test)]
     pub(super) fn prewarm_cochange(&self, key: impl Into<PoolKey>, policy: &ReadPolicy) {
         if self.shutdown.load(Ordering::Acquire) {
             return;

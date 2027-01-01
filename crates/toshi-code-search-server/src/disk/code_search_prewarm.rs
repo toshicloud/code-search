@@ -623,7 +623,7 @@ mod cochange_prewarm_tests {
     }
 
     #[test]
-    fn prewarm_populates_cochange_cache_once_after_publish() {
+    fn prewarm_leaves_cochange_lazy_until_first_cochange_query() {
         let repo = Project::new();
         let (prewarmer, history) = repo.prewarmer(Arc::new(|_, _| true));
         assert_eq!(
@@ -631,7 +631,8 @@ mod cochange_prewarm_tests {
             EnqueueOutcome::Queued
         );
         prewarmer.wait_idle();
-        assert_eq!(history.logs.load(Ordering::Relaxed), 1);
+        // Cold prewarm must NOT eagerly run git log for co-change history.
+        assert_eq!(history.logs.load(Ordering::Relaxed), 0);
         let search = prewarmer.runner.pool.lookup_ready(&repo.0).unwrap();
         let peers = search.read().unwrap().also_changed_readable(
             "a.rs",
@@ -643,7 +644,7 @@ mod cochange_prewarm_tests {
         assert_eq!(peers[0].path, "b.rs");
         assert_eq!(history.logs.load(Ordering::Relaxed), 1);
 
-        // A ready slot completes another request without publishing a fresh walk.
+        // Subsequent queries and ready prewarms reuse the lazily built cache.
         assert_eq!(
             prewarmer.enqueue(repo.0.to_str().unwrap(), true),
             EnqueueOutcome::Queued
@@ -656,18 +657,26 @@ mod cochange_prewarm_tests {
     fn cochange_prewarm_does_not_hold_index_lock_during_git_history() {
         let repo = Project::new();
         let (prewarmer, history) = repo.prewarmer(Arc::new(|_, _| true));
-        let search = prewarmer.runner.pool.lookup(&repo.0).unwrap();
-        let (entered, wait) = mpsc::channel();
-        history.pause_first_log.set(entered).unwrap();
         assert_eq!(
             prewarmer.enqueue(repo.0.to_str().unwrap(), true),
             EnqueueOutcome::Queued
         );
-        let resume = wait.recv_timeout(Duration::from_secs(5)).unwrap();
-        let writable = search.try_write().is_ok();
-        resume.send(()).unwrap();
         prewarmer.wait_idle();
-        assert!(writable, "git history blocked an index writer");
+        assert_eq!(history.logs.load(Ordering::Relaxed), 0);
+        let search = prewarmer.runner.pool.lookup(&repo.0).unwrap();
+        let (entered, wait) = mpsc::channel();
+        history.pause_first_log.set(entered).unwrap();
+        std::thread::scope(|scope| {
+            let runner = &prewarmer.runner;
+            let root = &repo.0;
+            scope.spawn(move || {
+                runner.prewarm_cochange(root, &ReadPolicy::default());
+            });
+            let resume = wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let writable = search.try_write().is_ok();
+            resume.send(()).unwrap();
+            assert!(writable, "git history blocked an index writer");
+        });
         assert_eq!(history.logs.load(Ordering::Relaxed), 1);
         let peers = search.read().unwrap().also_changed_readable(
             "a.rs",

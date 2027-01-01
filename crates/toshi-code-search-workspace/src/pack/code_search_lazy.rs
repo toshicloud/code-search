@@ -48,6 +48,31 @@ const LAZY_SCAN_CHUNK: usize = 1024;
 /// Maximum compiled NFA/DFA size for Lazy-AST prefilter regular expressions.
 const LAZY_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 
+/// Oversized files above this threshold drop the thread-local lowercase scratch buffer after scan.
+const LAZY_SCRATCH_MAX_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    static ASCII_LOWER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Branchless ASCII lowercasing into `dst` so case-sensitive byte regexes keep SIMD fast paths.
+#[inline]
+fn fold_ascii_lowercase(src: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(src.len());
+    dst.extend(src.iter().map(|&b| {
+        let is_upper = u8::from(b.wrapping_sub(b'A') < 26);
+        b | (is_upper << 5)
+    }));
+}
+
+fn is_safe_ascii_lower_regex(pattern: &str) -> bool {
+    pattern.is_ascii()
+        && !pattern.contains('\\')
+        && !pattern.contains('[')
+        && !pattern.contains("(?")
+}
+
 /// Maximum exact identifier chunks and sub-tokens included in the prefilter pattern set.
 const LAZY_MAX_EXACT_CHUNKS: usize = 8;
 const LAZY_MAX_SUBTOKENS: usize = 16;
@@ -536,9 +561,12 @@ struct QueryPrefilter {
     /// Pure literal/stem set without definition regexes so raw byte streaming stays on the SIMD
     /// multi-literal fast path across non-matching files.
     literal_set: Option<RegexSet>,
-    /// ASCII-only byte set with `unicode(false)` so pure-ASCII files skip UTF-8 validation and
-    /// Unicode case-folding tables while staying mathematically identical for ASCII needles.
-    ascii_byte_set: Option<regex::bytes::RegexSet>,
+    /// Case-sensitive lowercase ASCII byte set with `unicode(false)` so pure-ASCII files run
+    /// `regex`'s AVX2 Teddy / `memmem` SIMD fast paths over a branchless ASCII-lowercased buffer.
+    ascii_lower_set: Option<regex::bytes::RegexSet>,
+    /// Case-sensitive lowercase ASCII byte regex for simple patterns without escapes/classes.
+    ascii_lower_regex: Option<regex::bytes::Regex>,
+    /// Case-insensitive ASCII byte regex fallback for patterns containing escapes, classes, or flags.
     ascii_byte_regex: Option<regex::bytes::Regex>,
     set: Option<RegexSet>,
     fallback_terms: Vec<String>,
@@ -631,10 +659,14 @@ impl QueryPrefilter {
         };
 
         let all_literals_ascii = def_start > 0 && patterns[..def_start].iter().all(|p| p.is_ascii());
-        let ascii_byte_set = all_literals_ascii
+        let ascii_lower_set = all_literals_ascii
             .then(|| {
-                regex::bytes::RegexSetBuilder::new(&patterns[..def_start])
-                    .case_insensitive(true)
+                let lower_patterns: Vec<String> = patterns[..def_start]
+                    .iter()
+                    .map(|p| p.to_ascii_lowercase())
+                    .collect();
+                regex::bytes::RegexSetBuilder::new(&lower_patterns)
+                    .case_insensitive(false)
                     .unicode(false)
                     .size_limit(LAZY_REGEX_SIZE_LIMIT)
                     .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
@@ -642,10 +674,10 @@ impl QueryPrefilter {
                     .ok()
             })
             .flatten();
-        let ascii_byte_regex = (regex.is_some() && trimmed.is_ascii())
+        let ascii_lower_regex = (regex.is_some() && is_safe_ascii_lower_regex(trimmed))
             .then(|| {
-                regex::bytes::RegexBuilder::new(trimmed)
-                    .case_insensitive(true)
+                regex::bytes::RegexBuilder::new(&trimmed.to_ascii_lowercase())
+                    .case_insensitive(false)
                     .unicode(false)
                     .size_limit(LAZY_REGEX_SIZE_LIMIT)
                     .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
@@ -653,6 +685,18 @@ impl QueryPrefilter {
                     .ok()
             })
             .flatten();
+        let ascii_byte_regex =
+            (regex.is_some() && ascii_lower_regex.is_none() && trimmed.is_ascii())
+                .then(|| {
+                    regex::bytes::RegexBuilder::new(trimmed)
+                        .case_insensitive(true)
+                        .unicode(false)
+                        .size_limit(LAZY_REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(LAZY_REGEX_SIZE_LIMIT)
+                        .build()
+                        .ok()
+                })
+                .flatten();
 
         let set = if patterns.is_empty() {
             None
@@ -677,7 +721,8 @@ impl QueryPrefilter {
             term_count,
             def_start,
             literal_set,
-            ascii_byte_set,
+            ascii_lower_set,
+            ascii_lower_regex,
             ascii_byte_regex,
             set,
             fallback_terms,
@@ -689,14 +734,27 @@ impl QueryPrefilter {
     /// Returns `None` when the file contains non-ASCII bytes or the query cannot be evaluated
     /// purely in ASCII byte mode, so the caller falls back to exact UTF-8 matching.
     fn matches_ascii_bytes(&self, bytes: &[u8]) -> Option<bool> {
-        let set = self.ascii_byte_set.as_ref()?;
+        let set = self.ascii_lower_set.as_ref()?;
         if !bytes.is_ascii() {
             return None;
         }
-        if set.is_match(bytes) {
+        let lowered_hit = ASCII_LOWER_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            fold_ascii_lowercase(bytes, &mut buf);
+            let hit = set.is_match(&buf)
+                || self
+                    .ascii_lower_regex
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&buf));
+            if bytes.len() > LAZY_SCRATCH_MAX_BYTES {
+                *buf = Vec::new();
+            }
+            hit
+        });
+        if lowered_hit {
             return Some(true);
         }
-        if self.regex.is_some() {
+        if self.regex.is_some() && self.ascii_lower_regex.is_none() {
             let re = self.ascii_byte_regex.as_ref()?;
             return Some(re.is_match(bytes));
         }
