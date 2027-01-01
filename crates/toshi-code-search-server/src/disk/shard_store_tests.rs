@@ -774,3 +774,6 @@ fn open_shard_debounces_mtime_within_one_hour_and_refreshes_when_older() {
 
 #[path = "shard_retention_tests.rs"]
 mod retention;
+
+#[path = "streaming_shard_tests.rs"]
+mod streaming;
