@@ -158,11 +158,13 @@ impl WatchState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileSig {
-    mtime_ns: i128,
-    ctime_ns: i128,
+    mtime_ns: i64,
+    ctime_ns: i64,
     len: u64,
     ino: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<FileSig>() == 32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MetaSig {
@@ -261,6 +263,15 @@ impl DiskFreshnessStore {
 }
 
 impl DiskFreshnessStore {
+    /// Drop dead `Weak` snapshot entries and shrink excess table capacity.
+    pub fn prune_dead(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        if entries.is_empty() || entries.capacity() > entries.len().saturating_mul(2) + 8 {
+            entries.shrink_to_fit();
+        }
+    }
+
     /// Drop any freshness snapshots for `real_root`.
     pub fn clear_root(&self, real_root: &Path) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1918,9 +1929,13 @@ fn now_ns() -> i128 {
         .map_or(0, |d| d.as_nanos() as i128)
 }
 
+fn clamp_ns_i64(ns: i128) -> i64 {
+    ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 fn is_racy(sig: FileSig, captured_at_ns: i128) -> bool {
-    sig.mtime_ns.saturating_add(RACY_WINDOW_NS) >= captured_at_ns
-        || sig.ctime_ns.saturating_add(RACY_WINDOW_NS) >= captured_at_ns
+    i128::from(sig.mtime_ns).saturating_add(RACY_WINDOW_NS) >= captured_at_ns
+        || i128::from(sig.ctime_ns).saturating_add(RACY_WINDOW_NS) >= captured_at_ns
 }
 
 fn join_rel(dir_rel: &str, name: &str) -> String {
@@ -1932,8 +1947,10 @@ fn join_rel(dir_rel: &str, name: &str) -> String {
 }
 
 fn meta_sig_from(meta: &fs::Metadata) -> FileSig {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let mtime_ns =
+        clamp_ns_i64(i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()));
+    let ctime_ns =
+        clamp_ns_i64(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()));
     FileSig {
         len: meta.len(),
         mtime_ns,

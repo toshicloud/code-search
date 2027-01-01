@@ -8,7 +8,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -127,8 +126,8 @@ struct AlignedEventBuf([u8; 8192]);
 pub(crate) struct WorkspaceWatcher {
     fd: OwnedFd,
     real_root: PathBuf,
-    wd_to_rel: HashMap<libc::c_int, String>,
-    rel_to_wd: HashMap<String, libc::c_int>,
+    wd_to_rel: HashMap<libc::c_int, Arc<str>>,
+    rel_to_wd: HashMap<Arc<str>, libc::c_int>,
     max_watch_dirs: usize,
     needs_rearm: bool,
     _slot: ActiveWatchSlot,
@@ -248,6 +247,8 @@ impl WorkspaceWatcher {
             return false;
         }
 
+        wd_to_rel.shrink_to_fit();
+        rel_to_wd.shrink_to_fit();
         self.fd = new_fd;
         self.real_root = real_root.to_path_buf();
         self.wd_to_rel = wd_to_rel;
@@ -401,7 +402,7 @@ impl WorkspaceWatcher {
             }
             return;
         }
-        if dir_rel == ".git" {
+        if dir_rel.as_ref() == ".git" {
             if name_bytes == b"HEAD" {
                 *full_rescan = true;
                 return;
@@ -427,7 +428,7 @@ impl WorkspaceWatcher {
             return;
         }
         if name_bytes.is_empty() {
-            touched_dirs.insert(dir_rel.clone());
+            touched_dirs.insert(dir_rel.as_ref().to_owned());
             return;
         }
         let Ok(name) = std::str::from_utf8(name_bytes) else {
@@ -447,7 +448,7 @@ impl WorkspaceWatcher {
         if (mask & (libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO))
             != 0
         {
-            touched_dirs.insert(dir_rel.clone());
+            touched_dirs.insert(dir_rel.as_ref().to_owned());
         }
     }
 }
@@ -469,8 +470,8 @@ fn add_watch_to(
     real_root: &Path,
     dir_rel: &str,
     max_watch_dirs: usize,
-    wd_to_rel: &mut HashMap<libc::c_int, String>,
-    rel_to_wd: &mut HashMap<String, libc::c_int>,
+    wd_to_rel: &mut HashMap<libc::c_int, Arc<str>>,
+    rel_to_wd: &mut HashMap<Arc<str>, libc::c_int>,
 ) -> bool {
     if !rel_to_wd.contains_key(dir_rel) && wd_to_rel.len() >= max_watch_dirs {
         return false;
@@ -488,12 +489,13 @@ fn add_watch_to(
     if wd < 0 {
         return false;
     }
-    if let Some(prev_rel) = wd_to_rel.insert(wd, dir_rel.to_owned())
-        && prev_rel != dir_rel
+    let shared_rel: Arc<str> = Arc::from(dir_rel);
+    if let Some(prev_rel) = wd_to_rel.insert(wd, Arc::clone(&shared_rel))
+        && prev_rel.as_ref() != dir_rel
     {
         rel_to_wd.remove(&prev_rel);
     }
-    if let Some(prev_wd) = rel_to_wd.insert(dir_rel.to_owned(), wd)
+    if let Some(prev_wd) = rel_to_wd.insert(shared_rel, wd)
         && prev_wd != wd
     {
         wd_to_rel.remove(&prev_wd);

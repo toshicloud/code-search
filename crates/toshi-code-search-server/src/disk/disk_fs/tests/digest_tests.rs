@@ -512,3 +512,58 @@ fn foreground_and_background_pools_run_independently() {
     assert_eq!(bg_scans.len(), 8);
     assert!(bg_scans[5].as_ref().unwrap().is_some());
 }
+
+#[test]
+fn scan_raw_tls_scratch_reuses_shrinks_oversized_and_clears_on_idle() {
+    use crate::disk::disk_fs::pinned::{
+        SCAN_SCRATCH_MAX_CAP, clear_scan_read_scratch, scan_read_scratch_cap,
+    };
+
+    let repo = crate::server::correctness_tests::TempRepo::new("scan-tls");
+    let sub = repo.path().join("pkg/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let small_a = sub.join("a.rs");
+    let small_b = sub.join("b.rs");
+    let large = sub.join("large.rs");
+    let oversized = sub.join("oversized.rs");
+    std::fs::write(&small_a, "fn alpha() {}\n").unwrap();
+    std::fs::write(&small_b, "fn beta() {}\n").unwrap();
+    std::fs::write(&large, vec![b'x'; SCAN_SCRATCH_MAX_CAP + 4096]).unwrap();
+    std::fs::write(&oversized, vec![b'y'; SCAN_SCRATCH_MAX_CAP + 8192]).unwrap();
+
+    let root = repo.path().to_str().unwrap();
+    let disk = DiskFs::open_without_git_index(root).unwrap();
+    let paths_a = [small_a.to_str().unwrap()];
+    let paths_b = [small_b.to_str().unwrap()];
+    let paths_over = [oversized.to_str().unwrap()];
+    let paths_large = [large.to_str().unwrap()];
+
+    // First small file allocates TLS scratch; second reuses the exact same capacity (same thread: len == 1).
+    let r1 = disk.scan_raw_batch(&paths_a, SCAN_SCRATCH_MAX_CAP + 8192, &|_, bytes| {
+        bytes.starts_with(b"fn alpha")
+    });
+    assert!(r1[0].as_ref().unwrap().is_some());
+    let cap_after_a = scan_read_scratch_cap();
+    assert!(cap_after_a > 0 && cap_after_a <= SCAN_SCRATCH_MAX_CAP);
+    let r2 = disk.scan_raw_batch(&paths_b, SCAN_SCRATCH_MAX_CAP + 8192, &|_, _| false);
+    assert!(r2[0].as_ref().unwrap().is_none());
+    assert_eq!(scan_read_scratch_cap(), cap_after_a);
+
+    // Oversized file is rejected via stat before reading or growing TLS scratch.
+    let r_over = disk.scan_raw_batch(&paths_over, 64, &|_, _| {
+        panic!("oversized file must never reach predicate")
+    });
+    assert!(r_over[0].as_ref().unwrap().is_none());
+    assert_eq!(scan_read_scratch_cap(), cap_after_a);
+
+    // Large file exceeding SCAN_SCRATCH_MAX_CAP shrinks TLS scratch back to 0 immediately.
+    let r_large = disk.scan_raw_batch(&paths_large, SCAN_SCRATCH_MAX_CAP + 16384, &|_, _| false);
+    assert!(r_large[0].as_ref().unwrap().is_none());
+    assert_eq!(scan_read_scratch_cap(), 0);
+
+    // Populate again and verify idle cleanup drops the buffer.
+    let _ = disk.scan_raw_batch(&paths_a, SCAN_SCRATCH_MAX_CAP, &|_, _| false);
+    assert!(scan_read_scratch_cap() > 0);
+    clear_scan_read_scratch();
+    assert_eq!(scan_read_scratch_cap(), 0);
+}

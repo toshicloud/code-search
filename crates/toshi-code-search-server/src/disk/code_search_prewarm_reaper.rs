@@ -138,12 +138,15 @@ pub(super) fn reap_once_with(
         toshi_code_search::clear_caller_parse_cache();
         toshi_code_search::clear_shared_content_cache();
         crate::disk::disk_fs::clear_idle_caches();
+        crate::disk::compact_path_map::clear_interned_path_tables();
+        crate::workspace::pack::code_search::clear_lazy_scan_scratch();
         crate::workspace::pack::code_search::clear_skeleton_file_cache();
         crate::workspace::code_search::clear_cochange_cache();
         CodeSearchCache::clear_all_cold_discovery_caches();
         release_allocator_memory();
     } else {
         crate::disk::disk_fs::prune_stale_root_fds();
+        crate::disk::compact_path_map::clear_interned_path_tables();
     }
     (evicted.0, evicted.1, session_reaped, advised)
 }

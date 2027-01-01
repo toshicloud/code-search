@@ -55,6 +55,15 @@ thread_local! {
     static ASCII_LOWER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop the calling thread's reusable ASCII lowercase scratch buffer on idle.
+pub fn clear_lazy_scan_scratch() {
+    ASCII_LOWER_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            *buf = Vec::new();
+        }
+    });
+}
+
 /// Branchless ASCII lowercasing into `dst` so case-sensitive byte regexes keep SIMD fast paths.
 #[inline]
 fn fold_ascii_lowercase(src: &[u8], dst: &mut Vec<u8>) {
