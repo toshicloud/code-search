@@ -2,7 +2,7 @@
 
 Lazy, supervised stdio JSON-RPC client for the `toshi-code-search` server.
 
-This crate depends only on `serde` and `serde_json`. It does not depend on
+This crate depends only on `globset`, `serde` and `serde_json`. It does not depend on
 the search engine, workspace indexer, or tree-sitter grammars.
 
 ## Usage

@@ -1,5 +1,5 @@
 use crate::ReadPolicy;
-use globset::{GlobBuilder, GlobMatcher};
+pub use toshi_code_search_client::spec::matcher;
 
 use crate::pack::fs::Fs;
 use crate::pack::path;
@@ -7,24 +7,6 @@ use crate::pack::sandbox_fs;
 
 /// Maximum ancestor directories to probe when computing a missing-path hint.
 const MAX_ANCESTOR_STEPS: usize = 64;
-
-/// A glob as ripgrep's `--glob` matches it: anchored at the folder searched when it holds a slash before its
-/// last character, a name at any depth when it holds none.
-pub fn matcher(glob: &str) -> Result<GlobMatcher, String> {
-    let anchored = glob.trim_end_matches('/').contains('/');
-    let glob = glob.strip_prefix('/').unwrap_or(glob);
-    let glob = if anchored {
-        glob.to_owned()
-    } else {
-        format!("**/{glob}")
-    };
-    GlobBuilder::new(&glob)
-        .literal_separator(true)
-        .backslash_escape(true)
-        .build()
-        .map(|g| g.compile_matcher())
-        .map_err(|e| format!("not a glob: {e}"))
-}
 
 /// Format a missing-`path_prefix` refusal for `code_search`, reporting the requested workspace-relative
 /// path and the nearest existing in-scope ancestor directory when one exists safely below `workspace`.
