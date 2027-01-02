@@ -1,6 +1,6 @@
 [package]
 name = "toshi-code-search-client"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ categories = ["development-tools"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
 
 [dependencies]
+globset = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

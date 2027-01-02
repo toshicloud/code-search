@@ -1,7 +1,7 @@
 //! Lazy, multiplexed stdio JSON-RPC client for the `toshi-code-search` server.
 //!
-//! This crate contains only standalone `serde` / `serde_json` wire types, framed
-//! stdio I/O, and process supervision. It has no dependency on the search engine,
+//! Shared request validation, history contracts, wire types, framed stdio I/O,
+//! and process supervision. This crate has no dependency on the search engine,
 //! workspace indexer, or tree-sitter grammars.
 
 #![forbid(unsafe_code)]
@@ -18,7 +18,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 
+pub mod env;
+pub mod git_history;
 pub mod protocol;
+pub mod spec;
+
+pub use env::*;
 
 mod connection;
 

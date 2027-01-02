@@ -374,7 +374,7 @@ pub(super) fn needs_cold_full_index(args: &CodeSearchArgs) -> bool {
     match args.mode() {
         Ok(SearchMode::Trace | SearchMode::Atlas | SearchMode::Slice) => true,
         Ok(SearchMode::Auto) => args.to.as_deref().is_some_and(|to| !to.trim().is_empty()),
-        Ok(SearchMode::Search | SearchMode::Skeleton) | Err(_) => false,
+        Ok(SearchMode::Search | SearchMode::Skeleton | SearchMode::Status) | Err(_) => false,
     }
 }
 

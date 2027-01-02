@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub use toshi_code_search_workspace as workspace;
 
+pub mod allocator;
 mod cli;
 pub mod disk;
 pub mod outline;
