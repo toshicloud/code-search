@@ -1,5 +1,5 @@
 //! Zero-allocation cursor over an inline pair, a VByte stream, or a BP128 field posting stream.
-use super::bp128::{BP128_BLOCK_SIZE, Bp128FieldCursor};
+use super::bp128::{MIN_DF, Bp128FieldCursor};
 use super::{FLAG_BITSET, FLAG_BP128, META_DF_MASK, META_HIGH_MASK, META_INLINE, read_varint};
 
 #[derive(Clone, Debug, Default)]
@@ -51,7 +51,7 @@ impl<'a> PostingCursor<'a> {
     pub(super) fn validate_in(bytes: &'a [u8], meta: u64, docs: usize, offset: usize) -> Option<usize> {
         if meta & META_INLINE != 0 {
             let doc = ((meta >> 32) & META_HIGH_MASK) as u32;
-            return ((doc as usize) < docs).then_some(offset);
+            return ((doc as usize) < docs && meta as u32 != 0).then_some(offset);
         }
 
         let high = ((meta >> 32) & META_HIGH_MASK) as usize;
@@ -60,7 +60,7 @@ impl<'a> PostingCursor<'a> {
             return None;
         }
         if meta & FLAG_BP128 != 0 {
-            if !(BP128_BLOCK_SIZE..=docs).contains(&(df as usize)) {
+            if !(MIN_DF..=docs).contains(&(df as usize)) {
                 return None;
             }
             return Bp128FieldCursor::validate(bytes, offset, df, docs);
@@ -74,7 +74,8 @@ impl<'a> PostingCursor<'a> {
             return None;
         }
         while cursor.remaining > 0 {
-            if cursor.next()?.0 as usize >= docs {
+            let (doc, tf) = cursor.next()?;
+            if doc as usize >= docs || tf == 0 {
                 return None;
             }
         }

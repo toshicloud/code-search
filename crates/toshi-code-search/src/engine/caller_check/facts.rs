@@ -445,6 +445,28 @@ pub(in crate::engine) fn valid(bytes: &[u8], len: usize, lines: usize, names: us
     valid && sigs.is_some() && sites.is_some()
 }
 
+/// Restore a shard's sorted member ids to the inline string pool used by
+/// live documents. Sites and signatures already index that pool by ordinal.
+pub(in crate::engine) fn inline_mentions(bytes: &[u8], shard: &ImmutableShard) -> Option<Box<[u8]>> {
+    if matches!(bytes, [] | [ERROR] | [SFC]) {
+        return Some(bytes.into());
+    }
+    let file = File::open(bytes)?;
+    let mut pool = Vec::new();
+    for id in file.members() {
+        let name = shard.mention_name(id)?;
+        put(&mut pool, name.len());
+        pool.extend_from_slice(name.as_bytes());
+    }
+    let mut out = vec![CLEAN];
+    put(&mut out, pool.len());
+    out.extend_from_slice(&pool);
+    put(&mut out, file.signatures.0.len());
+    out.extend_from_slice(file.signatures.0);
+    out.extend_from_slice(file.sites.0);
+    Some(out.into_boxed_slice())
+}
+
 #[cfg(test)]
 #[path = "facts_tests.rs"]
 mod tests;

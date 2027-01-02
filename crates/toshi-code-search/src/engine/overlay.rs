@@ -312,7 +312,7 @@ impl CodeSearchIndex {
         self.base.is_some()
     }
 
-    fn scored_fields(&self) -> [ScoredField<'_>; FIELD_COUNT] {
+    pub(super) fn scored_fields(&self) -> [ScoredField<'_>; FIELD_COUNT] {
         let CodeSearchConfig { symbol_weight, path_weight, doc_header_weight, body_weight, .. } = self.config;
         [
             (&self.prod_symbol_index, symbol_weight, false, |d| d.prod_symbol_len),
@@ -725,6 +725,7 @@ impl CodeSearchIndex {
             }) else {
                 continue;
             };
+            store.cache_opened_shard(key, &opened);
             let base_docs = opened.doc_count() as usize;
             if base_docs < min_files || (!allow_external && opened.has_external_content()) || shard_holds_denied_path(&opened) {
                 continue;

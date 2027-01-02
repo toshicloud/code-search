@@ -323,7 +323,10 @@ impl EncodedShard {
         })
     }
 
-    #[cfg(test)]
+    pub(super) fn bounded_bytes(self, limit: usize) -> Option<Vec<u8>> {
+        (self.total_len <= limit).then(|| self.into_bytes())
+    }
+
     fn into_bytes(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_len);
         self.write_to(&mut out).expect("writing to a Vec");

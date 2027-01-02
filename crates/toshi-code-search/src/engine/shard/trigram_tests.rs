@@ -321,7 +321,7 @@ fn dense_sparse_and_mixed_lists_match_exact_document_sets() {
             let df = shard.trigram_df(u32_at(&raw, at).unwrap()) as usize;
             assert_eq!(meta & META_INLINE != 0, df == 1);
             if meta & FLAG_BITSET != 0 { assert!(df > n / 8 && df >= 2); }
-            if meta & FLAG_BP128 != 0 { assert!(df >= 128); }
+            if meta & FLAG_BP128 != 0 { assert!(df >= bp128::MIN_DF); }
         }
         for keys in [&["abc", "def"][..], &["ghi", "abc"], &["jkl", "abc", "def"], &["ghi"], &["def"]] {
             let selective = keys.iter().filter(|word| n < 128 || texts.iter().filter(|s| s.contains(**word)).count() <= n / 3).collect::<Vec<_>>();

@@ -219,20 +219,20 @@ impl WorkspaceCodeSearch {
     ) -> Result<IndexStats, String> {
         let root = self.workspace_root.clone();
         self.partition = sandbox_fs::policy_partition(policy);
-        let (stats, _) = self.index_from(fs, policy, &root, true, is_cancelled)?;
+        let (stats, persisted) = self.index_from(fs, policy, &root, true, is_cancelled)?;
         // A capped walk still counts as the workspace's index, so a search answers from the bounded index; only a
         // whole one is saved as a manifest.
         self.workspace_indexed = true;
         if !stats.capped {
             self.save_manifest();
             // A timed-out parse leaves one file's symbols out, but does not stop the walk sealing its base shard.
-            let has_lineage = self
+            let has_lineage = !persisted && self
                 .shard_store
                 .as_ref()
                 .and_then(|s| self.lineage_id(s.as_ref()))
                 .is_some();
             // A successful seal drops the live index; compact only a retained index.
-            if self.index.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
+            if !persisted && self.index.len() >= SHARD_MIN_FILES && self.index.needs_reseal(has_lineage) {
                 self.seal_base_shard();
             }
             if !self.index.is_sealed() {
@@ -297,8 +297,8 @@ impl WorkspaceCodeSearch {
     }
 
     /// Drop what is indexed, read the root `.gitignore`, and walk `start`, the root or a folded path below it. Also
-    /// whether any parse of the walk ran past its time limit. With `reopen`, a walk whose every file matches the
-    /// saved manifest reopens the shard kept for them instead of reading them; every listing and stat is still made.
+    /// return whether an exact overlay was loaded or persisted, so the caller can skip a full reseal.
+    /// A cache hit still performs listings and stats, but needs no reads of indexed files.
     fn index_from(
         &mut self,
         fs: &dyn Fs,
@@ -394,6 +394,7 @@ impl WorkspaceCodeSearch {
             },
             is_cancelled,
         };
+        let mut mounted = None;
         let outcome: Result<(), String> = (|| {
             while !walk.folders.is_empty() && !walk.stats.capped {
                 walk.check_cancelled()?;
@@ -402,8 +403,13 @@ impl WorkspaceCodeSearch {
             }
             walk.check_cancelled()?;
             if let Some(plan) = walk.reopen.take().filter(|_| !walk.stats.capped)
-                && let Some(base_bytes) = self.apply_nearest_shard(plan, &mut walk.files)
+                && let Some((base_bytes, key)) = self.apply_nearest_shard(plan, &mut walk.files)
             {
+                if walk.files.len() <= self.index.delta_limit() {
+                    // Preserve the changed text in the tiny self-contained shard.
+                    walk.mode = WalkMode::Full;
+                    mounted = Some(key);
+                }
                 walk.indexed_bytes = walk.indexed_bytes.saturating_add(base_bytes);
             }
             // Files queued within the limits before the walk stopped (or delta files after partial reopen) are read.
@@ -416,11 +422,15 @@ impl WorkspaceCodeSearch {
             }
             return Err(error);
         }
-        let parse_timed_out = walk.parse_timed_out;
+        let persisted = !walk.stats.capped && !walk.parse_timed_out && match mounted {
+            Some(Some(key)) => self.persist_overlay(&key),
+            Some(None) => true,
+            None => false,
+        };
         let mut stats = walk.stats;
         stats.indexed = self.index.len();
         self.last_walk_capped = stats.capped;
-        Ok((stats, parse_timed_out))
+        Ok((stats, persisted))
     }
 
     fn read_gitignore(&mut self, fs: &dyn Fs, policy: Option<&ReadPolicy>) -> Result<(), String> {

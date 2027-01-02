@@ -3,7 +3,7 @@
 //!
 //! The layout, every integer little-endian:
 //!
-//! - Header: the magic `TSHCS001`, the version `16` (`u32`), the doc count (`u32`), the section count (`u32`) and a
+//! - Header: the magic `TSHCS001`, the version `17` (`u32`), the doc count (`u32`), the section count (`u32`) and a
 //!   directory of `(section id: u32, offset: u64, len: u64)`, one per section; each section starts 8-aligned.
 //!   Section ids have no compression flags.
 //! - [`SEC_PATHS`]: the paths sorted ascending, so a doc's base id is its rank: `offsets: [u32; N + 1]`, then the
@@ -20,7 +20,7 @@
 //! - [`SEC_FIELDS`]: five field headers (`total_tokens: u64, doc_count: u32, entry_count: u32, entries_off: u64,
 //!   postings_off: u64, postings_len: u64`, offsets from the section's start), then a split index and blocks
 //!   of 32 delta-coded terms with a posting base, packed frequency/codec and length (inline tf and doc
-//!   for singletons). Posting payloads use LEB128, BP128 with block maxima, or bitmaps with frequencies.
+//!   for singletons). Posting payloads use LEB128, adaptive PEF/BP128 with block maxima, or bitmaps with frequencies.
 //! - [`SEC_GRAPH`]: the call graph ([`graph_write`]): [`GRAPH_PARTS`] `(offset: u64, len: u64)` pairs from the
 //!   section's start, then the hot parts back to back: the symbol pool laid out as [`SEC_TERMS`] is (ids 1-based, `0`
 //!   none), a bit per doc the graph holds, per symbols, imports and refs byte offsets and their variable-width
@@ -29,7 +29,7 @@
 //!   The ref offsets are followed by a u32 count per doc so site bounds need no ref decode.
 //! - [`SEC_TRIGRAMS`]: a 40-byte header, sorted (ASCII-folded and uppercase exact-case trigram, meta) entries,
 //!   then postings and one bit per doc to search even on a miss. Both codec bits set omit ubiquitous lists.
-//!   Bit 31 marks bitmaps; bit 30 marks BP128 blocks with skip headers.
+//!   Bit 31 marks bitmaps; bit 30 marks adaptive PEF/BP128 blocks with skip headers.
 //!   other entries use inline singletons or LEB128 deltas. Large directories split every 512 keys.
 //! - [`SEC_COMPILER_EDGES`]: a CE01 compiler-edge store, or zero bytes when empty.
 //! - [`SEC_MENTIONS`]: per-doc Blooms, block offsets and SHA-256 digests, independently deflated
@@ -44,6 +44,12 @@ mod graph_blocks;
 pub(super) mod cold;
 mod splits;
 mod bp128;
+mod pef;
+mod delta;
+#[cfg(test)]
+mod delta_tests;
+#[cfg(test)]
+mod v17_tests;
 pub(super) mod content_cache;
 mod field_dir;
 mod front;
@@ -85,7 +91,8 @@ use super::symbols::SymbolKind;
 /// The first eight bytes of every shard.
 pub(crate) const MAGIC: &[u8; 8] = b"TSHCS001";
 /// v16 independently seals graph blocks and omits redundant exact-case postings.
-pub(crate) const VERSION: u32 = 16;
+/// v17 tags Elias-Fano partitions and packs the final partial block.
+pub(crate) const VERSION: u32 = 17;
 // Both codec bits together are reserved for directory-only trigrams.
 const FLAG_OMITTED_ALL: u64 = FLAG_BITSET | FLAG_BP128;
 const FLAG_BITSET: u64 = 1 << 31;

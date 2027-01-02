@@ -114,7 +114,7 @@ impl ShardTrigrams {
             if df == 0
                 || df > doc_count
                 || (is_bitset && (df <= doc_count / 8 || df < 2))
-                || (is_bp128 && df < bp128::BP128_BLOCK_SIZE)
+                || (is_bp128 && df < bp128::MIN_DF)
             {
                 return None;
             }
