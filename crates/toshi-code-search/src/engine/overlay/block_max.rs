@@ -156,7 +156,8 @@ impl CodeSearchIndex {
             for id in touched {
                 let key = base_key(id);
                 let lower = scores[&key]
-                    * plan.score_coverage_multiplier(masks.get(&key).copied().unwrap_or(0));
+                    * plan.score_coverage_multiplier(masks.get(&key).copied().unwrap_or(0))
+                    * plan.path_weight(base.path(id));
                 if lower > threshold && allow(base.path(id)) {
                     heap.push(std::cmp::Reverse(lower.to_bits()));
                     if heap.len() > k {

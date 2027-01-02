@@ -156,6 +156,37 @@ fn mapped_sections_and_first_grep_own_no_search_bytes() {
 }
 
 #[test]
+fn clean_mount_releases_delta_and_defers_tombstones() {
+    let store = crate::shard_store::InMemoryShardStore::new();
+    let mut index = CodeSearchIndex::new();
+    let mut manifest = std::collections::BTreeMap::new();
+    for path in ["a.rs", "b.rs"] {
+        assert!(index.upsert_file(path, "pub fn example() { call(); }"));
+        manifest.insert(path.to_owned(), index.file_sha256_hex(path).unwrap());
+    }
+    assert!(index.seal_to_shard(&store, "base"));
+    assert_eq!(index.estimated_heap_bytes(), 0);
+
+    let mut reopened = CodeSearchIndex::new();
+    assert!(reopened.upsert_file("old.rs", "pub fn stale() {}"));
+    assert!(reopened.remove_file("old.rs"));
+    assert!(reopened.reopen_shard(&store, "base", &manifest));
+    assert_eq!(reopened.estimated_heap_bytes(), 0);
+    let base = reopened.base.as_ref().unwrap();
+    assert!(!base.is_tombstoned(0));
+    assert!(base.is_tombstoned(2));
+    assert!(base.shard.mentions(0).is_some());
+    assert_eq!(reopened.estimated_heap_bytes(), base.shard.owned_bytes());
+    assert!(reopened.estimated_heap_bytes() > 0);
+    base.shard.clear_decoded_caches();
+    assert_eq!(reopened.estimated_heap_bytes(), 0);
+    assert!(reopened.remove_file("b.rs"));
+    assert_eq!(reopened.estimated_heap_bytes(), size_of::<u64>());
+    assert!(reopened.has_file("a.rs"));
+    assert!(!reopened.has_file("b.rs"));
+}
+
+#[test]
 fn legacy_cache_miss_rebuilds_a_v16_shard() {
     use crate::shard_store::{InMemoryShardStore, IndexShardStore};
     let store = InMemoryShardStore::new();

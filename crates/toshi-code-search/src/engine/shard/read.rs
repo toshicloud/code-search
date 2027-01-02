@@ -88,7 +88,7 @@ pub struct ImmutableShard {
     paths: Strings,
     docs: usize,
     custom_hashes: std::ops::Range<usize>,
-    digests: Arc<TextSlots>,
+    caches: Arc<TextSlots>,
     sym_count: usize,
     sym_records: usize,
     sym_names: usize,
@@ -337,7 +337,7 @@ impl ImmutableShard {
             paths,
             docs: docs.0,
             custom_hashes: docs.0 + records_len..docs.0 + docs.1,
-            digests: Arc::default(),
+            caches: Arc::default(),
             sym_count,
             sym_records,
             sym_names,
@@ -442,12 +442,18 @@ impl ImmutableShard {
     pub(crate) fn shares_buffers_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.bytes, &other.bytes)
             && Arc::ptr_eq(&self.compiler_edges, &other.compiler_edges)
-            && Arc::ptr_eq(&self.digests, &other.digests)
+            && Arc::ptr_eq(&self.caches, &other.caches)
+    }
+
+    /// Release decoded graph and mention frames across all clones on idle.
+    /// Readers already borrowing a frame keep it alive until they finish.
+    pub fn clear_decoded_caches(&self) {
+        self.caches.clear_block_caches();
     }
 
     /// Bytes in lazily populated per-shard caches, excluding shared backing.
     pub fn owned_bytes(&self) -> usize {
-        self.hash_cache_bytes() + self.external_cache_bytes()
+        self.caches.heap_bytes() + self.external_cache_bytes()
     }
 
     #[cfg(test)]
@@ -611,7 +617,7 @@ impl ImmutableShard {
             field_lens,
             is_test_file: flags & FLAG_IS_TEST_FILE != 0,
             body_truncated: flags & FLAG_BODY_TRUNCATED != 0,
-            class: DocClass { generated: flags & FLAG_IS_GENERATED != 0, fixture: flags & FLAG_IS_FIXTURE != 0 },
+            class: DocClass { generated: flags & FLAG_IS_GENERATED != 0, fixture: flags & FLAG_IS_FIXTURE != 0, ..DocClass::default() },
             content_deflated,
             content_external,
             content_off,
@@ -625,11 +631,12 @@ impl ImmutableShard {
     pub fn sha256_text_borrowed(&self, id: u32) -> Option<&str> {
         let record = self.doc(id)?;
         let Some(raw) = record.sha256 else { return record.sha256_ascii };
-        Some(self.digests.get_or_init(id, || ShardDoc::format_sha256(raw)))
+        Some(self.caches.get_or_init(id, || ShardDoc::format_sha256(raw)))
     }
 
+    #[cfg(test)]
     pub(crate) fn hash_cache_bytes(&self) -> usize {
-        self.digests.heap_bytes()
+        self.caches.text_bytes()
     }
 
     /// Base doc `doc`'s text: borrowed from the shard where it is raw, inflated where it is deflated.
@@ -719,7 +726,7 @@ impl ImmutableShard {
 
     pub(in crate::engine) fn mentions_cached<'a>(&self, id: u32, cache: &'a mut mentions::Cache) -> Option<&'a [u8]> {
         let doc = self.doc(id)?;
-        let bytes = self.mentions.get(self.data(), id, cache)?;
+        let bytes = self.mentions.get(self.data(), id, self.open_id, &self.caches.mentions, cache)?;
         super::super::caller_check::facts::valid(
             bytes, doc.raw_len, doc.total_lines, self.mentions.names.count() + self.graph.pool.count(),
         ).then_some(bytes)
@@ -731,7 +738,7 @@ impl ImmutableShard {
     }
 
     pub(crate) fn graph<'a>(&'a self, names: &'a TextSlots) -> GraphView<'a> {
-        self.graph.view(self.data(), names, self.open_id)
+        self.graph.view(self.data(), names, &self.caches, self.open_id)
     }
 
     /// Field `field`'s total tokens and the docs with any token in it.

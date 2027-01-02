@@ -62,13 +62,13 @@ impl std::fmt::Debug for BaseLayer {
     }
 }
 
-fn tombstoned(bits: &[u64], id: u32) -> bool {
-    bits.get(id as usize / 64).is_none_or(|word| word & (1 << (id % 64)) != 0)
+fn tombstoned(bits: &[u64], id: u32, count: u32) -> bool {
+    id >= count || bits.get(id as usize / 64).is_some_and(|word| word & (1 << (id % 64)) != 0)
 }
 
 impl ShardTrigramSnapshot {
     pub fn is_tombstoned(&self, id: u32) -> bool {
-        tombstoned(&self.tombstones, id)
+        tombstoned(&self.tombstones, id, self.shard.doc_count())
     }
 }
 
@@ -76,9 +76,8 @@ impl BaseLayer {
     /// Mount `opened` with a per-worktree external content handle, pinning the shared `Arc`.
     pub(super) fn new_pinned(opened: Arc<ImmutableShard>, external: Option<Arc<ExternalContent>>) -> Self {
         let shard = (*opened).clone().with_external_content(external);
-        let docs = shard.doc_count() as usize;
         Self {
-            tombstones: vec![0; docs.div_ceil(64)],
+            tombstones: Vec::new(),
             tombstoned_count: 0,
             tombstoned_field_tokens: [0; FIELD_COUNT],
             tombstoned_field_docs: [0; FIELD_COUNT],
@@ -89,7 +88,7 @@ impl BaseLayer {
 
     /// Whether base doc `id` is gone (or no doc at all).
     pub(super) fn is_tombstoned(&self, id: u32) -> bool {
-        tombstoned(&self.tombstones, id)
+        tombstoned(&self.tombstones, id, self.shard.doc_count())
     }
 
     pub(super) fn live_doc_count(&self) -> usize {
@@ -116,6 +115,9 @@ impl BaseLayer {
         for (field, &len) in doc.field_lens.iter().enumerate() {
             self.tombstoned_field_tokens[field] = self.tombstoned_field_tokens[field].saturating_add(len);
             self.tombstoned_field_docs[field] += usize::from(len > 0);
+        }
+        if self.tombstones.is_empty() {
+            self.tombstones = vec![0; (self.shard.doc_count() as usize).div_ceil(64)];
         }
         self.tombstones[id as usize / 64] |= 1 << (id % 64);
         self.tombstoned_count += 1;
@@ -156,10 +158,9 @@ impl BaseLayer {
         self.shard.content_arc(id)
     }
 
-    /// Tombstones, formatted hashes and verified text.
+    /// Tombstones and all lazy shard caches.
     fn heap_bytes(&self) -> usize {
-        self.tombstones.capacity().saturating_mul(8).saturating_add(self.shard.hash_cache_bytes())
-            .saturating_add(self.shard.external_cache_bytes())
+        self.tombstones.capacity().saturating_mul(8).saturating_add(self.shard.owned_bytes())
     }
 }
 
@@ -362,6 +363,10 @@ impl CodeSearchIndex {
             return Vec::new();
         }
         let wants_tests = intent.wants_tests || scoring::query_wants_tests(query);
+        let asked = intent.asked.or(DocClass::asked_by_query(query, wants_tests));
+        if plan.concepts.len() >= 2 && query.split_whitespace().nth(1).is_some() {
+            plan.path_intent = Some(asked);
+        }
         self.search_definitions(&mut plan, query, &allow_path, wants_tests);
         let (mut scores, masks) = match &self.base {
             None => self.delta_scores(&plan, wants_tests),
@@ -377,7 +382,6 @@ impl CodeSearchIndex {
         });
         let names = Default::default();
         let view = self.graph_view(&names);
-        let asked = intent.asked.or(DocClass::asked_by_query(query, wants_tests));
         let coverage = plan.coverage_weights(masks.values().copied(), self.len());
         // The symbols the query names whole that hand-written code defines, and the lower-ranked docs defining any.
         let mut handwritten: HashSet<String> = HashSet::new();
@@ -393,7 +397,7 @@ impl CodeSearchIndex {
                     }
                 };
                 let mask = masks.get(key).copied().unwrap_or(0);
-                *score *= exact * plan.score_coverage_multiplier(mask);
+                *score *= exact * plan.score_coverage_multiplier(mask) * plan.path_weight(doc.path());
                 if let Some(weights) = &coverage {
                     *score *= plan.relevance(doc.path(), mask, weights, exact);
                 }
@@ -588,7 +592,8 @@ impl CodeSearchIndex {
         self.seal_to_shard_in(store, key, None)
     }
 
-    fn clear_unsealed_state(&mut self) {
+    /// Replace the entire delta, including spare capacity from earlier edits.
+    pub(super) fn install_base(&mut self, base: BaseLayer) {
         self.path_to_id = HashMap::default();
         self.docs = HashMap::default();
         self.interner = Default::default();
@@ -599,6 +604,8 @@ impl CodeSearchIndex {
         self.body_index = FieldIndex::default();
         self.graph = CallGraph::default();
         self.clear_caller_check_cache();
+        self.base = Some(base);
+        self.bump_content_version();
     }
 
     /// Seal all live docs under their exact key and drop the delta. Failure leaves the index unchanged.
@@ -611,7 +618,6 @@ impl CodeSearchIndex {
         let usable = |s: &ImmutableShard| s.doc_count() as usize == live
             && (external.is_some() || !s.has_external_content()) && !shard_holds_denied_path(s);
         let opened = if let Some(kept) = store.load_opened_shard(key).filter(|s| usable(s)) {
-            self.clear_unsealed_state();
             kept
         } else {
             let Some(shard) = self.live_shard(external.is_some()) else {
@@ -624,12 +630,10 @@ impl CodeSearchIndex {
             let Some(opened) = ImmutableShard::open_fresh(stored).filter(usable).map(Arc::new) else {
                 return false;
             };
-            self.clear_unsealed_state();
             store.cache_opened_shard(key, &opened);
             opened
         };
-        self.base = Some(BaseLayer::new_pinned(opened, external));
-        self.bump_content_version();
+        self.install_base(BaseLayer::new_pinned(opened, external));
         true
     }
 
@@ -747,8 +751,7 @@ impl CodeSearchIndex {
             if live_base_bytes > max_indexed_bytes {
                 return None;
             }
-            self.base = Some(base);
-            self.bump_content_version();
+            self.install_base(base);
             return Some((matched_paths, live_base_bytes, key.clone()));
         }
         None
@@ -771,8 +774,7 @@ impl CodeSearchIndex {
         if opened.has_external_content() || opened.doc_count() as usize != files.len() || shard_holds_denied_path(&opened) || !files.iter().all(holds) {
             return false;
         }
-        self.base = Some(BaseLayer::new_pinned(opened, None));
-        self.bump_content_version();
+        self.install_base(BaseLayer::new_pinned(opened, None));
         true
     }
 

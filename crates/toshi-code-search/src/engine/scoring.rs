@@ -311,6 +311,7 @@ pub(super) struct PlannedTerm {
 #[derive(Debug, Default)]
 pub(super) struct QueryPlan {
     content_mask: u64,
+    pub(super) path_intent: Option<super::DocClass>,
     pub(super) definitions: std::collections::BTreeMap<super::overlay::DocKey, super::graph::DefinitionRank>,
     /// The query's concepts, deduplicated by stem.
     pub(super) concepts: Vec<QueryConcept>,
@@ -326,6 +327,10 @@ pub(super) struct QueryPlan {
 }
 
 impl QueryPlan {
+    pub(super) fn path_weight(&self, path: &str) -> f64 {
+        self.path_intent.map_or(1.0, |asked| asked.path_weight(path))
+    }
+
     /// [`coverage_multiplier`] for the concepts `mask` covers, attenuated when the query is one compound
     /// identifier and `mask` matches some but not all of its sub-tokens without the compound itself.
     pub(super) fn score_coverage_multiplier(&self, mask: u64) -> f64 {
@@ -365,6 +370,9 @@ fn is_single_ident_chunk(word: &str) -> bool {
 pub(super) fn plan_query(query: &str) -> QueryPlan {
     let words = content_words(query);
     let mut plan = QueryPlan { named_words: query_whole_words(&words.join(" ")), ..QueryPlan::default() };
+    // Query-side aliases use the existing v16 postings. Both spellings
+    // cover one concept without changing how identifiers are indexed.
+    let prose = words.iter().filter(|w| !is_prose_stopword(w)).count() >= 3;
     let mut concept_of: HashMap<String, usize> = HashMap::new();
     let mut root_stems: Vec<(String, usize)> = Vec::new();
     let is_single_ident = words.len() == 1 && is_single_ident_chunk(words[0]);
@@ -385,13 +393,19 @@ pub(super) fn plan_query(query: &str) -> QueryPlan {
         if !plan.exact.insert(tok.clone()) {
             continue;
         }
-        let stem = canonical_stem(&tok);
+        let mut stem = canonical_stem(&tok);
+        if prose && stem.as_deref() == Some("stabiliz") {
+            stem = Some("stabl".into());
+        }
         let key = stem.as_ref().map(|s| format!("~{s}"));
         let next = plan.concepts.len();
         let concept = *concept_of.entry(key.clone().unwrap_or_else(|| tok.clone())).or_insert(next);
         if concept == next {
             if let Some(key) = &key {
                 plan.terms.push(PlannedTerm { key: key.clone(), weight: STEM_WEIGHT, concept });
+                if prose && key == "~stabl" {
+                    plan.terms.push(PlannedTerm { key: "~stabiliz".into(), weight: STEM_WEIGHT, concept });
+                }
                 root_stems.push((stem.clone().unwrap(), concept));
             }
             plan.concepts.push(QueryConcept { exact: tok.clone(), stem: key });
@@ -421,7 +435,9 @@ pub(super) fn plan_query(query: &str) -> QueryPlan {
             plan.terms.push(PlannedTerm { key: stem, weight: STEM_WEIGHT, concept });
         }
     }
-    plan.expand_concepts(&words);
+    if prose {
+        plan.expand_concepts();
+    }
     plan
 }
 

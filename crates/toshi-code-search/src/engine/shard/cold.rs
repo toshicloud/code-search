@@ -202,8 +202,7 @@ impl ColdShardBuilder {
             .map(Arc::new)
             .ok_or_else(|| io::Error::other("cannot open cold shard"))?;
         store.cache_opened_shard(key, &opened);
-        index.base = Some(overlay::BaseLayer::new_pinned(opened, Some(external)));
-        index.bump_content_version();
+        index.install_base(overlay::BaseLayer::new_pinned(opened, Some(external)));
         Ok(())
     }
 }
