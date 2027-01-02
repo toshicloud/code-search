@@ -1,90 +1,84 @@
 # toshi-code-search-server
 
-Use `toshi-code-search help` for all commands and options. For example:
+CLI binary (`toshi-code-search`), shared Unix-socket / stdio JSON-RPC v2 daemon,
+disk-backed shard/delta/parse caches, Linux `inotify` freshness watcher, and opt-in
+Linux `jemalloc` allocator tuning.
+
+## Install & CLI
+
+```sh
+# Linux (recommended: enables tuned jemalloc + tree-sitter C heap routing + idle page purging)
+cargo install toshi-code-search-server --features jemalloc
+
+# macOS / other targets
+cargo install toshi-code-search-server
+```
+
+Use `toshi-code-search help` for all 11 commands and options (`search`, `auto`, `trace`,
+`skeleton`, `atlas`, `slice`, `status`, `prewarm`, `ping`, `serve`, `help`). Examples:
 
 ```sh
 toshi-code-search search -g '*.rs' prompt cache prefix
 toshi-code-search trace --diff working --direction callers
 toshi-code-search skeleton -C project src/lib.rs --json
+toshi-code-search atlas -p src/engine
+toshi-code-search slice evaluate_call verdict
 toshi-code-search status --standalone
 toshi-code-search ping --no-spawn
 ```
 
 On Unix, the CLI connects to `--socket PATH`, `TOSHI_CODE_SEARCH_SOCKET`, or
 `$XDG_RUNTIME_DIR/toshi-index/v1.sock`, starting a daemon with a 600-second idle
-timeout as needed. Use a private socket directory (0700). Without a usable
-default socket, commands run locally. Use `--standalone` or set
-`TOSHI_CODE_SEARCH_SHARED_DAEMON=0` to skip automatic discovery. An explicit
-socket never silently falls back. `ping` requires a daemon; `prewarm` queues a
-background walk on the daemon and waits for the walk when run locally.
+timeout as needed. Use a private socket directory (`0700`). Without a usable default
+socket, commands run locally. Use `--standalone` or set
+`TOSHI_CODE_SEARCH_SHARED_DAEMON=0` to skip automatic discovery. An explicit socket
+never silently falls back.
 
 `--json` prints the RPC result (including the session token for `ping`).
-`status` uses `git_snapshot`. Exit codes: 0 success, 1 execution error, 2 usage
+`status` uses `git_snapshot`. Exit codes: `0` success, `1` execution error, `2` usage
 or invalid arguments.
 
-## Service
+## Feature Flags & Allocator Tuning
 
-Run `toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES]
-[--parent-pid PID]` to keep a workspace index warm. The default idle timeout is `300` seconds (`0` disables idle
-exit). The library exposes the same entry point as `toshi_code_search_server::run()`,
-programmatic configuration via `server::serve_with_config(ServeConfig)`, and disk-backed
-indexing in `disk`.
+| Feature | Use |
+| --- | --- |
+| default (empty) | CLI, UDS/stdio JSON-RPC v2 daemon, mmap v17 shards + `.tshdelta` overlays, `inotify` freshness watcher. |
+| `jemalloc` | On Linux, links `tikv-jemallocator` with tuned `_rjem_malloc_conf`, routes Tree-sitter's C allocator (`ts_set_allocator`), and wires `arena.4096.purge` + `thread.idle` purge hooks via `install_linux_jemalloc!()` and `allocator::init_allocator()`. |
 
-Memory caps take precedence in order **CLI flag > environment variable > built-in default**
-(repeated valid CLI flags are last-wins, and `--idle-secs 0` continues to disable idle exit):
+Wrapper binaries embedding `toshi-code-search-server` can reuse the exact same tuning:
 
-- **Shared workspace pool capacity** (`--pool-capacity <N>` / `TOSHI_CODE_SEARCH_POOL_CAPACITY`):
-  built-in default `2`, bounded to `1..=16`. Positive values above `16` clamp to `16`.
-- **Background prewarm byte ceiling** (`--prewarm-max-bytes <BYTES>` / `TOSHI_CODE_SEARCH_PREWARM_MAX_BYTES`):
-  built-in default `64 MiB` (`67108864`), bounded to `1 MiB..=512 MiB`. Positive values below
-  `1 MiB` clamp to `1 MiB` and values above `512 MiB` clamp to `512 MiB`.
-- **Environment vs CLI validation**:
-  - Environment variables: missing, empty, invalid, overflowing, or `0` values fall back to
-    the built-in default.
-  - CLI flags: missing, malformed, negative, or overflowing values (and unknown flags) exit
-    with status `2`. Passing `0` on the CLI overrides any environment variable and selects the
-    built-in default (including when forwarded via `Some(0)` in `toshi-code-search-client`'s
-    `SpawnLimits`); omitting a flag leaves environment-variable and default resolution to the
-    server.
+```rust,ignore
+toshi_code_search_server::install_linux_jemalloc!();
 
-The service stops when stdin closes, on `shutdown`, or when its parent process dies: Linux
-signals it, and on macOS it watches the parent named by `--parent-pid` (it exits at once if that
-is not its parent; other systems accept the flag and ignore it). It waits about a second for
-background work, and `run()` exits the process with status `1` if stopping takes over 2 seconds.
-
-Send one JSON request per line on stdin and match stdout replies by `id`.
-Frames are limited to 16 MiB, excluding the newline. For example:
-
-```json
-{"id":1,"method":"outline","params":{"path":"lib.rs","content":"pub fn add() {}","max_bytes":1024}}
+fn main() {
+    toshi_code_search_server::allocator::init_allocator();
+    std::process::exit(toshi_code_search_server::run());
+}
 ```
 
-The `protocol` module defines the request and response types for `search`, `outline`,
-`prewarm`, `invalidate`, `cancel` and `shutdown`. Run the service only for a trusted
-caller: it reads local files under the permissions of its process.
+## Service (`serve`) & Memory Bounds
 
-## Read policy
+Run `toshi-code-search serve [--idle-secs N] [--pool-capacity N] [--prewarm-max-bytes BYTES] [--parent-pid PID | --socket PATH]`
+to keep workspace indexes warm. Built-in server defaults: `300` s idle timeout (`0` disables idle exit),
+`2` pooled workspaces (`1..=16`), `64 MiB` prewarm byte cap (`1 MiB..=512 MiB`), and `128 MiB`
+deduplicated pool byte budget (`TOSHI_CODE_SEARCH_POOL_MAX_BYTES`).
 
-`search`, `prewarm` and `git_snapshot` take `sandbox`, the asking session's
-`read_denies` and `read_exceptions`. Entries are absolute paths, `~/`-rooted paths,
-workspace-relative paths or `**/` globs, and hold under the workspace's spelled and
-resolved names. A denied file is refused before it is read, parsed, cached or shown to
-`git diff`, and an answer is the same as if the file did not exist.
+Precedence is **CLI flag > environment variable > built-in default** (`0` on the CLI overrides env vars
+and selects the built-in default). On idle sweeps, `advise_idle_shards()` clears decoded `SEC_GRAPH` /
+`SEC_MENTIONS` LRU frame caches (`clear_decoded_caches()`), runs `MADV_DONTNEED`, clears transient
+caches (`verify` manifests, snippets, L1 parse blobs), and triggers the allocator purge hook.
 
-- Indexes, manifests and on-disk shards are kept apart by policy, so only sessions with the
-  same policy share one.
-- Without `sandbox`, `prewarm` walks nothing (`{"ok":true,"skipped":"no_policy"}`) and
-  `search` answers from an index private to its session.
-- `caller_check` stays `partial` wherever a deny could hide a caller, whether or not a
-  file is there. Narrow with `path_prefix` to a folder no deny reaches to certify it.
-- Dotenv files, private keys and credential files are never read, under any policy. Only
-  `.env.example`, `.env.sample`, `.env.template` and `<name>.env.` with those endings are.
+## Protocol, Provenance & Read Policy
 
-## Provenance
+Speaks newline-delimited JSON-RPC v2 (`PROTOCOL_VERSION = 2`, 16 MiB frame cap) for
+`ping`, `search`, `outline`, `prewarm`, `git_snapshot`, `invalidate`, `cancel`, and
+`shutdown`, with structured provenance (`PROVENANCE_VERSION = 1`) and policy-partitioned
+`sandbox` read enforcement.
 
-A `search` reply lists in `provenance.blocks` the byte range of each part of `text` and
-every file that part names, and in `referenced_paths` their union, at most 64 files. Past
-that, or past `max_bytes`, whole blocks are dropped and `truncated` is set; a file is never
-left out for text that is kept.
+See the full guides in the repository:
+- [`docs/cli.md`](../../docs/cli.md)
+- [`docs/architecture.md`](../../docs/architecture.md)
+- [`docs/shard-format.md`](../../docs/shard-format.md)
+- [`docs/protocol.md`](../../docs/protocol.md)
 
 Dual-licensed under Apache-2.0 or MIT.
