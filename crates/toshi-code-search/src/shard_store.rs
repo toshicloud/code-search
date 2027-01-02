@@ -26,8 +26,17 @@ pub trait ContentBacking: Send + Sync {
     fn read_verified(&self, workspace_root: &str, rel_path: &str, expected_sha256: &[u8; 32]) -> Option<String>;
 }
 
+/// Maximum size of one complete sealed workspace overlay, including its trailer.
+pub const MAX_DELTA_BYTES: usize = 4 * 1024 * 1024;
+
 /// Keeps the immutable base shards of code search indexes, by key.
 pub trait IndexShardStore: Send + Sync {
+    /// An exact-workspace overlay, never a candidate base shard.
+    fn load_delta(&self, _key: &str) -> Option<Vec<u8>> { None }
+
+    /// Return false if this store cannot persist overlays.
+    fn store_delta(&self, _key: &str, _bytes: &[u8]) -> bool { false }
+
     /// Independent writer and reader for one private, already unlinked run.
     /// Stores without scratch space keep the live-index build path.
     fn create_scratch_file(&self) -> Option<(std::fs::File, std::fs::File)> {
@@ -116,6 +125,7 @@ pub trait IndexShardStore: Send + Sync {
 /// An [`IndexShardStore`] in this process's heap, which counts its loads and writes.
 #[derive(Default)]
 pub struct InMemoryShardStore {
+    deltas: Option<Mutex<HashMap<String, Vec<u8>>>>,
     shards: Mutex<HashMap<String, ShardBytes>>,
     opened: Mutex<HashMap<String, Weak<ImmutableShard>>>,
     lineage_ids: Mutex<HashMap<String, String>>,
@@ -129,6 +139,12 @@ impl InMemoryShardStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A store that also keeps overlay segments. By default this test store
+    /// models base-only hosts, including their full-reseal fallback.
+    pub fn with_deltas() -> Self {
+        Self { deltas: Some(Mutex::default()), ..Self::default() }
     }
 
     /// Associate `workspace_root` with repository lineage id `repo_id` for cross-worktree shard lookup in tests.
@@ -156,12 +172,26 @@ impl InMemoryShardStore {
 
     /// Drop every shard; the counters keep counting.
     pub fn clear(&self) {
+        if let Some(deltas) = &self.deltas {
+            deltas.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
         self.shards.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.opened.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
 impl IndexShardStore for InMemoryShardStore {
+    fn load_delta(&self, key: &str) -> Option<Vec<u8>> {
+        self.deltas.as_ref()?.lock().ok()?.get(key).cloned()
+    }
+
+    fn store_delta(&self, key: &str, bytes: &[u8]) -> bool {
+        let Some(deltas) = &self.deltas else { return false };
+        if bytes.is_empty() || bytes.len() > MAX_DELTA_BYTES { return false; }
+        deltas.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_owned(), bytes.to_vec());
+        true
+    }
+
     fn load_shard(&self, key: &str) -> Option<ShardBytes> {
         let found = self.shards.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned();
         let counter = if found.is_some() { &self.load_hits } else { &self.load_misses };
@@ -229,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seal_stream_preserves_v16_bytes_and_length() {
+    fn seal_stream_preserves_v17_bytes_and_length() {
         use crate::engine::CodeSearchIndex;
         let mut index = CodeSearchIndex::new();
         for (path, text) in [
@@ -242,7 +272,7 @@ mod tests {
         let store = InMemoryShardStore::new();
         assert!(index.seal_to_shard(&store, "original"));
         let original = store.load_shard("original").unwrap();
-        assert_eq!(crate::sha256::sha256_hex(original.as_ref().as_ref()), "f5a3e35c4214e65756865cc9f004882fc23dda8d8fac78456185db623c154eae");
+        assert_eq!(crate::sha256::sha256_hex(original.as_ref().as_ref()), "3fa68970ed39e656a779a62f3900651bc795a06ab0eecda62523f3daa5b6848a");
         assert!(index.seal_to_shard(&store, "reseal"));
         let resealed = store.load_shard("reseal").unwrap();
         assert_eq!(original.as_ref().as_ref(), resealed.as_ref().as_ref());

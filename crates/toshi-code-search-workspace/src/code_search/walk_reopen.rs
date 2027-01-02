@@ -13,9 +13,9 @@ use crate::parse_cache::is_valid_hex64;
 /// The fewest files a whole walk of the workspace holds before it is sealed into a base shard.
 pub(super) const SHARD_MIN_FILES: usize = 64;
 
-/// State accumulated during a whole-workspace walk when cached shard candidates exist for this workspace or repo.
+/// State accumulated during a whole-workspace walk with an attached shard store.
 pub(super) struct ReopenPlan {
-    /// Candidate `TSHCS001` shard keys in priority order: exact saved manifest key first, then repo lineage keys.
+    /// Saved manifest first; lineage keys are appended only on an overlay miss.
     candidate_keys: Vec<String>,
     /// Live walked files mapped to their validated `"sha256:<hex64>"` digest (stripped to lowercase hex64) when
     /// provided by `stat`.
@@ -59,10 +59,9 @@ impl WorkspaceCodeSearch {
             .map(|repo_id| partitioned_lineage(repo_id, self.partition.as_deref()))
     }
 
-    /// Build a [`ReopenPlan`] when a shard store is attached and at least one candidate shard key exists from either
-    /// this workspace's saved manifest or its repository lineage (`repo_lineage_id` -> `repo_shards`).
+    /// Defer lineage I/O until after the exact overlay lookup.
     pub(super) fn start_reopen_plan(&self) -> Option<ReopenPlan> {
-        let store = self.shard_store.as_ref()?;
+        self.shard_store.as_ref()?;
         let mut keys = Vec::new();
         if let Some(manifest) = self.parse_cache.as_ref().and_then(|c| {
             c.load_manifest(&manifest_id(
@@ -77,16 +76,6 @@ impl WorkspaceCodeSearch {
         {
             keys.push(shard_key(self.partition.as_deref(), hashes.into_iter()));
         }
-        if let Some(repo_id) = self.lineage_id(store.as_ref()) {
-            for key in store.repo_shards(&repo_id) {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-        }
-        if keys.is_empty() {
-            return None;
-        }
         Some(ReopenPlan {
             candidate_keys: keys,
             live_digests: BTreeMap::new(),
@@ -98,14 +87,32 @@ impl WorkspaceCodeSearch {
     /// Try mounting the best candidate shard from `plan` (`>= 70%` overlap with live files) as this empty index's
     /// base layer with tombstones for deleted/modified/ignored/escaped docs.
     ///
-    /// Returns `Some(live_base_bytes)` and retains ONLY the unmatched delta files in `queued` when mounted; returns
-    /// `None` (leaving `queued` intact for a full cold walk) when no candidate qualifies.
+    /// Return live bytes and the base key, or no key for an exact hit.
     pub(super) fn apply_nearest_shard(
         &mut self,
-        plan: ReopenPlan,
+        mut plan: ReopenPlan,
         queued: &mut Vec<(String, String)>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<String>)> {
         let store = self.shard_store.clone()?;
+        if let Some(files) = plan.live_digests.iter().map(|(path, digest)| {
+            Some((path.as_str(), hex32(digest.as_deref()?)?))
+        }).collect::<Option<Vec<_>>>() {
+            let exact = shard_key(self.partition.as_deref(), files.into_iter());
+            if let Some(bytes) = self.index.reopen_delta_in(
+                store.as_ref(), &exact, &plan.live_digests, self.max_indexed_bytes, Some(&self.workspace_root),
+            ) {
+                queued.clear();
+                self.bump();
+                return Some((bytes, None));
+            }
+        }
+        if let Some(repo_id) = self.lineage_id(store.as_ref()) {
+            for key in store.repo_shards(&repo_id) {
+                if !plan.candidate_keys.contains(&key) {
+                    plan.candidate_keys.push(key);
+                }
+            }
+        }
         let (matched_paths, live_base_bytes, matched_key) = self.index.reopen_nearest_shard_in(
             store.as_ref(),
             &plan.candidate_keys,
@@ -122,7 +129,21 @@ impl WorkspaceCodeSearch {
         {
             store.record_repo_shard(&repo_id, &matched_key);
         }
-        Some(live_base_bytes)
+        let exact = queued.is_empty() && !self.index.needs_reseal(false);
+        Some((live_base_bytes, (!exact).then_some(matched_key)))
+    }
+
+    pub(super) fn persist_overlay(&self, base_key: &str) -> bool {
+        self.shard_store.as_ref().is_some_and(|store| {
+            let key = self.index_key();
+            key != base_key && self.index.seal_delta_to_store(store.as_ref(), &key, base_key)
+        })
+    }
+
+    fn index_key(&self) -> String {
+        shard_key(self.partition.as_deref(), self.index.sorted_paths().into_iter().map(|rel| {
+            (rel, self.index.file_sha256_bytes(rel).unwrap_or([0u8; 32]))
+        }))
     }
 
     /// Seal the index into a base shard in the shard store, where there is one, keyed by what it holds
@@ -131,16 +152,7 @@ impl WorkspaceCodeSearch {
         let Some(store) = self.shard_store.as_ref().map(Arc::clone) else {
             return;
         };
-        let index = &self.index;
-        let key = shard_key(
-            self.partition.as_deref(),
-            index.sorted_paths().into_iter().map(|rel| {
-                (
-                    rel,
-                    index.file_sha256_bytes(rel).unwrap_or([0u8; 32]),
-                )
-            }),
-        );
+        let key = self.index_key();
         if self
             .index
             .seal_to_shard_in(store.as_ref(), &key, Some(&self.workspace_root))
@@ -151,14 +163,14 @@ impl WorkspaceCodeSearch {
     }
 }
 
-/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v16\0` (so an earlier version's key never
+/// The key a shard of `files` is kept under: the SHA-256 of `TSHCS001\0v17\0` (so an earlier version's key never
 /// names it), the policy partition it was walked under and a NUL, then, per path in order, its length (`u32` LE),
 /// its bytes and its text's raw SHA-256.
 pub(super) fn shard_key<'a>(
     partition: Option<&str>,
     files: impl Iterator<Item = (&'a str, [u8; 32])>,
 ) -> String {
-    let mut named = b"TSHCS001\0v16\0".to_vec();
+    let mut named = b"TSHCS001\0v17\0".to_vec();
     named.extend_from_slice(partition.unwrap_or_default().as_bytes());
     named.push(0);
     for (rel, sha) in files {
@@ -465,6 +477,73 @@ mod tests {
             .edit_prep()
             .prepare("/w/foo.env.ts", "export function hush() {}\n");
         assert_eq!(edit.parses(), 0);
+    }
+
+    #[test]
+    fn exact_delta_reopens_five_changes_without_source_reads_or_lineage() {
+        let store = Arc::new(InMemoryShardStore::with_deltas());
+        let repo = "d".repeat(64);
+        store.set_repo_lineage("/base", &repo);
+        store.set_repo_lineage("/edited", &repo);
+        let walk = |root: &str, files: &[(String, String)], reads: usize| {
+            let fs = DigestCountingFs::new(files);
+            let mut view = WorkspaceCodeSearch::new(root).unwrap().with_shard_store(store.clone());
+            assert_eq!(view.index_workspace(&fs, None).unwrap().indexed, files.len());
+            assert_eq!(fs.reads.borrow().len(), reads);
+            view
+        };
+        let original = walk("/base", &repo_files("/base", 128), 128);
+        let mut files = repo_files("/edited", 128);
+        files.drain(4..6);
+        for (i, (_, text)) in files.iter_mut().enumerate().take(4).skip(1) {
+            *text = format!("pub fn edited_{i}() -> usize {{ shared_target() + {i} }}\n");
+        }
+        for i in 1..=2 {
+            files.push((format!("/edited/src/add{i}.rs"),
+                format!("pub fn extra_{i}() -> usize {{ edited_{i}() }}\n")));
+        }
+        let edited = walk("/edited", &files, 5);
+        let key = edited.index_key();
+        let delta = store.load_delta(&key).unwrap();
+        let base = store.load_shard(&original.index_key()).unwrap();
+        assert_eq!(&delta[..8], b"TSHCD001");
+        assert!(delta.len() < base.as_ref().as_ref().len() / 2);
+        assert!(store.load_shard(&key).is_none());
+        drop(edited);
+        store.set_repo_lineage("/edited", "e".repeat(64));
+        let reopened = walk("/edited", &files, 0);
+        assert_eq!(store.writes(), 1);
+        assert!(reopened.index.has_base_shard() && !reopened.index.is_sealed());
+        assert!(!reopened.has_file("src/f04.rs"));
+        let mut fresh = WorkspaceCodeSearch::new("/edited").unwrap();
+        fresh.index_workspace(&DigestCountingFs::new(&files), None).unwrap();
+        for query in ["shared_target", "edited_1", "extra_2", "deleted_four_unique", "item_42"] {
+            assert_eq!(reopened.search(query, 200), fresh.search(query, 200));
+        }
+        let caps = GraphCaps {callers: 200, tests: 200, callees: 200};
+        for path in ["src/f00.rs", "src/f01.rs", "src/add1.rs"] {
+            let symbol = &fresh.symbols_in(path)[0];
+            let graph = fresh.symbol_graph(path, symbol, caps, |_| true);
+            assert_eq!(reopened.symbol_graph(path, symbol, caps, |_| true), graph);
+            assert_eq!(reopened.transitive_callers(path, symbol, 3, 200, |_| true),
+                fresh.transitive_callers(path, symbol, 3, 200, |_| true));
+            assert_eq!(reopened.transitive_callees(path, symbol, 3, 200, |_| true),
+                fresh.transitive_callees(path, symbol, 3, 200, |_| true));
+            assert_eq!(reopened.caller_check(path, symbol, &graph, |_| true),
+                fresh.caller_check(path, symbol, &graph, |_| true));
+        }
+        store.set_repo_lineage("/edited", &repo);
+        for mut bad in [delta.clone(), delta[..delta.len()-1].to_vec()] {
+            if bad.len() == delta.len() { bad[80] ^= 1; }
+            assert!(store.store_delta(&key, &bad));
+            let recovered = walk("/edited", &files, 5);
+            assert_eq!(recovered.search("extra_1", 10), fresh.search("extra_1", 10));
+        }
+        store.clear();
+        assert!(store.store_delta(&key, &delta));
+        let rebuilt = walk("/edited", &files, 128);
+        assert_eq!(rebuilt.search("edited_2", 10), fresh.search("edited_2", 10));
+        assert_eq!(store.writes(), 2);
     }
 
     #[test]

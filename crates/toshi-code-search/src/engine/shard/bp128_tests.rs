@@ -2,6 +2,11 @@
 
 use super::*;
 
+    fn unpack_128(bytes: &[u8], width: u8, out: &mut [u32; BP128_BLOCK_SIZE]) -> Option<usize> {
+        for (i,v) in out.iter_mut().enumerate() { *v = lane(bytes,width,i)?; }
+        Some(packed_len(out.len(),width))
+    }
+
     #[test]
     fn pack_unpack_roundtrips_every_bitwidth_0_to_32() {
         for width in 0u8..=32 {
@@ -19,8 +24,8 @@ use super::*;
                 assert_eq!(bit_width(&input), 0);
             }
             let mut buf = Vec::new();
-            pack_128(&input, width, &mut buf);
-            assert_eq!(buf.len(), packed_bytes(width));
+            pack(input.into_iter(), width, &mut buf);
+            assert_eq!(buf.len(), packed_len(128, width));
             let mut out = [u32::MAX; BP128_BLOCK_SIZE];
             assert_eq!(unpack_128(&buf, width, &mut out), Some(buf.len()));
             assert_eq!(out, input);
@@ -38,9 +43,9 @@ use super::*;
 
     #[test]
     fn doc_and_field_lists_roundtrip_boundary_lengths_and_skip() {
-        for &len in &[128usize, 129, 255, 256, 513] {
+        for &len in &[16usize, 17, 127, 128, 129, 255, 256, 513] {
             let docs: Vec<u32> = (0..len as u32).map(|i| i * 5 + (i % 5)).collect();
-            let pairs: Vec<(u32, u32)> = docs.iter().enumerate().map(|(i, &d)| (d, (i % 17) as u32)).collect();
+            let pairs: Vec<(u32, u32)> = docs.iter().enumerate().map(|(i, &d)| (d, (i % 17 + 1) as u32)).collect();
             let max_doc = *docs.last().unwrap() as usize + 1;
 
             let mut doc_buf = Vec::new();
@@ -88,18 +93,18 @@ use super::*;
         assert_eq!(Bp128DocCursor::validate(&bad_last, 0, 256, 1000), None);
         // Doc id out of bounds.
         assert_eq!(Bp128DocCursor::validate(&doc_buf, 0, 256, 510), None);
-        // Length 127 rejected.
-        assert!(encode_doc_list(&docs[..127], &mut Vec::new()).is_err());
+        // Below the v17 threshold.
+        assert!(encode_doc_list(&docs[..15], &mut Vec::new()).is_err());
 
         let pairs: Vec<(u32, u32)> = docs.iter().map(|&d| (d, 3)).collect();
         let mut field_buf = Vec::new();
         encode_field_list(&pairs, &mut field_buf).unwrap();
         assert_eq!(Bp128FieldCursor::validate(&field_buf[..field_buf.len() - 1], 0, 256, 1000), None);
         let mut bad_tf_width = field_buf.clone();
-        let tf_width_at = 2 * SKIP_ENTRY_LEN + 1 + packed_bytes(bytes_width(&field_buf, 2 * SKIP_ENTRY_LEN));
+        let tf_width_at = 2 * SKIP_ENTRY_LEN + 1 + packed_len(128, bytes_width(&field_buf, 2 * SKIP_ENTRY_LEN));
         bad_tf_width[tf_width_at] = 33;
         assert_eq!(Bp128FieldCursor::validate(&bad_tf_width, 0, 256, 1000), None);
-        assert!(encode_field_list(&pairs[..127], &mut Vec::new()).is_err());
+        assert!(encode_field_list(&pairs[..15], &mut Vec::new()).is_err());
     }
 
     #[test]

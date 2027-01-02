@@ -40,6 +40,8 @@ use crate::disk::{OPEN_FILE, open_at};
 mod mmap_shard;
 #[cfg(unix)]
 use mmap_shard::MmapShard;
+#[path = "shard_delta.rs"]
+mod shard_delta;
 
 /// How many shards the store keeps before it drops the least recently used.
 pub const DEFAULT_MAX_SHARDS: usize = 32;
@@ -210,6 +212,9 @@ impl DiskShardStore {
             let held: Vec<_> = live.values().filter_map(Weak::upgrade).collect();
             drop(live);
             for shard in &held {
+                if let Some(opened) = shard.opened.lock().unwrap_or_else(PoisonError::into_inner).upgrade() {
+                    opened.clear_decoded_caches();
+                }
                 if let ShardBacking::Mmap(mapping) = &shard.bytes {
                     mapping.advise_dontneed();
                 }
@@ -323,12 +328,12 @@ impl DiskShardStore {
     }
 
     #[cfg(not(unix))]
-    fn unlink_shard_file(&self, _dir: &OwnedFd, key: &str, _name: &CStr) -> bool {
+    fn unlink_shard_file(&self, _dir: &OwnedFd, _key: &str, name: &CStr) -> bool {
         let path = self
             .root
             .path()
             .join(SHARDS_DIR)
-            .join(format!("{key}{SHARD_SUFFIX}"));
+            .join(name.to_string_lossy().as_ref());
         match std::fs::remove_file(&path) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -436,14 +441,7 @@ impl DiskShardStore {
                 }
                 continue;
             }
-            if !is_shard_name(&name) {
-                continue;
-            }
-            let Some(key) = name
-                .to_str()
-                .ok()
-                .and_then(|n| n.strip_suffix(SHARD_SUFFIX))
-            else {
+            let Some(key) = shard_delta::retention_key(&name) else {
                 continue;
             };
             if name.as_c_str() != keep
@@ -471,10 +469,7 @@ impl DiskShardStore {
             if name.as_c_str() == keep {
                 continue;
             }
-            if let Some(key) = name
-                .to_str()
-                .ok()
-                .and_then(|n| n.strip_suffix(SHARD_SUFFIX))
+            if let Some(key) = shard_delta::retention_key(&name)
                 && !referenced.contains(key)
                 && self.unlink_shard_file(dir, key, &name)
             {
@@ -486,6 +481,14 @@ impl DiskShardStore {
 }
 
 impl IndexShardStore for DiskShardStore {
+    fn load_delta(&self, key: &str) -> Option<Vec<u8>> {
+        self.read_delta(key)
+    }
+
+    fn store_delta(&self, key: &str, bytes: &[u8]) -> bool {
+        self.write_delta(key, bytes).is_some()
+    }
+
     #[cfg(unix)]
     fn create_scratch_file(&self) -> Option<(File, File)> {
         super::safe_fs::scratch_pair(self.shards_dir(true)?)
@@ -643,14 +646,6 @@ fn shard_name(key: &str) -> Option<CString> {
         return None;
     }
     CString::new(format!("{key}{SHARD_SUFFIX}")).ok()
-}
-
-/// Whether `name` is a shard's file name: a valid key and the suffix, never a temporary file.
-fn is_shard_name(name: &CStr) -> bool {
-    name.to_str()
-        .ok()
-        .and_then(|n| n.strip_suffix(SHARD_SUFFIX))
-        .is_some_and(is_valid_hex64)
 }
 
 #[cfg(unix)]

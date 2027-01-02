@@ -46,7 +46,7 @@ pub(super) fn encode(
     let end = out.len();
     let mut best = end - start;
     let mut flag = 0;
-    if df >= bp128::BP128_BLOCK_SIZE {
+    if df >= bp128::MIN_DF {
         match list {
             List::Docs(ids) => bp128::encode_doc_list(ids, out)?,
             List::Field(pairs) => bp128::encode_field_list(pairs, out)?,
@@ -87,7 +87,8 @@ mod tests {
         let mut cursor = postings::PostingCursor::new(&bytes, meta, 129);
         assert_eq!(cursor.block_bound(), Some((127, 0)));
         assert_eq!(cursor.nth(127), Some((127, 0)));
-        assert_eq!(cursor.block_bound(), None);
+        assert_eq!(cursor.block_bound(), Some((128, 0)));
+        assert!(postings::PostingCursor::validate_in(&bytes, meta, 129, 0).is_none());
         bytes[10] = 1;
         assert!(postings::PostingCursor::validate_in(&bytes, meta, 129, 0).is_none());
     }
@@ -111,10 +112,12 @@ mod tests {
         }
         let mut out = vec![];
         let meta = encode(List::Docs(&dense[..100]), 300, &mut out, 0).unwrap();
-        assert_eq!(meta & FLAG_OMITTED_ALL, FLAG_BITSET);
+        assert_eq!(meta & FLAG_OMITTED_ALL, FLAG_BP128);
         let pairs: Vec<_> = sparse.iter().map(|&id| (id, 1)).collect();
+        out.clear();
         let meta = encode(List::Field(&pairs), 60_000, &mut out, 0).unwrap();
-        assert_eq!(meta & (FLAG_BITSET | FLAG_BP128), 0);
+        assert_eq!(meta & (FLAG_BITSET | FLAG_BP128), FLAG_BP128);
+        assert_ne!(out[8] & pef::TAG, 0);
         assert!(std::mem::size_of::<postings::PostingCursor>() <= 80);
     }
 }

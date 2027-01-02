@@ -630,11 +630,11 @@ fn shard_graph_open_refuses_reexport_mismatch_and_duplicate_rows() {
 }
 
 #[test]
-fn shard_open_rejects_v6_through_v15_and_unknown_shards_at_v16() {
-    assert_eq!(VERSION, 16);
+fn shard_open_rejects_v6_through_v16_and_unknown_shards_at_v17() {
+    assert_eq!(VERSION, 17);
     let current = sample_with(graph_input());
     assert!(open(current.clone()).unwrap().compiler_edges().is_empty());
-    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99] {
         refuses(&current, "old shard header", |b| put_u32(b, 8, version));
     }
 }
