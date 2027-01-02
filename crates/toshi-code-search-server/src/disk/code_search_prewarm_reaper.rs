@@ -143,6 +143,7 @@ pub(super) fn reap_once_with(
         crate::workspace::pack::code_search::clear_lazy_scan_scratch();
         crate::workspace::pack::code_search::clear_skeleton_file_cache();
         crate::workspace::code_search::clear_cochange_cache();
+        crate::workspace::test_reports::clear_verify_manifest_cache();
         CodeSearchCache::clear_all_cold_discovery_caches();
         release_allocator_memory();
     } else {

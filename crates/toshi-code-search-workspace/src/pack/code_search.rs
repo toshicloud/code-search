@@ -372,7 +372,6 @@ pub fn run_code_search_with_cancel(
         }
     }
     let lazy_eligible = !index_ready
-        && !has_prefix
         && args.diff_kind() == Ok(None)
         && matches!(args.mode(), Ok(SearchMode::Search | SearchMode::Auto))
         && args.to.as_deref().is_none_or(|to| to.trim().is_empty())
@@ -387,7 +386,7 @@ pub fn run_code_search_with_cancel(
         if let Some(root) = shared.as_deref() {
             if !lock::read(search).is_workspace_indexed() {
                 if lazy_eligible {
-                    deferred_shared_wait = true;
+                    deferred_shared_wait = !has_prefix;
                 } else {
                     let _ = coord.wait_or_cancel_in_flight(root, policy, is_cancelled);
                     if is_cancelled() {
@@ -397,8 +396,8 @@ pub fn run_code_search_with_cancel(
             }
         } else if !session_warm && pooled.is_none() {
             if lazy_eligible {
-                deferred_pooled_wait = true;
-            } else {
+                deferred_pooled_wait = !has_prefix;
+            } else if !has_prefix {
                 pooled = coord.wait_or_cancel_in_flight(&workspace, policy, is_cancelled);
                 if is_cancelled() {
                     return Err(Failure::Host(FsError::cancelled()));

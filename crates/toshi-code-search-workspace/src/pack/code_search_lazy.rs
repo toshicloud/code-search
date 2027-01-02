@@ -233,11 +233,12 @@ impl Fs for ReplayListFs<'_> {
     }
 }
 
-/// Attempt zero-wait cold Lazy-AST search for an unindexed whole-workspace `Search` or `Auto` query.
+/// Attempt zero-wait cold Lazy-AST search for an unindexed whole-workspace or subtree `Search`/`Auto` query.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_lazy_search(
     workspace: &str,
     under: &str,
+    subtree: Option<(&str, &str)>,
     max_file_bytes: usize,
     args: &CodeSearchArgs,
     fs: &dyn Fs,
@@ -261,20 +262,36 @@ pub(super) fn try_lazy_search(
         ephemeral = ephemeral.with_git_history(provider);
     }
 
-    let discovered_files: Arc<Vec<(String, String)>> = match services
-        .cache
-        .get_cold_discovery(workspace, policy, DEFAULT_MAX_INDEXED_FILES)
-        .filter(|files| files.len() >= min_files)
-    {
+    let scope_prefix = subtree.map(|(_, prefix)| prefix);
+    let cached_discovery = if subtree.is_none() {
+        services
+            .cache
+            .get_cold_discovery(workspace, policy, DEFAULT_MAX_INDEXED_FILES)
+            .filter(|files| files.len() >= min_files)
+    } else {
+        None
+    };
+    let discovered_files: Arc<Vec<(String, String)>> = match cached_discovery {
         Some(cached) => cached,
         None => {
-            let discovered = match ephemeral.discover_files_with_cancel(
-                fs,
-                policy,
-                DEFAULT_MAX_INDEXED_FILES,
-                min_files,
-                is_cancelled,
-            ) {
+            let discovered = match subtree {
+                Some((folder, _)) => ephemeral.discover_subtree_files_with_cancel(
+                    fs,
+                    policy,
+                    folder,
+                    DEFAULT_MAX_INDEXED_FILES,
+                    min_files,
+                    is_cancelled,
+                ),
+                None => ephemeral.discover_files_with_cancel(
+                    fs,
+                    policy,
+                    DEFAULT_MAX_INDEXED_FILES,
+                    min_files,
+                    is_cancelled,
+                ),
+            };
+            let discovered = match discovered {
                 Ok(discovered) => discovered,
                 Err(err) if is_walk_cancelled(&err) => return LazyOutcome::Cancelled,
                 Err(err) => return LazyOutcome::Error(err),
@@ -283,12 +300,14 @@ pub(super) fn try_lazy_search(
                 return LazyOutcome::BelowThreshold(discovered.cached_lists);
             }
             let files = Arc::new(discovered.files);
-            services.cache.put_cold_discovery(
-                workspace,
-                policy,
-                DEFAULT_MAX_INDEXED_FILES,
-                Arc::clone(&files),
-            );
+            if subtree.is_none() {
+                services.cache.put_cold_discovery(
+                    workspace,
+                    policy,
+                    DEFAULT_MAX_INDEXED_FILES,
+                    Arc::clone(&files),
+                );
+            }
             files
         }
     };
@@ -345,7 +364,7 @@ pub(super) fn try_lazy_search(
 
     let answer = if verified.is_empty() {
         if in_scope_count == 0 {
-            let scope = Scope::new(None, &[], policy, fs)
+            let scope = Scope::new(scope_prefix, &[], policy, fs)
                 .with_services(services)
                 .with_glob(selection.glob.as_ref());
             answer_hits(&ephemeral, &search_args, &[], under, &scope)
@@ -378,7 +397,7 @@ pub(super) fn try_lazy_search(
         if is_cancelled() {
             return LazyOutcome::Cancelled;
         }
-        let scope = Scope::new(None, &[], policy, fs)
+        let scope = Scope::new(scope_prefix, &[], policy, fs)
             .with_services(services)
             .with_glob(selection.glob.as_ref());
         {
@@ -396,7 +415,9 @@ pub(super) fn try_lazy_search(
         answer_hits(&ephemeral, &search_args, &hits, under, &scope)
     };
 
-    if let Some(coord) = services.cache.prewarm_coordinator()
+    // Subtree cold queries never allocate or enqueue a shared whole-workspace prewarm.
+    if subtree.is_none()
+        && let Some(coord) = services.cache.prewarm_coordinator()
         && policy.is_some()
     {
         coord.start_background_prewarm(workspace, policy);

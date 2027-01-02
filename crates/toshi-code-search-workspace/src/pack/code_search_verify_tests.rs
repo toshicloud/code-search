@@ -631,3 +631,63 @@ fn verified_clean_generation_skips_verify_digests_only_at_matching_generation() 
     stale_scope.confirm(&index, ["app/core.py", "app/caller.py"]);
     assert_eq!(spy_stale.calls.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn verify_manifest_cache_reuses_same_generation_and_invalidates_on_change() {
+    use crate::test_reports::{
+        Ecosystem, TestReportIndex, VerifyTarget, build_verify_commands_cached,
+        clear_verify_manifest_cache,
+    };
+
+    clear_verify_manifest_cache();
+    let files = [
+        ("/w/Cargo.toml", "[package]\nname = \"demo-pkg\"\n"),
+        ("/w/src/lib.rs", "pub fn alpha() {}\n"),
+    ];
+    let target = [VerifyTarget {
+        ecosystem: Ecosystem::Rust,
+        rel_path: "src/lib.rs".into(),
+        test_name: Some("alpha".into()),
+    }];
+    let index = TestReportIndex::default();
+
+    // First call reads Cargo.toml once and returns it for provenance.
+    let fs1 = MemFs::new(&files);
+    let (cmds1, reads1) = build_verify_commands_cached(&fs1, None, "/w", 7, &index, &target);
+    assert_eq!(cmds1.len(), 1);
+    assert!(cmds1[0].command.contains("demo-pkg"));
+    assert_eq!(reads1, vec!["Cargo.toml"]);
+    assert!(
+        fs1.reads().iter().any(|p| p.ends_with("Cargo.toml")),
+        "first call must read Cargo.toml: {:?}",
+        fs1.reads()
+    );
+
+    // Repeat call at the same generation performs zero manifest reads while preserving provenance.
+    let fs2 = MemFs::new(&files);
+    let (cmds2, reads2) = build_verify_commands_cached(&fs2, None, "/w", 7, &index, &target);
+    assert_eq!(cmds2, cmds1);
+    assert_eq!(reads2, vec!["Cargo.toml"]);
+    assert!(
+        fs2.reads().is_empty() && !fs2.touched("Cargo.toml"),
+        "cached generation must avoid all manifest reads/stats: reads={:?}",
+        fs2.reads(),
+    );
+
+    // Bumping generation invalidates immediately and re-reads Cargo.toml.
+    let updated = [
+        ("/w/Cargo.toml", "[package]\nname = \"demo-pkg-v2\"\n"),
+        ("/w/src/lib.rs", "pub fn alpha() {}\n"),
+    ];
+    let fs3 = MemFs::new(&updated);
+    let (cmds3, reads3) = build_verify_commands_cached(&fs3, None, "/w", 8, &index, &target);
+    assert!(cmds3[0].command.contains("demo-pkg-v2"));
+    assert_eq!(reads3, vec!["Cargo.toml"]);
+    assert!(fs3.reads().iter().any(|p| p.ends_with("Cargo.toml")));
+
+    // Idle clear drops all cached entries.
+    clear_verify_manifest_cache();
+    let fs4 = MemFs::new(&updated);
+    let (_, _) = build_verify_commands_cached(&fs4, None, "/w", 8, &index, &target);
+    assert!(fs4.reads().iter().any(|p| p.ends_with("Cargo.toml")));
+}

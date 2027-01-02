@@ -56,10 +56,9 @@ impl DeniedSetCache {
     }
 
     pub(super) fn clear(&self) {
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.clear();
+        slots.shrink_to_fit();
     }
 
     /// How many sets are held.

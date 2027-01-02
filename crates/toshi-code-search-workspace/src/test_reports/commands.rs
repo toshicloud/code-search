@@ -80,9 +80,17 @@ pub(crate) fn shell_quote(word: &str) -> String {
     }
 }
 
+pub(super) fn shell_quote_pub(word: &str) -> String {
+    shell_quote(word)
+}
+
 /// The folder holding the workspace-relative `rel_path`; `""` at the workspace root.
 fn parent_dir(rel_path: &str) -> &str {
     rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+pub(super) fn parent_dir_of(rel_path: &str) -> &str {
+    parent_dir(rel_path)
 }
 
 /// `dir` and every folder above it up to the workspace root (`""`), nearest first.
@@ -95,6 +103,10 @@ fn ancestors(dir: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(super) fn ancestors_of(dir: &str) -> impl Iterator<Item = &str> {
+    ancestors(dir)
+}
+
 /// The workspace-relative path of `name` in the folder `dir`.
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
@@ -102,6 +114,10 @@ fn join(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
+}
+
+pub(super) fn join_rel(dir: &str, name: &str) -> String {
+    join(dir, name)
 }
 
 /// `rel_path` with the folder `dir` and its `/` stripped; the path itself at the workspace root.
@@ -114,14 +130,14 @@ fn below_dir<'a>(dir: &str, rel_path: &'a str) -> Option<&'a str> {
 }
 
 /// The workspace reads a command builder makes: each one held to the workspace root and the session's policy.
-struct Workspace<'a> {
-    fs: &'a dyn Fs,
-    policy: Option<&'a ReadPolicy>,
-    root: &'a str,
+pub(super) struct Workspace<'a> {
+    pub(super) fs: &'a dyn Fs,
+    pub(super) policy: Option<&'a ReadPolicy>,
+    pub(super) root: &'a str,
 }
 
 impl Workspace<'_> {
-    fn read(&self, rel_path: &str) -> Option<String> {
+    pub(super) fn read(&self, rel_path: &str) -> Option<String> {
         safe_read_to_string(
             self.fs,
             self.policy,
@@ -131,7 +147,7 @@ impl Workspace<'_> {
         )
     }
 
-    fn is_file(&self, rel_path: &str) -> bool {
+    pub(super) fn is_file(&self, rel_path: &str) -> bool {
         safe_stat(self.fs, self.policy, self.root, rel_path).is_some_and(|stat| !stat.dir)
     }
 
@@ -216,16 +232,76 @@ impl Workspace<'_> {
     }
 }
 
+pub(super) fn format_rust_command(
+    rel_path: &str,
+    found: Option<(&str, String)>,
+) -> (String, Option<String>) {
+    let Some((crate_dir, package)) = found else {
+        return ("cargo test".to_owned(), None);
+    };
+    let quoted = shell_quote(&package);
+    match below_dir(crate_dir, rel_path).and_then(integration_test_binary) {
+        Some(binary) => (
+            format!(
+                "cargo nextest run -p {quoted} --test {}",
+                shell_quote(binary)
+            ),
+            Some(format!("{package}::{binary}")),
+        ),
+        None => (format!("cargo nextest run -p {quoted}"), Some(package)),
+    }
+}
+
+pub(super) fn format_go_command(
+    package_dir: &str,
+    found: Option<(&str, Option<String>)>,
+) -> (String, Option<String>) {
+    let (module_dir, scope) = match found {
+        Some((dir, module)) => {
+            let scope = module.and_then(|module| {
+                let package = below_dir(dir, package_dir)?;
+                Some(join(&module, package).trim_end_matches('/').to_owned())
+            });
+            (Some(dir), scope)
+        }
+        None => (None, None),
+    };
+    let (module_dir, package) = match module_dir {
+        Some(module_dir) => (module_dir, below_dir(module_dir, package_dir).unwrap_or("")),
+        None => ("", package_dir),
+    };
+    let package = if package.is_empty() {
+        ".".to_owned()
+    } else {
+        shell_quote(&format!("./{package}"))
+    };
+    let command = if module_dir.is_empty() {
+        format!("go test {package}")
+    } else {
+        format!("cd {} && go test {package}", shell_quote(module_dir))
+    };
+    (command, scope)
+}
+
+pub(super) fn format_js_command(rel_path: &str, runner: JsRunner) -> (String, Option<String>) {
+    let path = shell_quote(rel_path);
+    let command = match runner {
+        JsRunner::Jest => format!("npx jest {path}"),
+        JsRunner::Vitest => format!("npx vitest run {path}"),
+    };
+    (command, None)
+}
+
 /// The JavaScript test runners a command is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JsRunner {
+pub(super) enum JsRunner {
     Vitest,
     Jest,
 }
 
 /// The runner a `package.json` names in its `scripts`, `devDependencies` or `dependencies`; Vitest where it
 /// names both, `None` where it names neither.
-fn declared_runner(package: &Value) -> Option<JsRunner> {
+pub(super) fn declared_runner(package: &Value) -> Option<JsRunner> {
     let mut vitest = false;
     let mut jest = false;
     for key in ["devDependencies", "dependencies"] {
@@ -251,7 +327,7 @@ fn declared_runner(package: &Value) -> Option<JsRunner> {
 
 /// The `name` of a `Cargo.toml`'s `[package]` table; `None` for a workspace-only manifest or a name Cargo
 /// would refuse, so nothing else is pasted into `cargo -p`.
-fn cargo_package_name(manifest: &str) -> Option<String> {
+pub(super) fn cargo_package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;
     for line in manifest.lines() {
         let line = line.trim();
@@ -279,7 +355,7 @@ fn cargo_package_name(manifest: &str) -> Option<String> {
 }
 
 /// The `module <path>` a `go.mod` declares, unquoted and without a trailing comment.
-fn go_module_path(manifest: &str) -> Option<String> {
+pub(super) fn go_module_path(manifest: &str) -> Option<String> {
     manifest.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("module")?;
         if !rest.starts_with(char::is_whitespace) {
@@ -460,12 +536,23 @@ pub fn build_verify_commands(
         policy,
         root: workspace_root,
     };
+    build_with_resolver(workspace_root, index, targets, |ecosystem, rel_path| {
+        workspace.command_for(ecosystem, rel_path)
+    })
+}
+
+pub(super) fn build_with_resolver(
+    workspace_root: &str,
+    index: &TestReportIndex,
+    targets: &[VerifyTarget],
+    mut resolve: impl FnMut(Ecosystem, &str) -> (String, Option<String>),
+) -> Vec<VerifyCommand> {
     let mut candidates: Vec<(VerifyCommand, String, bool)> = targets
         .iter()
         .filter_map(|target| {
             let rel_path = normalize_workspace_path(workspace_root, &target.rel_path)?;
             let ecosystem = ecosystem_of(&rel_path)?;
-            let (command, scope_hint) = workspace.command_for(ecosystem, &rel_path);
+            let (command, scope_hint) = resolve(ecosystem, &rel_path);
             let found = recorded(
                 index,
                 ecosystem,

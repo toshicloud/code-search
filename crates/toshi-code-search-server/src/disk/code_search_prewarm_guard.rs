@@ -52,7 +52,7 @@ where
             b"" => continue,
             b"--" => break,
             b"--home" | b"--config" | b"--profile" | b"--log-level" | b"--log-format"
-            | b"--dir" | b"-C" => {
+            | b"--dir" | b"-C" | b"--socket" => {
                 args.next();
             }
             [b'-', _, ..] => continue,

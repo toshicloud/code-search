@@ -139,6 +139,17 @@ pub trait GitHistoryProvider: Send + Sync {
         self.unified_diff_spec(workspace_root, spec)
             .map(|diff| readable_diff(&diff, allow))
     }
+
+    /// Maximum time a foreground co-change lookup waits for a cold history build before
+    /// returning empty while the build completes in the background. `None` waits synchronously.
+    fn cochange_wait_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Maximum commit window requested when building the co-change index.
+    fn cochange_max_commits(&self) -> usize {
+        MAX_COMMITS
+    }
 }
 
 /// Drop every path `allow` refuses from `commits`, and every commit left with none that had some.

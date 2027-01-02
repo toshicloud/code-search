@@ -179,6 +179,14 @@ impl GitHistoryProvider for ProcessGitHistory {
     ) -> Option<Vec<CommitRecord>> {
         HistoryOptions::from_env().recent_commits_readable(workspace_root, max_commits, allow)
     }
+
+    fn cochange_wait_budget(&self) -> Option<Duration> {
+        Some(Duration::from_millis(80))
+    }
+
+    fn cochange_max_commits(&self) -> usize {
+        250
+    }
     fn unified_diff(&self, workspace_root: &str, staged: bool) -> Option<String> {
         self.unified_diff_spec(
             workspace_root,
